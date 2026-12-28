@@ -1,18 +1,7 @@
+// HiggsInterface.h - the HIGGS plugin interface
 #pragma once
 #include "PCH.h"
 
-// ============================================================================
-//  HIGGS interface shim (ported verbatim from AIHands for the PivFix grab
-//  gate, 2026-07-07).
-// ----------------------------------------------------------------------------
-//  CommonLibVR-compatible re-declaration of HiggsPluginAPI::IHiggsInterface001
-//  (source: tools/_research/higgs/include/higgsinterface001.h).  The original
-//  header pulls skse64/* types that collide with RE::, so we hand-match the
-//  vtable here: EVERY virtual is re-declared in EXACT order so the offsets line
-//  up, with skse64 types translated to their RE:: equivalents (TESObjectREFR*,
-//  TESForm*, NiObject*, NiTransform, BSFixedString — all identical layout/ABI).
-//  NEVER instantiate — only reinterpret the HIGGS-returned ptr.
-// ============================================================================
 namespace Higgs {
 
     struct IHiggsInterface001

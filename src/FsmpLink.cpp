@@ -58,6 +58,16 @@ namespace {
     std::atomic<std::uint64_t> g_nearKinematic{ 0 };
     std::atomic<std::uint64_t> g_nearDynamic{ 0 };
 
+    struct ProbeBuf {
+        int   n = 0;
+        float p[FsmpLink::kMaxShlongProbes][3]{};
+    };
+    ProbeBuf                   g_pbuf[4];
+    std::atomic<int>           g_pActive{ 0 };
+    std::atomic<std::uint32_t> g_probeDyn[FsmpLink::kMaxShlongProbes]{};
+    std::atomic<std::uint32_t> g_probeKin[FsmpLink::kMaxShlongProbes]{};
+    std::atomic<std::uint64_t> g_probeSteps{ 0 };
+
     inline std::uint64_t NowMs() {
         return (std::uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -93,6 +103,31 @@ namespace {
         g_lastDtBits.store(bits, std::memory_order_relaxed);
         if (g_steps.fetch_add(1, std::memory_order_relaxed) == 0)
             g_logFirstStep.store(true, std::memory_order_relaxed);
+
+        const ProbeBuf& pb = g_pbuf[g_pActive.load(std::memory_order_acquire)];
+        if (pb.n > 0 && n > 0 && n < 1000000) {
+            std::uint32_t dyn[FsmpLink::kMaxShlongProbes]{}, kin[FsmpLink::kMaxShlongProbes]{};
+            for (int i = 0; i < n; ++i) {
+                const btCollisionObject* o = objects[i];
+                if (!o) continue;
+                const btVector3& p = o->getWorldTransform().getOrigin();
+                for (int t = 0; t < pb.n; ++t) {
+                    const float cx = p.x() - pb.p[t][0];
+                    const float cy = p.y() - pb.p[t][1];
+                    const float cz = p.z() - pb.p[t][2];
+                    if (cx * cx + cy * cy + cz * cz <= 1.5f * 1.5f) {
+                        if (o->isStaticOrKinematicObject()) ++kin[t];
+                        else ++dyn[t];
+                        break;
+                    }
+                }
+            }
+            for (int t = 0; t < pb.n; ++t) {
+                g_probeDyn[t].store(dyn[t], std::memory_order_relaxed);
+                g_probeKin[t].store(kin[t], std::memory_order_relaxed);
+            }
+            g_probeSteps.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     void PushStep(const ObjArray& objects);   // defined below, after the knob reads
@@ -190,10 +225,7 @@ namespace {
                     if (ObjectHold::FsmpMassScale() >= 0.5f) {
                         const float invM = rb->getInvMass();
                         if (invM > 1e-6f) {
-                            // m_ref rides WITH the target (per-table, 2026-07-17): 0.4 for the
-                            // fluffy tail, 0.1 for the foxtail — each table normalizes around
-                            // the bone class its gain was DIALED on, so "gain 2800" means the
-                            // same felt response on the bones the user actually touches.
+
                             const float mRef = tg.massRef > 0.01f ? tg.massRef : 0.4f;
                             mScale = (1.f / invM) / mRef;
                             if (mScale > 1.5f) mScale = 1.5f;
@@ -292,10 +324,7 @@ namespace {
                          major);
             return;
         }
-        // ⚠ Read the knob EARLY, off disk. This runs at the engine's kPostPostLoad, long
-        // before the pre-drive hook (kDataLoaded) has ever polled PPB_tuning.txt, so
-        // ObjectHold::FsmpFlexCompat() would still hold the compiled default here and the
-        // user's "fsmpFlexCompat 0" would be silently ignored.
+
         if (compatV1 && ObjectHold::EarlyReadKnob("fsmpFlexCompat", 1.f) < 0.5f) {
             logger::warn("FSMPLINK: interface 1.x engine detected ('{}') but fsmpFlexCompat is 0 "
                          "— link stays OFF by request. Set fsmpFlexCompat 1 in PPB_tuning.txt to "
@@ -356,7 +385,6 @@ namespace FsmpLink {
     // Public forwarder — the anonymous-namespace handler is not linkable from main.cpp.
     // See FsmpLink.h for why the handshake no longer owns its own SKSE registration.
     void HandleEngineMessage(SKSE::MessagingInterface::Message* msg) { OnEngineMessage(msg); }
-
 
     void Register()
     {
@@ -440,5 +468,28 @@ namespace FsmpLink {
         for (int i = 0; i < n; ++i) b.t[i] = t[i];
         b.stampMs = NowMs();
         g_tActive.store(next, std::memory_order_release);
+    }
+
+    void PublishShlongProbes(const float (*a_posU)[3], int a_n)
+    {
+        if (a_n < 0 || !a_posU) a_n = 0;
+        if (a_n > kMaxShlongProbes) a_n = kMaxShlongProbes;
+        const int next = (g_pActive.load(std::memory_order_relaxed) + 1) & 3;
+        ProbeBuf& b = g_pbuf[next];
+        b.n = a_n;
+        for (int i = 0; i < a_n; ++i) {
+            b.p[i][0] = a_posU[i][0];
+            b.p[i][1] = a_posU[i][1];
+            b.p[i][2] = a_posU[i][2];
+        }
+        g_pActive.store(next, std::memory_order_release);
+    }
+
+    bool ShlongProbeCounts(int a_i, std::uint32_t* a_dyn, std::uint32_t* a_kin)
+    {
+        if (a_i < 0 || a_i >= kMaxShlongProbes || g_probeSteps.load(std::memory_order_relaxed) == 0) return false;
+        if (a_dyn) *a_dyn = g_probeDyn[a_i].load(std::memory_order_relaxed);
+        if (a_kin) *a_kin = g_probeKin[a_i].load(std::memory_order_relaxed);
+        return true;
     }
 }

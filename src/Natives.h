@@ -1,3 +1,4 @@
+// Natives.h - Papyrus functions of the script PPB_Native (declarations)
 #pragma once
 #include "PCH.h"
 

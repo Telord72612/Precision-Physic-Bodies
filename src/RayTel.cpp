@@ -1,3 +1,4 @@
+// RayTel.cpp - counts ray casts that meet PPB's bodies
 #include "PCH.h"
 #include "RayTel.h"
 #include "Tuning.h"     // ObjectHold::RayTelMode

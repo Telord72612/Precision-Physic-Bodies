@@ -1,3 +1,4 @@
+// Diag.h - diagnostics (declarations)
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -52,7 +53,9 @@ namespace Diag {
         void*         playerBody;  // the player-side body (part 4 -> HandBox::HandOfBody)
         std::uint32_t child;       // the NPC list-child shape key = the exact capsule
         int           part;        // filter part of the player body: 3 R, 5 L (hand or weapon), 4 PPB box
-        int           src;         // 0 HIGGS hand, 1 HIGGS weapon (pointer-matched), 2 PPB finger box
+        int           src;
+
+        std::uint32_t awayMask;
     };
     int  DrainHandContacts(HandContact* out, int max);
     // v11.1b: the ring size — pass a buffer THIS big to DrainHandContacts, or the NEWEST stamps are the ones dropped.
@@ -62,6 +65,14 @@ namespace Diag {
     // bit 15 on HIGGS's hand (it has none: hand.cpp:576) and produced a whole session of `anchor api` with no error line.
     void HandStampCensus(std::uint32_t& pairs, std::uint32_t& lastA56, std::uint32_t& lastB, std::uint32_t& stamps);
 
+    struct NpcPairEvent {
+        void*         bodyA;
+        void*         bodyB;
+        std::uint32_t fa, fb;
+        int           kind;
+    };
+    constexpr int kNpcPairRing = 4096;
+    int DrainNpcPairs(NpcPairEvent* out, int max, std::uint32_t& a_lost);
 
     // ── physics-step timing (called from Hooks::StepChainHook @0xDFB722) ──
     void OnPhysicsStep(double stepMs);   // accumulates only while armed
@@ -81,6 +92,17 @@ namespace Diag {
     //  1st press: reset counters, arm, dump census+filter for the selected NPC.
     //  2nd press: disarm, dump the full report to PPB.log + a one-line console summary.
     void TogglePerf(RE::Actor* selected, char* out, std::size_t outSz);
+
+    struct BenchNumbers {
+        std::uint64_t steps{ 0 }, frames{ 0 }, spf[6]{};
+        double        meanMs{ 0 }, p50{ 0 }, p95{ 0 }, p99{ 0 }, maxMs{ 0 };
+        std::uint64_t contactPoints{ 0 }, newPoints{ 0 }, added{ 0 }, removed{ 0 }, dropped{ 0 };
+    };
+    bool BenchArm();
+    void BenchWindowStart();
+    void BenchWindowRead(BenchNumbers& a_out);
+    void BenchDisarm();
+    bool BenchOwns();
 
     // ── console `capdis <slot> <mask>` (referenceFunction=true) ──
     //  Records a deferred spike request; the flip happens on the next pre-drive

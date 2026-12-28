@@ -1,3 +1,4 @@
+// Natives.cpp - Papyrus functions of the script PPB_Native
 #include "Natives.h"
 #include "PPBHook.h"   // ArmIK::SetStatuePose
 #include "Tuning.h"    // ObjectHold::SetHeelFix / ToggleHeelFix
@@ -47,13 +48,18 @@ namespace PapyrusNatives {
         DeviceGesture::SetPaused(paused);
     }
 
+    static float UprightActor(RE::StaticFunctionTag*, RE::Actor* npc) {
+        return ArmIK::UprightActorNow(npc);
+    }
+
     bool Register(RE::BSScript::IVirtualMachine* vm) {
         if (!vm) return false;
         vm->RegisterFunction("SetStatuePose", kClassName, SetStatuePose);
         vm->RegisterFunction("ToggleHeelFix", kClassName, ToggleHeelFix);
         vm->RegisterFunction("SetHeelFix",    kClassName, SetHeelFix);
         vm->RegisterFunction("SetGesturePaused", kClassName, SetGesturePaused);
-        logger::info("Papyrus natives registered: {}.SetStatuePose / ToggleHeelFix / SetHeelFix / SetGesturePaused.", kClassName);
+        vm->RegisterFunction("UprightActor",  kClassName, UprightActor);
+        logger::info("Papyrus natives registered: {}.SetStatuePose / ToggleHeelFix / SetHeelFix / SetGesturePaused / UprightActor.", kClassName);
         PpbApi::RegisterNatives(vm);   // PPB_Touch.GetContact* (the public touch API)
         return true;
     }

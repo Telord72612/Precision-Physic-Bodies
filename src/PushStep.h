@@ -1,26 +1,5 @@
+// PushStep.h - push, shove, trip and leg sweep (declarations)
 #pragma once
-
-// ═══════════════════════════════════════════════════════════════════════════════════════════
-//  PushStep — sustained hand pressure on an NPC's trunk makes them STEP AWAY, engine-native.
-//
-//  THE USER'S SPEC (2026-08-29, verbatim): "FBG stops the trigger, but it's what after the
-//  trigger that I want — the motion of the NPC to back away... I want it to do that until the
-//  pressure is 0 from the player hand for 1 sec." And: grabbing+dragging an NPC makes her do
-//  "little steps toward wherever she got pulled — THIS is what I want, BUT pushed instead."
-//
-//  THE MECHANISM (PushWalk, PLANCK's grabbed-drag repurposed): trunk pressure + a measured
-//  bone displacement ≥ pushStepDispU engages planner-direct-control (MoveToHigh /
-//  SetPlannerDirectControl / SetMotionDriven at MovementControllerNPC+0x128/+0x140), feeds
-//  SetTargetSpeed/Direction/Angle per frame from the 0x5E0885 chain hook, and walks a distance
-//  PROPORTIONAL to the displacement (× pushStepDispGain, capped per region). Exit clears the
-//  planner and defers EvaluatePackage via task.
-//
-//  ⛔ THE BUMP FALLBACK IS GONE (2026-08-29). The hand-built type-32 package (PLANCK's
-//  GetBumpedEx replica, 13 raw engine calls) froze the game the first time it fired on an
-//  animation-driven actor (22:27:38, last line before silence; the task's first receipt never
-//  printed). Animation-driven actors now RESIST instead of stepping. Do not rebuild it without
-//  a root cause for that freeze. FBG's 'PSHB' receiver still exists (dormant, harmless).
-// ═════════════════════════════════════════════════════════════════════════════════════════
 
 namespace PushStep {
     // Per-frame detection tick. Called from PerfSys's frame lambda AFTER PpbApi::OnFrame.
@@ -36,6 +15,13 @@ namespace PushStep {
     // v7: is PushWalk driving this actor RIGHT NOW? Consumed by Hooks' movement-params
     // override (the PLANCK OverwriteMovementParameters replica) to scope the substitution.
     bool IsDrivingActor(std::uint32_t actorFormId);
+
+    bool LastReaction(std::uint32_t actorFormId, int wand, std::uint64_t& a_atMs, int& a_kind);
+
+    std::uint32_t IdleBreakEpoch(std::uint32_t actorFormId);
+    std::uint32_t IdleBreakEndEpoch(std::uint32_t actorFormId);
+
+    std::uint32_t StumbleEpoch(std::uint32_t actorFormId);
 
     // ★ v29d EQUIP SETTLE (user 2026-09-11: "An equip event prevent ragdoll or stumble"). An equip changes her
     // GEOMETRY — high heels raise both feet ~8 u — and the lift/push sensors would read that as her leaving the

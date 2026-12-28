@@ -50,12 +50,18 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 #include "HandBox.h"
+#include "SceneGate.h"
 #include "NpcFingerTest.h"  // NpcFinger::g_gbFingerAte — GRABBUG census cross-read
 #include <string>
 #include "GenitalProbe.h"   // GenitalProbe::IsExposed — the TNG slot-52 exposure gate
 #include "Tuning.h"          // ObjectHold::HandBox*/HiggsSlab* knob accessors
 #include "Interop.h"         // Interop::GetHiggs — interface + hand bodies
 #include "HiggsInterface.h"  // vfuncs 21/24/28/12/16 — PrePhysicsStep, hand body, hold state
+#include "shlong/HavokShlong.h"
+#include "shlong/AgeGuard.h"
+#include "shlong/ShaftSegs.h"
+#include "PpbApi.h"
+#include "FaceRule.h"
 
 // Windows.h (pulled via the PCH) defines NEAR/FAR as macros that collide with
 // SDK identifiers. Undef before the SDK headers (min/max are already disarmed by
@@ -110,6 +116,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <xmmintrin.h>
 
@@ -117,8 +124,6 @@ namespace logger = SKSE::log;
 
 namespace {
 
-    // ── Body-creation engine bindings (VR offsets, verbatim from Markers.cpp,
-    //    plus the AIHands-proven UpdateCollisionFilterOnEntity — review N11) ──
     using _bhkBoxShape_ctor       = void(*)(void*, hkVector4*);
     using _bhkRigidBodyCinfo_ctor = void(*)(void*);
     using _bhkRigidBody_ctor      = void(*)(void*, void*);
@@ -214,10 +219,8 @@ namespace {
     constexpr float kHalfMaxM       = 0.15f;             // NOTE: a bad solve must never create a huge collider
     constexpr float kHalfEpsM       = 1e-5f;             // live half-extent write epsilon (0.01 mm): skip-if-unchanged (idempotent, slab-dial idiom)
     constexpr float kOpenHandCos    = 0.9659f;           // cos 15° — the open-hand creation gate
-    constexpr int   kEnableDelayMs  = 100;               // review N4: HIGGS's own handWeaponCollisionEnableDelay
-                                                         // default (higgs config.h:245 = 0.1 s), copied verbatim
+    constexpr int   kEnableDelayMs  = 100;
 
-    // ── bhkWorld field offsets + helpers (verbatim Markers.cpp) ─────────────
     constexpr std::size_t kBhkWorldLockOffset     = 0xC598;  // bhkWorld::worldLock
     constexpr std::size_t kBhkWorldHkpWorldOffset = 0x10;    // bhkWorld::world (hkpWorld*)
 
@@ -260,10 +263,6 @@ namespace {
         return (hk && IsLikelyPointer(hk)) ? hk : nullptr;
     }
 
-    // Remove-from-world primitive (verbatim Markers.cpp mechanics). The CALLER must
-    // pass the FRESHLY-RESOLVED live world (the stored rig pointer is COMPARE-ONLY,
-    // round-1 R3) — the getWorld()==hkpWorld guard turns a stale-body removal into
-    // a clean no-op, which IS the forget path.
     void RemoveBody(void* bodyMem, void* bhkWorld) {
         hkpRigidBody* hk = HkOf(bodyMem);
         if (!hk) return;
@@ -401,6 +400,16 @@ namespace {
         float scale[2] = { 1.f, 1.f };         // hand node world scale
     };
     Snapshot g_snap;
+
+    struct ThumbSnap { bool ok = false; float off[2][3]{}; float segU = 0.f; };
+    ThumbSnap g_thumb[2];
+    int       g_thumbSaid[2][2] = { { 0, 0 }, { 0, 0 } };
+    const std::array<RE::BSFixedString, 4>& ThumbNames() {
+        static const std::array<RE::BSFixedString, 4> s_names = {
+            RE::BSFixedString("NPC R Finger01 [RF01]"), RE::BSFixedString("NPC R Finger02 [RF02]"),
+            RE::BSFixedString("NPC L Finger01 [LF01]"), RE::BSFixedString("NPC L Finger02 [LF02]") };
+        return s_names;
+    }
     std::uint64_t g_lastConsumedSnap = 0;
 
     // ── HIGGS-ANCHORED MODE 2 state (2026-07-12, the constant-pressure judder fix) ──
@@ -481,123 +490,254 @@ namespace {
         return o;
     }
 
-    // Compute the per-hand effective frame for this snapshot. Mode 2 with a live
-    // HIGGS body: E = T_higgs · R_rel_smoothed. Anything else (mode 0/1, HIGGS body
-    // missing): E = the snapshot hand node (byte-identical to the old behavior).
+    struct RealHand {
+        bool  wandOk   = false;
+        bool  higgsHas = false;
+        bool  higgsOk  = false;
+        bool  relHeld  = false;
+        bool  away     = true;
+        int   why      = 0;
+        float wand[3]{};
+        float gp[3]{};
+        float higgsWandU = -1.f;
+        float skelU      = -1.f;
+        float awayU      = -1.f;
+    };
+    enum AwayWhy : int { kWhyNone = 0, kWhyNoSnap, kWhyNoWand, kWhyNoHiggs, kWhyHiggsFar,
+                         kWhyNoRel, kWhySkelFar, kWhyAnchorFar };
+    RealHand g_real[2];
+    bool g_away[2] = { true, true };
+    std::atomic<std::uint32_t> g_awayMask{ 0xFu };
+    std::uint32_t g_awayDropStamps[2]{};
+    std::uint32_t g_awayDropProbes[2]{};
+    std::uint32_t g_awayDropGesture[2]{};
+    std::uint32_t g_awayDropCopy[2]{};
+    constexpr float kWandReachU = 150.f;
+
+    bool WandPosU(RE::PlayerCharacter* pl, bool left, float out[3])
+    {
+        auto* vr = pl ? pl->GetVRNodeData() : nullptr;
+        if (!vr) return false;
+        RE::NiAVObject* w  = left ? vr->LeftWandNode.get() : vr->RightWandNode.get();
+        RE::NiAVObject* hm = vr->UprightHmdNode.get();
+        if (!w || !hm) return false;
+        const RE::NiPoint3& t = w->world.translate;
+        const RE::NiPoint3& hd = hm->world.translate;
+        if (!std::isfinite(t.x) || !std::isfinite(t.y) || !std::isfinite(t.z)) return false;
+        const float dx = t.x - hd.x, dy = t.y - hd.y, dz = t.z - hd.z;
+        if (!(dx * dx + dy * dy + dz * dz < kWandReachU * kWandReachU)) return false;   // NaN-safe
+        out[0] = t.x; out[1] = t.y; out[2] = t.z;
+        return true;
+    }
+
+    inline float Dist3(const float a[3], const float b[3])
+    {
+        const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    void AwayReceipt(int gate)
+    {
+        static int  s_state[2] = { 0, 0 };
+        static std::chrono::steady_clock::time_point s_last[2]{}, s_since[2]{};
+        static float s_worst[2] = { 0.f, 0.f };
+        const auto now = std::chrono::steady_clock::now();
+        for (int hand = 0; hand < 2; ++hand) {
+            const RealHand& rh = g_real[hand];
+            const bool boxRelevant = g_snap.valid[hand];
+            const int  st = (!rh.higgsOk || (boxRelevant && rh.away)) ? 2 : (rh.relHeld ? 1 : 0);
+            if (rh.skelU > s_worst[hand]) s_worst[hand] = rh.skelU;
+            const bool changed = st != s_state[hand];
+            if (!changed && (st == 0 || now - s_last[hand] < std::chrono::seconds(1))) continue;
+            const char* hn = hand == 1 ? "L" : "R";
+            const float heldS = s_since[hand].time_since_epoch().count() != 0
+                ? std::chrono::duration<float>(now - s_since[hand]).count() : 0.f;
+            if (changed) s_since[hand] = now;
+            s_last[hand] = now;
+            const int prev = s_state[hand];
+            s_state[hand] = st;
+            char why[160];
+            const int w = (st == 2 && !rh.higgsOk && rh.why == kWhyNone) ? kWhyNoHiggs : rh.why;
+            switch (st == 1 ? -1 : (st == 0 ? static_cast<int>(kWhyNone) : w)) {
+            case -1:           std::snprintf(why, sizeof why, "skeleton hand %.1fu from the real hand - relation HELD, "
+                                             "the boxes stay on the real hand", rh.skelU); break;
+            case kWhyNoWand:   std::snprintf(why, sizeof why, "no controller (wand) node this frame"); break;
+            case kWhyNoHiggs:  std::snprintf(why, sizeof why, "no HIGGS hand body this frame"); break;
+            case kWhyHiggsFar: std::snprintf(why, sizeof why, "HIGGS hand body %.1fu from the controller", rh.higgsWandU); break;
+            case kWhyNoRel:    std::snprintf(why, sizeof why, "no good skeleton relation learned yet (skeleton %.1fu "
+                                             "from the real hand)", rh.skelU); break;
+            case kWhySkelFar:  std::snprintf(why, sizeof why, "skeleton hand %.1fu from the real hand (mode %d rides "
+                                             "the skeleton)", rh.skelU, ObjectHold::HandBoxFollowMode()); break;
+            case kWhyAnchorFar:std::snprintf(why, sizeof why, "box anchor %.1fu from the real hand", rh.awayU); break;
+            case kWhyNoSnap:   std::snprintf(why, sizeof why, "no box snapshot"); break;
+            default:           std::snprintf(why, sizeof why, "back on the real hand"); break;
+            }
+            static const char* const kSt[3] = { "OFF", "HELD", "AWAY" };
+            logger::info("HBOX AWAY {} {}{} - {} | awayU {:.1f} skelU {:.1f} (worst {:.1f}) higgs-wand {:.1f} "
+                         "(limits {:.0f}/{:.0f}) | {} | dropped since last line: {} stamps, {} probe ticks{}",
+                         hn, kSt[st],
+                         changed ? fmt::format(" (was {} for {:.2f}s)", kSt[prev], heldS) : std::string(),
+                         why, rh.awayU, rh.skelU, s_worst[hand], rh.higgsWandU,
+                         ObjectHold::HandBoxAwayU(), ObjectHold::HandBoxHiggsWandU(),
+                         st == 2 ? (gate >= 2 ? "ENFORCED: boxes collision OFF, stamps + probes dropped"
+                                              : "LOG ONLY (handBoxAwayGate 1): nothing dropped")
+                                 : (st == 1 ? "boxes live on the real hand" : "live"),
+                         g_awayDropStamps[hand], g_awayDropProbes[hand],
+                         (g_awayDropGesture[hand] || g_awayDropCopy[hand])
+                             ? fmt::format(", {} gesture read(s) NOT MEASURED (the pull paused), {} PCW copy offer(s) held parked [handRealGate 1]", g_awayDropGesture[hand], g_awayDropCopy[hand])
+                             : std::string());
+            g_awayDropStamps[hand] = g_awayDropProbes[hand] = 0;
+            g_awayDropGesture[hand] = g_awayDropCopy[hand] = 0;
+            s_worst[hand] = 0.f;
+        }
+    }
+
     void UpdateEffFrames()
     {
-        auto* h = Interop::GetHiggs();
-        const int mode = ObjectHold::HandBoxFollowMode();
+        auto* h  = Interop::GetHiggs();
+        auto* pl = RE::PlayerCharacter::GetSingleton();
+        const int   mode     = ObjectHold::HandBoxFollowMode();
+        const int   gate     = ObjectHold::HandBoxAwayGate();
+        const float awayMax  = ObjectHold::HandBoxAwayU();
+        const float higgsMax = ObjectHold::HandBoxHiggsWandU();
+        std::uint32_t mask = 0;
         for (int hand = 0; hand < 2; ++hand) {
-            EffFrame& e = g_eff[hand];
+            EffFrame& e  = g_eff[hand];
+            RealHand& rh = g_real[hand];
+            rh = RealHand{};
             e.valid = g_snap.valid[hand];
-            if (!e.valid) continue;
-            const float* hp = g_snap.pos[hand][kHand];
-            const float* hr = g_snap.rot[hand][kHand];
-            hkpRigidBody* hb = (mode == 2 && h) ? HkOfValidated(h->GetHandRigidBody(hand == 1)) : nullptr;
-            // ── LEASH, PART 1 (2026-07-29): REJECT A RUNAWAY ANCHOR ─────────────────────────
-            // Mode 2 rides HIGGS's hand body. If that body is ever stale/displaced (hand
-            // disabled, two-handing, beast recreation, a tracking glitch), our boxes would
-            // follow it PERFECTLY to the wrong place — and because the target moves smoothly
-            // the velocity clamp in KeyframeAll never fires, so they'd stay wrong forever.
-            // That is the "collision far away" report. Ground truth is the skeleton hand node,
-            // which is always valid: if the anchor is further than the leash from it, drop to
-            // the node for this frame.
-            if (hb) {
+
+            rh.wandOk = WandPosU(pl, hand == 1, rh.wand);
+            hkpRigidBody* hb = h ? HkOfValidated(h->GetHandRigidBody(hand == 1)) : nullptr;
+            rh.higgsHas = hb != nullptr;
+            if (hb && rh.wandOk) {
                 const hkVector4& t = hb->getPosition();
-                const float dx = t(0) * kHavokToSkyrim - hp[0];
-                const float dy = t(1) * kHavokToSkyrim - hp[1];
-                const float dz = t(2) * kHavokToSkyrim - hp[2];
-                const float leash = ObjectHold::HandBoxLeashU();
-                if (leash > 0.f && (dx*dx + dy*dy + dz*dz) > leash * leash) {
-                    // Log the first 3 in full, then a running TOTAL every 256. Without the total
-                    // a capped log cannot distinguish "fired 6 times" (a real glitch, fixed) from
-                    // "fires every frame" (a false positive silently degrading mode 2 to mode 0).
-                    static std::uint32_t s_warned[2] = { 0, 0 };
-                    static std::uint64_t s_total[2]  = { 0, 0 };
-                    ++s_total[hand];
-                    if (s_warned[hand] < 3) {
-                        ++s_warned[hand];
-                        logger::info("HBOX leash: {} HIGGS hand anchor is {:.1f}u from the hand node "
-                                     "(> {:.0f}u) — falling back to the skeleton node this frame",
-                                     hand == 1 ? "L" : "R",
-                                     std::sqrt(dx*dx + dy*dy + dz*dz), leash);
-                    } else if ((s_total[hand] & 0xFF) == 0) {
-                        logger::info("HBOX leash: {} anchor rejected {} times so far (latest {:.1f}u) "
-                                     "— a HIGH count here means the leash is firing routinely, not "
-                                     "catching a one-off glitch",
-                                     hand == 1 ? "L" : "R", s_total[hand],
-                                     std::sqrt(dx*dx + dy*dy + dz*dz));
-                    }
-                    hb = nullptr;                        // treat exactly like "HIGGS body absent"
+                for (int c = 0; c < 3; ++c) rh.gp[c] = t(c) * kHavokToSkyrim;
+                rh.higgsWandU = Dist3(rh.gp, rh.wand);
+                rh.higgsOk    = rh.higgsWandU <= higgsMax;
+            }
+            if      (!rh.wandOk)  rh.why = kWhyNoWand;
+            else if (!hb)         rh.why = kWhyNoHiggs;
+            else if (!rh.higgsOk) {
+                rh.why = kWhyHiggsFar;
+
+                static std::uint32_t s_warned[2] = { 0, 0 };
+                static std::uint64_t s_total[2]  = { 0, 0 };
+                ++s_total[hand];
+                if (s_warned[hand] < 3) {
+                    ++s_warned[hand];
+                    logger::info("HBOX leash: {} HIGGS hand body is {:.1f}u from the CONTROLLER (> {:.0f}u) — not "
+                                 "trusted as the real hand this frame", hand == 1 ? "L" : "R", rh.higgsWandU, higgsMax);
+                } else if ((s_total[hand] & 0xFF) == 0) {
+                    logger::info("HBOX leash: {} HIGGS body rejected {} times so far (latest {:.1f}u from the controller)",
+                                 hand == 1 ? "L" : "R", s_total[hand], rh.higgsWandU);
                 }
             }
-            if (!hb) {                                   // modes 0/1, or HIGGS body absent/rejected
-                std::memcpy(e.pos, hp, sizeof(e.pos));
-                std::memcpy(e.rot, hr, sizeof(e.rot));
-                g_rel[hand].init = false;                // re-init the relation on return
-                continue;
+            bool away = !rh.higgsOk || !e.valid;
+            if (!e.valid && rh.why == kWhyNone) rh.why = kWhyNoSnap;
+            if (e.valid) {
+                const float* hp = g_snap.pos[hand][kHand];
+                const float* hr = g_snap.rot[hand][kHand];
+                if (rh.higgsOk) rh.skelU = Dist3(hp, rh.gp);
+
+                const bool skelGood = rh.higgsOk && rh.skelU <= awayMax;
+                if (mode == 2 && rh.higgsOk) {
+                    const hkQuaternion& bq = hb->getRotation();
+                    const float* gp = rh.gp;
+                    QuatW gq{ bq.m_vec(3), bq.m_vec(0), bq.m_vec(1), bq.m_vec(2) };
+                    QuatNormalize(gq);
+                    float gR[9];
+                    QuatToMat3(gq, gR);
+                    // fresh relation: R_rel = T_higgs^-1 · T_handnode
+                    float relRot[9];
+                    Mat3TMul(gR, hr, relRot);                    // gR^T · hr
+                    const float d[3] = { hp[0] - gp[0], hp[1] - gp[1], hp[2] - gp[2] };
+                    float relPos[3];
+                    for (int c = 0; c < 3; ++c)
+                        relPos[c] = gR[0*3+c]*d[0] + gR[1*3+c]*d[1] + gR[2*3+c]*d[2];
+                    QuatW relQ = Mat3ToQuat(relRot);
+                    RelState& rs = g_rel[hand];
+                    const float relAlpha = ObjectHold::HandBoxRelAlpha();
+
+                    if (skelGood) {
+                        if (!rs.init || relAlpha >= 0.999f) {
+                            // alpha 1 -> S == R -> E == T_handnode exactly: no filter, no phase residual.
+                            rs.init = true;
+                            std::memcpy(rs.pos, relPos, sizeof(relPos));
+                            rs.rot = relQ;
+                        } else {
+                            for (int c = 0; c < 3; ++c) rs.pos[c] += (relPos[c] - rs.pos[c]) * relAlpha;
+                            rs.rot = QuatNlerp(rs.rot, relQ, relAlpha);
+                        }
+                    } else {
+                        rh.relHeld = rs.init;
+                    }
+
+                    if (rs.init) {
+                        const float ex = rs.pos[0]-relPos[0], ey = rs.pos[1]-relPos[1], ez = rs.pos[2]-relPos[2];
+                        g_relErrU[hand] = std::sqrt(ex*ex + ey*ey + ez*ez);
+                        if (g_prevRelErrOk[hand]) {
+                            const float dx = ex-g_prevRelErr[hand][0], dy = ey-g_prevRelErr[hand][1],
+                                        dz = ez-g_prevRelErr[hand][2];
+                            g_dRelU[hand] = std::sqrt(dx*dx + dy*dy + dz*dz);
+                        } else g_dRelU[hand] = 0.f;
+                        g_prevRelErr[hand][0]=ex; g_prevRelErr[hand][1]=ey; g_prevRelErr[hand][2]=ez;
+                        g_prevRelErrOk[hand] = true;
+                    }
+                    // ── CHANNEL A2: the RAW relation's per-frame movement. Survives alpha = 1 (where the
+                    // filtered residual is identically zero), so the instrument still reports something
+                    // in the SHIPPED configuration — the failure mode this project has now hit twice.
+                    {
+                        if (g_prevRelPosOk[hand]) {
+                            const float rx = relPos[0]-g_prevRelPos[hand][0],
+                                        ry = relPos[1]-g_prevRelPos[hand][1],
+                                        rz = relPos[2]-g_prevRelPos[hand][2];
+                            g_dRU[hand] = std::sqrt(rx*rx + ry*ry + rz*rz);
+                        } else g_dRU[hand] = 0.f;
+                        std::memcpy(g_prevRelPos[hand], relPos, sizeof(relPos));
+                        g_prevRelPosOk[hand] = true;
+                    }
+                    if (rs.init) {
+
+                        float sR[9];
+                        QuatToMat3(rs.rot, sR);
+                        Mat3Mul(gR, sR, e.rot);
+                        for (int r = 0; r < 3; ++r)
+                            e.pos[r] = gp[r] + gR[r*3+0]*rs.pos[0] + gR[r*3+1]*rs.pos[1] + gR[r*3+2]*rs.pos[2];
+                    } else {
+
+                        std::memcpy(e.pos, hp, sizeof(e.pos));
+                        std::memcpy(e.rot, hr, sizeof(e.rot));
+                        away = true;
+                        if (rh.why == kWhyNone) rh.why = kWhyNoRel;
+                    }
+                } else {
+
+                    std::memcpy(e.pos, hp, sizeof(e.pos));
+                    std::memcpy(e.rot, hr, sizeof(e.rot));
+                    if (!skelGood) {
+                        away = true;
+                        if (rh.why == kWhyNone) rh.why = kWhySkelFar;
+                    }
+                }
+                if (rh.higgsOk) {
+
+                    rh.awayU = Dist3(e.pos, rh.gp);
+                    if (!(rh.awayU <= awayMax)) {
+                        away = true;
+                        if (rh.why == kWhyNone) rh.why = kWhyAnchorFar;
+                    }
+                }
             }
-            const hkVector4& bp = hb->getPosition();
-            const hkQuaternion& bq = hb->getRotation();
-            const float gp[3] = { bp(0) * kHavokToSkyrim, bp(1) * kHavokToSkyrim, bp(2) * kHavokToSkyrim };
-            QuatW gq{ bq.m_vec(3), bq.m_vec(0), bq.m_vec(1), bq.m_vec(2) };
-            QuatNormalize(gq);
-            float gR[9];
-            QuatToMat3(gq, gR);
-            // fresh relation: R_rel = T_higgs^-1 · T_handnode
-            float relRot[9];
-            Mat3TMul(gR, hr, relRot);                    // gR^T · hr
-            const float d[3] = { hp[0] - gp[0], hp[1] - gp[1], hp[2] - gp[2] };
-            float relPos[3];
-            for (int c = 0; c < 3; ++c)
-                relPos[c] = gR[0*3+c]*d[0] + gR[1*3+c]*d[1] + gR[2*3+c]*d[2];
-            QuatW relQ = Mat3ToQuat(relRot);
-            RelState& rs = g_rel[hand];
-            const float relAlpha = ObjectHold::HandBoxRelAlpha();
-            if (!rs.init || relAlpha >= 0.999f) {
-                // alpha 1 -> S == R -> E == T_handnode exactly: no filter, no phase residual.
-                rs.init = true;
-                std::memcpy(rs.pos, relPos, sizeof(relPos));
-                rs.rot = relQ;
-            } else {
-                for (int c = 0; c < 3; ++c) rs.pos[c] += (relPos[c] - rs.pos[c]) * relAlpha;
-                rs.rot = QuatNlerp(rs.rot, relQ, relAlpha);
-            }
-            // ── CHANNEL A: the shake, measured. Because gR is orthonormal, |E.pos - hp| is
-            // EXACTLY |rs.pos - relPos| in game units — not a proxy for the displacement, it IS
-            // the displacement of the box target from the hand bone it should sit on.
-            {
-                const float ex = rs.pos[0]-relPos[0], ey = rs.pos[1]-relPos[1], ez = rs.pos[2]-relPos[2];
-                g_relErrU[hand] = std::sqrt(ex*ex + ey*ey + ez*ez);
-                if (g_prevRelErrOk[hand]) {
-                    const float dx = ex-g_prevRelErr[hand][0], dy = ey-g_prevRelErr[hand][1],
-                                dz = ez-g_prevRelErr[hand][2];
-                    g_dRelU[hand] = std::sqrt(dx*dx + dy*dy + dz*dz);
-                } else g_dRelU[hand] = 0.f;
-                g_prevRelErr[hand][0]=ex; g_prevRelErr[hand][1]=ey; g_prevRelErr[hand][2]=ez;
-                g_prevRelErrOk[hand] = true;
-            }
-            // ── CHANNEL A2: the RAW relation's per-frame movement. Survives alpha = 1 (where the
-            // filtered residual is identically zero), so the instrument still reports something
-            // in the SHIPPED configuration — the failure mode this project has now hit twice.
-            {
-                if (g_prevRelPosOk[hand]) {
-                    const float rx = relPos[0]-g_prevRelPos[hand][0],
-                                ry = relPos[1]-g_prevRelPos[hand][1],
-                                rz = relPos[2]-g_prevRelPos[hand][2];
-                    g_dRU[hand] = std::sqrt(rx*rx + ry*ry + rz*rz);
-                } else g_dRU[hand] = 0.f;
-                std::memcpy(g_prevRelPos[hand], relPos, sizeof(relPos));
-                g_prevRelPosOk[hand] = true;
-            }
-            // E = T_higgs · R_rel_smoothed
-            float sR[9];
-            QuatToMat3(rs.rot, sR);
-            Mat3Mul(gR, sR, e.rot);
-            for (int r = 0; r < 3; ++r)
-                e.pos[r] = gp[r] + gR[r*3+0]*rs.pos[0] + gR[r*3+1]*rs.pos[1] + gR[r*3+2]*rs.pos[2];
+            rh.away = away;
+
+            const bool enforce = gate >= 2;
+            g_away[hand] = enforce && away;
+            if (enforce && away)        mask |= (hand == 0 ? HandBox::kAwayBoxR   : HandBox::kAwayBoxL);
+            if (enforce && !rh.higgsOk) mask |= (hand == 0 ? HandBox::kAwayHiggsR : HandBox::kAwayHiggsL);
         }
+        g_awayMask.store(mask, std::memory_order_relaxed);
+        if (gate >= 1) AwayReceipt(gate);
     }
 
     // Player-space warp state (2026-07-12 stability fix): the player's world position
@@ -663,6 +803,8 @@ namespace {
     };
     WandRig g_wand;
 
+    bool g_shaftProbeOn = false;
+
     // ── PLAYER HEAD BOX state (2026-09-03) — declared beside the wand for the same reason:
     //    AnythingActive and PlayerSpaceWarp both read it and both precede the machinery.
     //    ONE keyframed box riding the VRIK-posed 3rd-person head node. See Tuning.h for the
@@ -699,8 +841,6 @@ namespace {
     };
     HeadRig g_head;
 
-
-
     bool g_registered = false;
 
     // Hot-path caches for the comparison callback (physics thread — atomics only)
@@ -713,6 +853,8 @@ namespace {
     std::atomic<std::uint32_t> g_playerGroup{ 0 };
     std::atomic<std::uint32_t> g_wandPart{ 9 };
     std::atomic<bool>          g_wandLive{ false };
+    std::atomic<std::uint32_t> g_wandGroup{ 0 };
+    std::atomic<std::uint32_t> g_shaftWord{ 0 };
     std::atomic<std::uint32_t> g_headPart{ 10 };
     std::atomic<bool>          g_headLive{ false };
     std::atomic<std::uint32_t> g_boxPart{ 4 };     // our sub-layer (handBoxSubLayer, sanitized)
@@ -753,12 +895,15 @@ namespace {
     bool AnythingActive() {
         if (g_rig[0].live || g_rig[1].live || g_wand.live || g_head.live) return true;
         if (ObjectHold::PlayerWandOn()) return true;
+        if (ObjectHold::PlayerShaftChosen()) return true;
         if (ObjectHold::HeadBoxOn()) return true;
         if (ObjectHold::HandBoxEnabled()) return true;
         if (ObjectHold::HiggsSlabHalfX() >= 0.f || ObjectHold::HiggsSlabHalfY() >= 0.f ||
             ObjectHold::HiggsSlabHalfZ() >= 0.f) return true;
         if (ObjectHold::HandBoxDump() > 0.5f) return true;
         if (ObjectHold::HandBoxDumpNow() > 0.5f) return true;
+
+        if (ObjectHold::HandBoxAwayGate() > 0) return true;
         return false;
     }
 
@@ -1040,6 +1185,8 @@ namespace {
         void* bodyMem = GameHeapAllocate(sizeof(PortBhkRigidBody));
         if (!bodyMem) return nullptr;
         fn_bhkRigidBody_ctor()(bodyMem, &cInfo);
+
+        static_cast<RE::NiRefObject*>(bodyMem)->IncRefCount();
         auto* portBody = reinterpret_cast<PortBhkRigidBody*>(bodyMem);
         if (!portBody->hkBody) return nullptr;
         fn_setActivated()(bodyMem, true);
@@ -1063,14 +1210,6 @@ namespace {
         hkpRigidBody* handBody = HkOfValidated(h->GetHandRigidBody(isLeft));
         if (!handBody) { LogSkip("noHiggsHand"); return; }
         const std::uint32_t base = handBody->getCollidable()->getCollisionFilterInfo();
-
-        // 2026-07-12: the open-hand creation gate (angle zAxis(F20)<->zAxis(F21) < 15°)
-        // is REMOVED. It predates ResolveGeometryLive — geometry re-solves every frame
-        // now, so a curled-hand creation self-corrects within a frame. In VR the
-        // controller grip curls the fingers almost constantly, so the gate starved
-        // creation for MINUTES (log 15:10: 8+ s of SKIP fist before the session's
-        // FIRST boxes appeared — the user's "my finger boxes went away").
-        // SolveGeometry's degenerate check (knuckle span < 0.3u) remains the guard.
 
         BoxDef def[4];
         if (!SolveGeometry(hand, def)) { LogSkip("degenerate"); return; }
@@ -1124,6 +1263,16 @@ namespace {
                      def[2].half[0], def[2].half[1], def[2].half[2],
                      def[3].half[0], def[3].half[1], def[3].half[2],
                      rig.scaleAtCreate);
+
+        {
+            auto rd = [](const void* a_hk, int a_off) {
+                return a_hk ? *reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(a_hk) + a_off) : std::numeric_limits<float>::quiet_NaN();
+            };
+            const void* box0 = HkOf(rig.bodyMem[0]);
+            logger::info("HBOX FRICTION hand={}: your finger boxes friction {:.3f} restitution {:.3f} (PPB sets none: the game's own default) - KEYFRAMED: nothing can push, "
+                         "stop or slow them | HIGGS's hand body friction {:.3f} restitution {:.3f} - KEYFRAMED too | a pair's friction = the square root of the product (Havok)",
+                         isLeft ? "L" : "R", rd(box0, 0xD4), rd(box0, 0xD8), rd(handBody, 0xD4), rd(handBody, 0xD8));
+        }
     }
 
     // ── Phase 0: the HIGGS palm-slab shrink (per frame, idempotent) ──────────
@@ -1260,7 +1409,7 @@ namespace {
             // mid-scene wheel switch flips the rigs within a frame (recreate carries the usual
             // 100 ms collision-off grace).
             bool sceneOff = false;
-            if (g_sceneSuspend.load(std::memory_order_relaxed)) {
+            if (SceneGate::PlayerStandsDown()) {
                 const int mode = ObjectHold::SceneSuspendHandsMode();
                 if (mode == 1) sceneOff = true;
                 else if (mode >= 2) {
@@ -1332,7 +1481,33 @@ namespace {
             if (!rig.live) continue;
             const bool isLeft = hand == 1;
             hkpRigidBody* handBody = HkOfValidated(h->GetHandRigidBody(isLeft));
-            if (!handBody) continue;                       // keep the last word until HIGGS's body is back
+            if (!handBody) {
+
+                if (g_away[hand] && !(rig.lastWord & kBit14)) {
+                    void* hkpW0 = GetHkpWorld(authWorld);
+                    if (IsLikelyPointer(hkpW0)) {
+                        const std::uint32_t off = rig.lastWord | kBit14;
+                        {
+                            WorldWriteLock lock(authWorld);
+                            for (void* mem : rig.bodyMem) {
+                                hkpRigidBody* hk = HkOf(mem);
+                                if (!hk) continue;
+                                hk->getCollidableRw()->setCollisionFilterInfo(off);
+
+                                if (static_cast<void*>(hk->getWorld()) == hkpW0)
+                                fn_UpdateFilter()(hkpW0, static_cast<hkpEntity*>(hk),
+                                                  HK_UPDATE_FILTER_ON_ENTITY_FULL_CHECK,
+                                                  HK_UPDATE_COLLECTION_FILTER_PROCESS_SHAPE_COLLECTIONS);
+                            }
+                        }
+                        logger::info("HBOX filter hand={}: 0x{:08X} -> 0x{:08X} (bit14=true) | no HIGGS hand body and "
+                                     "the hand is AWAY — collision off until the real hand is back",
+                                     isLeft ? "L" : "R", rig.lastWord, off);
+                        rig.lastWord = off;
+                    }
+                }
+                continue;
+            }
             const std::uint32_t base = handBody->getCollidable()->getCollisionFilterInfo();
             // ours = HIGGS's word with only the sub-layer bits replaced. Bit 14 is
             // INHERITED from the live word (review N5 — HIGGS's own disable set covers
@@ -1345,7 +1520,10 @@ namespace {
             if (now - rig.createdAt < std::chrono::milliseconds(kEnableDelayMs))
                 ours |= kBit14;                            // review N4: creation enable delay
             if (h->IsHoldingObject(isLeft) || h->IsTwoHanding() || h->IsDisabled(isLeft))
-                ours |= kBit14;                            // held objects are sub-layer 2/6 (|4-2|=2 would collide)
+                ours |= kBit14;
+
+            if (g_away[hand])
+                ours |= kBit14;
             if (ours == rig.lastWord) continue;
             void* hkpW = GetHkpWorld(authWorld);
             if (!IsLikelyPointer(hkpW)) continue;
@@ -1355,7 +1533,8 @@ namespace {
                     hkpRigidBody* hk = HkOf(mem);
                     if (!hk) continue;
                     hk->getCollidableRw()->setCollisionFilterInfo(ours);
-                    // HIGGS's exact call (hand.cpp:665; review N11 — NOT the digest's (0,0))
+
+                    if (static_cast<void*>(hk->getWorld()) == hkpW)
                     fn_UpdateFilter()(hkpW, static_cast<hkpEntity*>(hk),
                                       HK_UPDATE_FILTER_ON_ENTITY_FULL_CHECK,
                                       HK_UPDATE_COLLECTION_FILTER_PROCESS_SHAPE_COLLECTIONS);
@@ -1371,11 +1550,12 @@ namespace {
             const bool b14Delay = (now - rig.createdAt) < std::chrono::milliseconds(kEnableDelayMs);
             const bool b14Hold  = h->IsHoldingObject(isLeft) || h->IsTwoHanding();
             const bool b14Dis   = h->IsDisabled(isLeft);
+            const bool b14Away  = g_away[hand];
             logger::info("HBOX filter hand={}: 0x{:08X} -> 0x{:08X} (bit14={}) | base=0x{:08X} "
-                         "why[inherited={} createDelay={} hold={} higgsDisabled={}]{}",
+                         "why[inherited={} createDelay={} hold={} higgsDisabled={} away={}]{}",
                          isLeft ? "L" : "R", rig.lastWord, ours, (ours & kBit14) != 0, base,
-                         b14Base ? 1 : 0, b14Delay ? 1 : 0, b14Hold ? 1 : 0, b14Dis ? 1 : 0,
-                         (b14Base && !b14Delay && !b14Hold && !b14Dis)
+                         b14Base ? 1 : 0, b14Delay ? 1 : 0, b14Hold ? 1 : 0, b14Dis ? 1 : 0, b14Away ? 1 : 0,
+                         (b14Base && !b14Delay && !b14Hold && !b14Dis && !b14Away)
                              ? "  <-- INHERITED ONLY: something outside PPB set collision-off on "
                                "HIGGS's hand body. HIGGS re-asserts bit14 both ways every frame "
                                "(hand.cpp:670), so a PERSISTENT one here means a foreign writer."
@@ -1397,12 +1577,7 @@ namespace {
     // path in KeyframeAll recovers those cleanly with a zero-velocity snap.
     void PlayerSpaceWarp(void* authWorld, RE::PlayerCharacter* player)
     {
-        // ⛔ handBoxWarp is a HAND-jitter instrument knob that this file's own header calls
-        // "phased wrong" and invites the user to set to 0 — but for the HEAD box the warp is the
-        // FIRST line of anti-launch defence (without it the player's locomotion becomes the
-        // box's keyframe velocity and walking into an NPC hands her bone that speed: mechanism
-        // H2). The two must not share a switch. When the knob is off we still warp the head, and
-        // say so once, rather than silently dropping a defence the head box's design depends on.
+
         const bool warpHands = ObjectHold::HandBoxWarpOn();
         if (!warpHands && !g_head.live) { g_prevPlayerPosValid = false; return; }
         if (!warpHands) {
@@ -1482,39 +1657,21 @@ namespace {
                 pos.set(posU[0] * kSkyrimToHavok, posU[1] * kSkyrimToHavok, posU[2] * kSkyrimToHavok, 0.f);
                 hkQuaternion q;
                 q.set(rot.x, rot.y, rot.z, rot.w);
-                // Keyframe, then spike-check (2026-07-12 REORDER of the old apply-then-
-                // teleport): the old path teleported on a spike but LEFT the huge
-                // computed velocity on the body — the box overshot the target on the
-                // same pre-step it was snapped to (integration runs after us), got
-                // yanked back next frame (visible jitter), and any contact during
-                // those frames received the uncapped velocity as an impulse (NPC
-                // flesh kicked violently → PLANCK shoves the charController back →
-                // the user's "screen jerk"). NOW: on a spike, teleport pos+rot FIRST,
-                // then RE-apply the keyframe against the new pose — the recomputed
-                // error is ~0, so the residual velocity is ~0. Normal (sub-spike)
-                // frames keep the plain keyframe velocity, which is what makes
-                // keyframed-vs-dynamic contacts resolve. PlayerSpaceWarp upstream
-                // keeps locomotion out of the error, so spikes are now genuinely
-                // exceptional (real teleports, load-door arrivals, tracking jumps).
+
                 fn_applyHardKeyFrame()(pos, q, g_snap.invDt, hk);
                 const hkVector4& lv = hk->getLinearVelocity();
                 const hkVector4& av = hk->getAngularVelocity();
                 const bool linSpike = lv(0) * lv(0) + lv(1) * lv(1) + lv(2) * lv(2) > maxVel * maxVel;
                 const bool angSpike = av(0) * av(0) + av(1) * av(1) + av(2) * av(2) > maxVel * maxVel;
-                // ── LEASH, PART 2 (2026-07-29): POSITION check, not just velocity ───────────
-                // HIGGS's own clamp (physics.cpp ApplyHardKeyframeVelocityClamped) triggers on
-                // VELOCITY only — it catches "can't keep up", never "ended up somewhere else and
-                // stopped". A body displaced and left sitting there has zero velocity and would
-                // never be recovered. Ground truth = the skeleton hand node.
+
                 bool posLeash = false;
                 {
                     const float leash = ObjectHold::HandBoxLeashU();
                     if (leash > 0.f) {
-                        const float* hp = g_snap.pos[hand][kHand];
                         const hkVector4& bp = hk->getPosition();
-                        const float dx = bp(0) * kHavokToSkyrim - hp[0];
-                        const float dy = bp(1) * kHavokToSkyrim - hp[1];
-                        const float dz = bp(2) * kHavokToSkyrim - hp[2];
+                        const float dx = (bp(0) - pos(0)) * kHavokToSkyrim;
+                        const float dy = (bp(1) - pos(1)) * kHavokToSkyrim;
+                        const float dz = (bp(2) - pos(2)) * kHavokToSkyrim;
                         if (dx*dx + dy*dy + dz*dz > leash * leash) {
                             posLeash = true;
                             static std::uint32_t s_snapLog[2] = { 0, 0 };
@@ -1522,7 +1679,7 @@ namespace {
                             ++s_snapTot[hand];
                             if (s_snapLog[hand] < 3) {
                                 ++s_snapLog[hand];
-                                logger::info("HBOX leash: {} box {} was {:.1f}u from the hand node "
+                                logger::info("HBOX leash: {} box {} was {:.1f}u from its own target "
                                              "(> {:.0f}u) — snapped home",
                                              hand == 1 ? "L" : "R", b,
                                              std::sqrt(dx*dx + dy*dy + dz*dz), leash);
@@ -1597,11 +1754,6 @@ namespace {
                      "oracle is the hand sinking closer to flesh before contact");
     }
 
-    // ── per-box readback dump (edge-triggered on handBoxDumpNow 0 -> non-0) ──────────
-    // One line per box per hand in GAME UNITS: the values the user just dialed, so they can be
-    // BAKED into the compiled defaults later. Reads the LIVE-solved rig.def (post ResolveGeometryLive),
-    // so off/half already include every offset/tilt/half-override/len-frac knob. tiltDeg is the applied
-    // rider-frame spin (plate box 3 -> plateTilt; index boxes 0/1 -> idxTilt; slab box 2 -> 0).
     void BoxDumpIfRequested()
     {
         static float s_lastVal = 0.f;
@@ -1720,6 +1872,42 @@ namespace {
                 g_snap.scale[hand] = hn->world.scale;
                 g_snap.valid[hand] = true;
             }
+
+            {
+                const auto& tn = ThumbNames();
+                RE::NiAVObject* t1 = hn->GetObjectByName(tn[hand * 2 + 0]);
+                RE::NiAVObject* t2 = hn->GetObjectByName(tn[hand * 2 + 1]);
+                ThumbSnap& ts = g_thumb[hand];
+                ts.ok = false;
+                if (t1 && t2) {
+                    const RE::NiPoint3&  hpos = hn->world.translate;
+                    const RE::NiMatrix3& HR   = hn->world.rotate;
+                    const RE::NiPoint3*  tp[2] = { &t1->world.translate, &t2->world.translate };
+                    bool fin = true;
+                    for (int k = 0; k < 2; ++k) {
+                        const float d[3] = { tp[k]->x - hpos.x, tp[k]->y - hpos.y, tp[k]->z - hpos.z };
+                        for (int c = 0; c < 3; ++c) {
+                            ts.off[k][c] = HR.entry[0][c] * d[0] + HR.entry[1][c] * d[1] + HR.entry[2][c] * d[2];
+                            fin = fin && std::isfinite(ts.off[k][c]);
+                        }
+                    }
+                    const float sx = tp[1]->x - tp[0]->x, sy = tp[1]->y - tp[0]->y, sz = tp[1]->z - tp[0]->z;
+                    ts.segU = std::sqrt(sx * sx + sy * sy + sz * sz);
+                    ts.ok = fin && ts.segU > 0.01f;
+                }
+                if (ts.ok && !g_thumbSaid[hand][1]) {
+                    g_thumbSaid[hand][1] = 1;
+                    logger::info("HBOX THUMB {}: {} -> {} resolved (segment {:.2f} u) - the CHOKE check's thumb point = that segment + one more segment past {} "
+                                 "(Touch API 20109, apiChoke). CHOKE ONLY: no body, no probe, no contact", hand ? "L" : "R",
+                                 hand ? "NPC L Finger01 [LF01]" : "NPC R Finger01 [RF01]", hand ? "NPC L Finger02 [LF02]" : "NPC R Finger02 [RF02]",
+                                 ts.segU, hand ? "LF02" : "RF02");
+                } else if (!ts.ok && !g_thumbSaid[hand][0]) {
+                    g_thumbSaid[hand][0] = 1;
+                    logger::info("HBOX THUMB {}: the thumb bones {} / {} NOT found on the player's skeleton this frame - the CHOKE check runs without a thumb "
+                                 "(fails closed: all three neck capsules are only harder to reach)", hand ? "L" : "R",
+                                 hand ? "NPC L Finger01 [LF01]" : "NPC R Finger01 [RF01]", hand ? "NPC L Finger02 [LF02]" : "NPC R Finger02 [RF02]");
+                }
+            }
         }
         // No valid bones this frame (menu, teleport): valid stays false — the
         // consumers keep the last good def / skip keyframing (existing behavior).
@@ -1760,7 +1948,6 @@ namespace {
                      ObjectHold::HandBoxRelAlpha(), ObjectHold::HandBoxTrack());
     }
 
-
     // ═════════════════════════════════════════════════════════════════════════════════════════
     //  PLAYER GENITAL WAND (2026-08-18) — doc 20 step 7, v1 TEST INSTRUMENT
     //  Two keyframed segment boxes riding the player's OWN SOS chain. HandBox-family on
@@ -1783,6 +1970,10 @@ namespace {
     void WandSnapshot()
     {
         g_wandSnap.valid = false;
+        if (ObjectHold::PlayerShaftChosen()) {
+            ShaftSegs::Caps c;
+            if (PpbShlong::PlayerShaftCapsU(c)) return;
+        } else
         if (!ObjectHold::PlayerWandOn() && !g_wand.live) return;
         auto* player = RE::PlayerCharacter::GetSingleton();
         auto* root   = player ? player->Get3D(false) : nullptr;   // 3rd person: SMP/CBPC pose lands here
@@ -1886,12 +2077,35 @@ namespace {
         // publish it here too or isOurs() reads a stale/zero group and matches nothing.
         g_boxGroup.store(egrpW, std::memory_order_relaxed);
         g_wandPart.store(ObjectHold::PlayerWandPart(), std::memory_order_relaxed);
+
+        const std::uint32_t ggrpW = AgeGuard::g_around.load(std::memory_order_relaxed) ? ObjectHold::HandBoxPrivGroupId() : egrpW;
+        g_wandGroup.store(ggrpW, std::memory_order_relaxed);
         std::uint32_t w = ((base & ~(0x00001F00u | kBit14)) & 0x0000FFFFu)
-                        | (ObjectHold::PlayerWandPart() << 8) | (egrpW << 16);
+                        | (ObjectHold::PlayerWandPart() << 8) | (ggrpW << 16);
         if (creating ||
             std::chrono::steady_clock::now() - g_wand.createdAt < std::chrono::milliseconds(kEnableDelayMs))
             w |= kBit14;
         return w;
+    }
+
+    void ShaftWordTick(bool a_shaftMine)
+    {
+        static int s_said = -1;
+        const int  mine   = ObjectHold::PlayerShaftChosen() ? 1 : 0;
+        if (mine != s_said) {
+            s_said = mine;
+            if (mine)
+                logger::info("GENITALS: your HAVOK SHAFT is the choice (hsModel, hsPlayer) - no wand is made, whatever playerWand says ({}); the touch probe, the private worlds' "
+                             "stand-in and the collision word are your shaft's", ObjectHold::PlayerWandOn() ? 1 : 0);
+            else
+                logger::info("GENITALS: the WAND is the choice (your Havok shaft is off: hsModel 0 or hsPlayer 0) - playerWand {}{}", ObjectHold::PlayerWandOn() ? 1 : 0,
+                             ObjectHold::PlayerWandOn() ? ", as before" : ": neither stands");
+        }
+        if (!a_shaftMine) { g_shaftWord.store(0u, std::memory_order_relaxed); return; }
+        const std::uint32_t w = WandComposeWord(false) & ~kBit14, was = g_shaftWord.load(std::memory_order_relaxed);
+        if (!w || w == was) return;
+        logger::info("SHAFT WORD: 0x{:08X} -> 0x{:08X} (HIGGS's live hand word, part {})", was, w, ObjectHold::PlayerWandPart());
+        g_shaftWord.store(w, std::memory_order_relaxed);
     }
 
     void WandLifecycle(void* authWorld)
@@ -1905,11 +2119,17 @@ namespace {
         const bool exposed = GenitalProbe::IsExposed(RE::PlayerCharacter::GetSingleton());
         // 2026-08-23: no player Havok physics during a scene either — the wand is a real collider
         // and would keep shoving the partner while the animation tries to place them.
-        const bool sceneOff = g_sceneSuspend.load(std::memory_order_relaxed);
-        const bool want = ObjectHold::PlayerWandOn() && g_wandSnap.valid && exposed && !sceneOff;
+        const bool sceneOff = SceneGate::PlayerStandsDown();
+
+        const bool shaftMine = ObjectHold::PlayerShaftChosen() || PpbShlong::Owns(0x14u);
+        auto* const you      = RE::PlayerCharacter::GetSingleton();
+        const bool  youAdult = you && !PpbApi::IsExcludedActor(you) && !PpbApi::IsChildActor(you);
+        g_shaftProbeOn = ObjectHold::PlayerShaftChosen() && exposed && !sceneOff && youAdult;
+        ShaftWordTick(shaftMine);
+        const bool want = ObjectHold::PlayerWandOn() && !shaftMine && g_wandSnap.valid && exposed && !sceneOff && youAdult;
         if (g_wand.live) {
             if (g_wand.bhkWorld != authWorld)      DestroyWand(authWorld, "worldChange");
-            else if (!want)                        DestroyWand(authWorld, "off");
+            else if (!want)                        DestroyWand(authWorld, shaftMine ? "your Havok shaft is the choice" : "off");
         }
         if (g_wand.live || !want) return;
         const std::uint32_t word = WandComposeWord(true);
@@ -1941,7 +2161,10 @@ namespace {
     {
         if (!g_wand.live) return;
         const std::uint32_t w = WandComposeWord(false);
-        if (!w || w == g_wand.lastWord) return;
+        static std::uint32_t s_ageGen = 0;
+        const std::uint32_t  ageGen   = AgeGuard::g_gen.load(std::memory_order_acquire);
+        if (!w || (w == g_wand.lastWord && ageGen == s_ageGen)) return;
+        s_ageGen = ageGen;
         void* hkpW = GetHkpWorld(authWorld);
         if (!IsLikelyPointer(hkpW)) return;
         {
@@ -1950,6 +2173,8 @@ namespace {
                 hkpRigidBody* hk = HkOf(mem);
                 if (!hk) continue;
                 hk->getCollidableRw()->setCollisionFilterInfo(w);
+
+                if (static_cast<void*>(hk->getWorld()) == hkpW)
                 fn_UpdateFilter()(hkpW, static_cast<hkpEntity*>(hk),
                                   HK_UPDATE_FILTER_ON_ENTITY_FULL_CHECK,
                                   HK_UPDATE_COLLECTION_FILTER_PROCESS_SHAPE_COLLECTIONS);
@@ -2242,14 +2467,8 @@ namespace {
 
     void HeadLifecycle(void* authWorld, bool beast)
     {
-        // Scene gate: same reason as the wand's — a real collider in the middle of an
-        // OStim/SexLab animation shoves the partner the animation is placing. ⚠ but honour
-        // sceneSuspendHands like the hand rigs do rather than dropping unconditionally: mode 0
-        // means "the user does not want scene suspension", and PPB's scene flag is a global
-        // COUNT of any scene anywhere, so an unconditional drop kills the head box for two NPCs
-        // in another room. (Mode 2, third-person-only, is a hand-rig heuristic that does not
-        // apply to a head collider, so anything non-zero suspends here.)
-        const bool sceneOff = g_sceneSuspend.load(std::memory_order_relaxed) &&
+
+        const bool sceneOff = SceneGate::PlayerStandsDown() &&
                               ObjectHold::SceneSuspendHandsMode() != 0;
         // Beast forms (werewolf / vampire lord) have a head node in a wholly different place and
         // proportion; the dialled offsets would be wrong. Reuse the boxes' own beast gate rather
@@ -2293,6 +2512,8 @@ namespace {
             hkpRigidBody* hk = HkOf(g_head.bodyMem);
             if (hk) {
                 hk->getCollidableRw()->setCollisionFilterInfo(w);
+
+                if (static_cast<void*>(hk->getWorld()) == hkpW)
                 fn_UpdateFilter()(hkpW, static_cast<hkpEntity*>(hk),
                                   HK_UPDATE_FILTER_ON_ENTITY_FULL_CHECK,
                                   HK_UPDATE_COLLECTION_FILTER_PROCESS_SHAPE_COLLECTIONS);
@@ -2398,7 +2619,6 @@ namespace {
                      a[0], a[1], a[2], std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]) +
                      kWandTipPadU, g_wand.lastWord, g_wandSnap.valid ? 1 : 0);
     }
-
 
     // ═════════════════════════════════════════════════════════════════════════════════════════
     //  NULL USERDATA (2026-08-18) — the PLANCK-hit / IWP-stab fix.
@@ -2525,7 +2745,6 @@ namespace HandBox {
     void MarkSessionReloaded()      { g_sessionReloaded.store(true, std::memory_order_relaxed); }
     bool IsSceneSuspended()         { return g_sceneSuspend.load(std::memory_order_relaxed); }
 
-
     // Relaxed store only — physics thread, no allocation, no float math (the collision-callback
     // discipline: this seam has produced a movaps CTD before).
     void NotePhysicsStepDt(float dt)
@@ -2538,13 +2757,13 @@ namespace HandBox {
                                     std::memory_order_relaxed);
     }
 
-
     // ── ReTouch fingertip export (2026-07-24): the mouth-touch gate wants "where is the
     // player's pointing finger" — that is one of OUR boxes. Returns the box CENTER (the boxes
     // are small; the detection thresholds absorb the half-extent).
     bool TipWorldU(int hand, int box, float outU[3])
     {
-        if (hand < 0 || hand > 1 || !g_rig[hand].live) return false;
+
+        if (hand < 0 || hand > 1 || !g_rig[hand].live || HandAway(hand)) return false;
         if (box < 0) box = 0; else if (box > 3) box = 3;
         const BoxDef& d = g_rig[hand].def[box];
         QuatW q;
@@ -2560,10 +2779,82 @@ namespace HandBox {
     }
     bool BoxCenterWorldU(int hand, int box, float outU[3])
     {
-        if (hand < 0 || hand > 1 || !g_rig[hand].live) return false;
+        if (hand < 0 || hand > 1 || !g_rig[hand].live || HandAway(hand)) return false;
         if (box < 0 || box > 3) return false;
         QuatW q;
         BoxWorldPose(hand, g_rig[hand].def[box], outU, q);
+        return true;
+    }
+    bool BoxFrameU(int hand, int box, float cU[3], float R[9], float halfU[3])
+    {
+        if (hand < 0 || hand > 1 || !g_rig[hand].live || HandAway(hand)) return false;
+        if (box < 0 || box > 3) return false;
+        const BoxDef& d = g_rig[hand].def[box];
+        QuatW q;
+        BoxWorldPose(hand, d, cU, q);
+        R[0] = 1.f - 2.f * (q.y * q.y + q.z * q.z); R[1] = 2.f * (q.x * q.y - q.w * q.z);       R[2] = 2.f * (q.x * q.z + q.w * q.y);
+        R[3] = 2.f * (q.x * q.y + q.w * q.z);       R[4] = 1.f - 2.f * (q.x * q.x + q.z * q.z); R[5] = 2.f * (q.y * q.z - q.w * q.x);
+        R[6] = 2.f * (q.x * q.z - q.w * q.y);       R[7] = 2.f * (q.y * q.z + q.w * q.x);       R[8] = 1.f - 2.f * (q.x * q.x + q.y * q.y);
+        for (int k = 0; k < 3; ++k) halfU[k] = d.half[k] * kHavokToSkyrim;
+        return true;
+    }
+
+    bool FingerChainsU(int hand, FingerChains& o)
+    {
+        if (hand < 0 || hand > 1 || !g_rig[hand].live || HandAway(hand) || !g_snap.valid[hand]) return false;
+        if ((g_rig[hand].lastWord & kBit14) || g_boxPart.load(std::memory_order_relaxed) != 4u) return false;
+        const bool   eff = ObjectHold::HandBoxFollowMode() >= 1 && g_eff[hand].valid;
+        const float* hp  = g_snap.pos[hand][kHand];
+        const float* hr  = g_snap.rot[hand][kHand];
+        bool         fin = true;
+        for (int f = 0; f < 4; ++f) {
+            for (int k = 0; k < 3; ++k) {
+                const float* p = g_snap.pos[hand][kF10 + 3 * f + k];
+                if (!eff) {
+                    for (int r = 0; r < 3; ++r) o.p[f][k][r] = p[r];
+                } else {
+                    const float d[3] = { p[0] - hp[0], p[1] - hp[1], p[2] - hp[2] };
+                    float       l[3];
+                    for (int c = 0; c < 3; ++c) l[c] = hr[0 * 3 + c] * d[0] + hr[1 * 3 + c] * d[1] + hr[2 * 3 + c] * d[2];
+                    const float* er = g_eff[hand].rot;
+                    for (int r = 0; r < 3; ++r) o.p[f][k][r] = g_eff[hand].pos[r] + er[r * 3 + 0] * l[0] + er[r * 3 + 1] * l[1] + er[r * 3 + 2] * l[2];
+                }
+                for (int r = 0; r < 3; ++r) fin = fin && std::isfinite(o.p[f][k][r]);
+            }
+            const float* br = g_snap.rot[hand][kF10 + 3 * f + 2];
+            if (!eff) std::memcpy(o.R[f], br, sizeof(o.R[f]));
+            else {
+                float rel[9];
+                Mat3TMul(hr, br, rel);
+                Mat3Mul(g_eff[hand].rot, rel, o.R[f]);
+            }
+            for (int i = 0; i < 9; ++i) fin = fin && std::isfinite(o.R[f][i]);
+        }
+        static_assert(kF10 == 0 && kF22 == 5 && kF32 == 8 && kF42 == 11, "four fingers of three joints, index first");
+        auto* const pl   = RE::PlayerCharacter::GetSingleton();
+        auto* const base = pl ? pl->GetActorBase() : nullptr;
+        o.scale  = g_snap.scale[hand];
+        o.female = base && base->IsFemale();
+        return fin && std::isfinite(o.scale) && o.scale > 0.f;
+    }
+
+    bool ThumbSegmentWorldU(int hand, float aOutU[3], float tipOutU[3])
+    {
+        if (hand < 0 || hand > 1 || !g_rig[hand].live || HandAway(hand) || !g_thumb[hand].ok) return false;
+        const bool eff = g_eff[hand].valid;
+        if (!eff && !g_snap.valid[hand]) return false;
+        const float* rp = eff ? g_eff[hand].pos : g_snap.pos[hand][kHand];
+        const float* rr = eff ? g_eff[hand].rot : g_snap.rot[hand][kHand];
+        float w[2][3];
+        for (int k = 0; k < 2; ++k) {
+            const float* o = g_thumb[hand].off[k];
+            for (int r = 0; r < 3; ++r)
+                w[k][r] = rp[r] + rr[r * 3 + 0] * o[0] + rr[r * 3 + 1] * o[1] + rr[r * 3 + 2] * o[2];
+        }
+        for (int r = 0; r < 3; ++r) {
+            aOutU[r]   = w[0][r];
+            tipOutU[r] = w[1][r] + (w[1][r] - w[0][r]);
+        }
         return true;
     }
 
@@ -2579,6 +2870,85 @@ namespace HandBox {
         return -1;
     }
     std::uint32_t BoxPartLive() { return g_boxPart.load(std::memory_order_relaxed); }   // v11.1b, see HandBox.h
+    std::uint32_t PlayerGroupLive() { return g_playerGroup.load(std::memory_order_relaxed); }
+    std::uint32_t WandWordLive() { return g_wandLive.load(std::memory_order_relaxed) ? (g_wand.lastWord & ~kBit14) : g_shaftWord.load(std::memory_order_relaxed); }
+
+    int PlayerBoxBodies(void** a_out, int a_max, RE::Actor* a_for) {
+        int n = 0;
+        auto put = [&](void* a_b) { if (a_b && n < a_max) a_out[n++] = a_b; };
+        for (const auto& rig : g_rig)
+            if (rig.live) for (void* b : rig.bodyMem) put(b);
+
+        void* mine[8]{};
+        int   nm = 0;
+        if (g_wand.live) { for (void* b : g_wand.bodyMem) mine[nm++] = b; }
+        else nm = PpbShlong::PlayerShaftBodies(mine, 8);
+        if (nm > 0) {
+            auto* const you = RE::PlayerCharacter::GetSingleton();
+            if (a_for && you && !PpbApi::IsExcludedActor(a_for) && !PpbApi::IsChildActor(a_for) && !PpbApi::IsExcludedActor(you) && !PpbApi::IsChildActor(you))
+                for (int i = 0; i < nm; ++i) put(mine[i]);
+        }
+        if (g_head.live) put(g_head.bodyMem);
+        return n;
+    }
+
+    bool HandAway(int hand)
+    {
+        if (hand < 0 || hand > 1) return true;
+        return ObjectHold::HandBoxAwayGate() >= 2 && g_away[hand];
+    }
+    bool HiggsAway(int hand)
+    {
+        if (hand < 0 || hand > 1) return true;
+        if (ObjectHold::HandBoxAwayGate() < 2) return false;
+        return (g_awayMask.load(std::memory_order_relaxed) & (hand == 0 ? kAwayHiggsR : kAwayHiggsL)) != 0;
+    }
+    bool WandWorldU(int hand, float o[3])
+    {
+        if (hand < 0 || hand > 1) return false;
+        return WandPosU(RE::PlayerCharacter::GetSingleton(), hand == 1, o);
+    }
+
+    bool HandReal(int hand, HandRealRead* o)
+    {
+        if (o) *o = HandRealRead{};
+        if (hand < 0 || hand > 1) return false;
+        float w[3];
+        const bool wandOk = WandWorldU(hand, w);
+        if (o) o->wandOk = wandOk;
+        if (!wandOk) return false;
+        float h[3];
+        if (!PpbShlong::FirstPersonHandU(hand, h)) return false;
+        const float d[3] = { h[0] - w[0], h[1] - w[1], h[2] - w[2] };
+        const float u    = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (o) o->handWandU = u;
+        return u <= ObjectHold::HandBoxHiggsWandU();
+    }
+    bool HandRealGateOn()
+    {
+        const float v = ObjectHold::g_tune.handRealGate;
+        return !std::isfinite(v) || v >= 0.5f;
+    }
+    bool HandLost(int hand) { return HandRealGateOn() && !HandReal(hand); }
+    bool HandUntrusted(int hand) { return HandRealGateOn() && (HiggsAway(hand) || !HandReal(hand)); }
+
+    std::uint32_t AwayMaskLive() { return g_awayMask.load(std::memory_order_relaxed); }
+    void NoteAwayDrop(int hand, int kind)
+    {
+        if (hand < 0 || hand > 1) return;
+        if (kind == 0) { ++g_awayDropStamps[hand]; return; }
+        if (kind == 3) { ++g_awayDropGesture[hand]; return; }
+        if (kind == 4) { ++g_awayDropCopy[hand]; return; }
+        if (kind == 1 && !g_rig[hand].live) return;
+        ++g_awayDropProbes[hand];
+    }
+    bool AwayNumbers(int hand, float* awayU, float* higgsWandU)
+    {
+        if (hand < 0 || hand > 1) return false;
+        if (awayU)      *awayU      = g_real[hand].awayU;
+        if (higgsWandU) *higgsWandU = g_real[hand].higgsWandU;
+        return true;
+    }
 
     // ── 2026-08-23: publish the wand for the PROBE EXPORT. See HandBox.h.
     // Deliberately re-derives the endpoints the same way WandSegPose does — INCLUDING the
@@ -2692,10 +3062,7 @@ namespace HandBox {
         const float offZ  = ObjectHold::MouthProbeOffZU();
         const float offX  = ObjectHold::MouthProbeOffXU();
         const float lever = ObjectHold::MouthProbeLeverU();
-        // ★ THE LEVER (round-2 review). The steering arm is ANATOMY — how far the mouth sits in FRONT of the eyes
-        // (~2u: 2-3 cm at this rig's 76.5 u/m) — NOT the box's half-depth. Using halfYU (6u) as the arm raised the
-        // probe to eye level by 30 deg of upward gaze, so a kiss on a TALLER NPC could miss. At level gaze the arm
-        // contributes nothing (forward has no vertical part), so the user's dialled mouthProbeOffZU is unchanged.
+
         float d[3];                                              // anatomical mouth, relative to the box centre
         for (int c = 0; c < 3; ++c)
             d[c] = fy[c] * lever + fz[c] * offZ + fx[c] * offX;
@@ -2733,9 +3100,50 @@ namespace HandBox {
         return g_headSnap.valid;
     }
 
+    int PlayerViewFlat(float posU[3], float fwd[2])
+    {
+        posU[0] = posU[1] = posU[2] = 0.f;
+        fwd[0] = 0.f; fwd[1] = 1.f;
+        auto* pc = RE::PlayerCharacter::GetSingleton();
+        if (!pc) return FaceRule::kYawNone;
+        const RE::NiPoint3 pp = pc->GetPosition();
+        posU[0] = pp.x; posU[1] = pp.y; posU[2] = pp.z;
+        RE::NiAVObject* hmd = nullptr;
+        RE::NiAVObject* upr = nullptr;
+        if (auto* vr = pc->GetVRNodeData()) {
+            hmd = vr->GamepadNode.get();
+            upr = vr->UprightHmdNode.get();
+        }
+        const auto sane = [&](const RE::NiAVObject* nd) {
+            return nd && FaceRule::NodeSane(nd->world.translate.x, nd->world.translate.y, nd->world.translate.z, pp.x, pp.y, pp.z);
+        };
+        if (!sane(hmd)) hmd = nullptr;
+        if (!sane(upr)) upr = nullptr;
+        RE::NiAVObject* use  = hmd ? hmd : upr;
+        int             node = hmd ? FaceRule::kHmd : FaceRule::kUpright;
+        if (hmd && upr && FaceRule::NodesDisagree(hmd->world.rotate.entry[0][1], hmd->world.rotate.entry[1][1], upr->world.rotate.entry[0][1], upr->world.rotate.entry[1][1])) {
+            use  = upr;
+            node = FaceRule::kUprightTie;
+        }
+        if (use) {
+            posU[0] = use->world.translate.x; posU[1] = use->world.translate.y; posU[2] = use->world.translate.z;
+            if (FaceRule::FlatForward(use->world.rotate.entry[0][1], use->world.rotate.entry[1][1], fwd[0], fwd[1])) return node;
+        }
+        FaceRule::YawForward(pc->GetAngleZ(), fwd[0], fwd[1]);
+        return use ? FaceRule::kYawFlat : FaceRule::kYawNone;
+    }
+
     int WandProbeSegments(float aOutU[2][3], float bOutU[2][3], float* rOutU)
     {
         if (!aOutU || !bOutU || !rOutU) return 0;
+
+        if (ObjectHold::PlayerShaftChosen()) {
+            if (!g_shaftProbeOn) return 0;
+            ShaftSegs::Caps c;
+            if (PpbShlong::PlayerShaftCapsU(c))
+                if (const int k = ShaftSegs::Fold(c, aOutU, bOutU, *rOutU); k > 0) return k;
+            if (!g_wandSnap.valid) return 0;
+        } else
         if (!g_wand.live || !g_wandSnap.valid) return 0;
         *rOutU = ObjectHold::PlayerWandR();
         int n = 0;
@@ -2911,9 +3319,11 @@ namespace HandBox {
 
     int FilterDecision(std::uint32_t infoA, std::uint32_t infoB)
     {
+
+        if (AgeGuard::HisNever(infoA, infoB)) return 2;
         // gated on relaxed atomics — idle cost is a couple of loads + compares
         const bool boxLive  = g_boxLive.load(std::memory_order_relaxed);
-        const bool wandLive = g_wandLive.load(std::memory_order_relaxed);
+        const bool wandLive = g_wandLive.load(std::memory_order_relaxed) || g_shaftWord.load(std::memory_order_relaxed) != 0u;
         const bool headLive = g_headLive.load(std::memory_order_relaxed);
         if (!boxLive && !wandLive && !headLive) return 0;
         const std::uint32_t grp  = g_boxGroup.load(std::memory_order_relaxed);     // OUR group
@@ -2928,7 +3338,8 @@ namespace HandBox {
             return (f & 0x7Fu) == kHiggsLayer && (f & kBit15) != 0 && (f >> 16) == grp;
         };
         const auto isBox  = [&](std::uint32_t f) { return isOurs(f) && ((f >> 8) & 0x1Fu) == part; };
-        const auto isWand = [&](std::uint32_t f) { return isOurs(f) && ((f >> 8) & 0x1Fu) == wpart; };
+        const std::uint32_t wgrp  = g_wandGroup.load(std::memory_order_relaxed);
+        const auto isWand = [&](std::uint32_t f) { return (f & 0x7Fu) == kHiggsLayer && (f & kBit15) != 0 && (f >> 16) == wgrp && ((f >> 8) & 0x1Fu) == wpart; };
         const auto isHead = [&](std::uint32_t f) { return isOurs(f) && ((f >> 8) & 0x1Fu) == hpart; };
 
         const bool bA = isBox(infoA),  bB = isBox(infoB);
@@ -2971,8 +3382,9 @@ namespace HandBox {
             const unsigned      ol = ow & 0x7Fu;
             if ((ol == 8u || ol == 32u || ol == 33u) && (ow >> 16) == pgrp)
                 return 2;                                 // our own body — never
-            // wand vs HIGGS's own hand/weapon stays COLLIDE by design: that is the player
-            // touching himself with his own hand, which is the whole point of the wand.
+            if (ol == 30u && wgrp != grp)
+                return 2;
+
         }
 
         // ── BELT 2 (boxes): the player's OWN ragdoll, same reasoning as BELT 1.
@@ -3063,6 +3475,8 @@ namespace HandBox {
         DestroyWand(fresh, "load");
         DestroyHead(fresh, "load");
         g_wandSnap = WandSnap{};
+        g_shaftProbeOn = false;
+        g_shaftWord.store(0u, std::memory_order_relaxed);
         g_headSnap = HeadSnap{};
         g_slabBase[0] = SlabBase{};    // HIGGS rebuilds its bodies across a load —
         g_slabBase[1] = SlabBase{};    // baselines recaptured on first sight of the new ones
@@ -3072,5 +3486,10 @@ namespace HandBox {
         g_rel[0] = RelState{}; g_rel[1] = RelState{};   // relation re-learns on the new HIGGS bodies
         g_prevPlayerPosValid = false;      // never warp across a load's position jump
         g_logFirstIgnore.store(false, std::memory_order_relaxed);
+
+        g_real[0] = RealHand{}; g_real[1] = RealHand{};
+        g_away[0] = g_away[1] = true;
+        g_awayMask.store(HandBox::kAwayBoxR | HandBox::kAwayBoxL | HandBox::kAwayHiggsR | HandBox::kAwayHiggsL,
+                         std::memory_order_relaxed);
     }
 }

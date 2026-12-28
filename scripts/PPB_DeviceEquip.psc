@@ -62,6 +62,46 @@ Function DoEquip(Int actorId, Int heldId, Int baseId, Int preventUnequip = 0) Gl
     akTarget.EquipItemEx(akBase, 0, preventUnequip != 0, true)
     akTarget.QueueNiNodeUpdate()
 EndFunction
+
+; ================================================================
+; ★ 2026-09-20 (report 45, THE MOONWALK): the console release verbs.
+;
+; Bandits who were ragdolled (combat knockdown, PPB sweep, a captive pose that
+; went to ragdoll) come back up and "moonwalk": they turn, retreat, target
+; furniture, stumble when pushed, draw and land attacks - and never translate.
+; Every engine flag the DLL can read measures IDENTICAL to a healthy walking
+; bandit, so the last suspects are the two Papyrus holds the pose mods apply
+; and can fail to release: Actor.SetDontMove (Yield To Me, SeverActions) and
+; Actor.SetRestrained (Diary of Mine - and SeverActions' own source names
+; SetRestrained as "the 'fighting to move in place' report", i.e. this bug).
+;
+; Skyrim VR has no `cf` console command, and the DLL cannot call these on an
+; OBJECT (the same upcast refusal documented above for DoEquip), so the DLL
+; passes the FormID and THIS script calls the exact native the pose mods call.
+; mode 1 = SetDontMove(false), mode 2 = SetRestrained(false). Whichever verb
+; makes her walk names the mechanism - proof by cure, the pattern that solved
+; the crooked-NPC bug (report 43).
+; ================================================================
+Function ReleaseMovement(Int actorId, Int mode) Global
+    Actor a = Game.GetFormEx(actorId) as Actor
+    if !a
+        return
+    endif
+    if mode == 1
+        a.SetDontMove(false)
+    elseif mode == 2
+        a.SetRestrained(false)
+    ; ── modes 3/4 (report 45, the HOLD GUARD): LAND a deferred hold. The DLL's gate held back a
+    ; SetDontMove/SetRestrained(true) that a captive/pose mod issued while she was ragdolled or
+    ; airborne; once she is standing and grounded the DLL dispatches THIS with mode 3/4, the call
+    ; goes back through the same gate (she is grounded now -> pass) and reaches the game's native.
+    ; The hold lands exactly as its owner intended, just not mid-get-up.
+    elseif mode == 3
+        a.SetDontMove(true)
+    elseif mode == 4
+        a.SetRestrained(true)
+    endif
+EndFunction
 ; The failed-gesture eject: a give (e.g. Gift by Hand, if enabled) swallowed a
 ; device that did NOT equip - put it back into the world at her feet.
 Function DoEject(Int actorId, Int baseId, Int count) Global
@@ -78,7 +118,7 @@ EndFunction
 ;
 ; This function is the DD branch only — generic armor is unequipped natively
 ; by the DLL. DD devices must go through zadlibs or their scripts re-equip
-; them, and the user's rule stands: locked / quest devices RESIST with a
+; them, and the rule stands: locked / quest devices RESIST with a
 ; message ("key matters"). zadlibs itself enforces the same contract via
 ; genericonly=true in UnlockDeviceByKeyword (zadlibs.psc:507-513).
 ;
@@ -98,7 +138,7 @@ Function DoUnequipDevice(Int actorId, Int wornId, Float leftHand, Float fromFing
         Debug.Notification("Devious Devices is not responding.")
         return
     endif
-    ; The user's difficulty rule, enforced FIRST and loudly.
+    ; The difficulty rule, enforced FIRST and loudly.
     if rendered.HasKeyword(libs.zad_QuestItem) || rendered.HasKeyword(libs.zad_BlockGeneric)
         ; 2026-09-13 (VRTE integration review P9): a quest / block-generic device is not a key problem - no key opens it.
         Debug.Notification("That device will not come off.")

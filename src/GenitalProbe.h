@@ -1,25 +1,7 @@
+// GenitalProbe.h - is the player exposed, and how far is he raised (declarations)
 #pragma once
 
-// ═══════════════════════════════════════════════════════════════════════════════════════════
-// GENITAL PROBE (2026-08-02) — RESEARCH INSTRUMENT ONLY. Reads nothing, writes nothing,
-// creates no collision. It exists to answer ONE question before any male-body capsule code
-// is written:
-//
-//     WHICH SIGNAL TRUTHFULLY REPORTS "this male's schlong is currently exposed"?
-//
-// Why it is needed: the XP32 superset PPB ships carries the full SOS bone chain
-// (NPC GenitalsBase [GenBase], NPC Genitals01..06, NPC GenitalsScrotum, L/R GenitalsScrotum)
-// on the FEMALE skeleton as well as the male, so bone presence is NOT a sex test and NOT a
-// dress test. Candidate signals, all logged side by side so one VR session settles it:
-//
-//   nodes    — are the Genitals* nodes in the actor's 3D tree at all?
-//   geom     — is there GEOMETRY skinned under/near that chain (the actual schlong mesh)?
-//   hidden   — is that geometry flagged NiAVObject::Flag::kHidden (SOS's likely hide path)?
-//   bodyArmo — is a body-slot (32) armor equipped, and does it carry SOS_Revealing?
-//
-// The user dresses/undresses a male NPC in VR; whichever column flips in lockstep with what
-// they SEE is the signal the future rig may trust. Ships OFF (genProbe 0).
-// ═══════════════════════════════════════════════════════════════════════════════════════════
+#include <cstdint>
 
 namespace RE { class Actor; }
 
@@ -65,4 +47,13 @@ namespace GenitalProbe {
     bool HasVisibleGenGeometry(RE::Actor* actor, int* outVisible = nullptr,
                                int* outHidden = nullptr, char* outName = nullptr,
                                int nameCap = 0);
+
+    int  ShowingMode();
+    struct ShowingWhy {
+        bool          showing = false, biped = false, d3 = false, fromSkin = false, sosCovered = false;
+        std::uint32_t item = 0, addon = 0;
+        int           shapes = 0, gen06 = 0, gen06Hidden = 0;
+        char          itemName[64] = "", model[112] = "", shape[64] = "", cover[64] = "";
+    };
+    bool ShowingInSlot52(RE::Actor* actor, ShowingWhy* out = nullptr);
 }

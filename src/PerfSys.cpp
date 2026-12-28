@@ -1,25 +1,66 @@
+// PerfSys.cpp - the frame master: the order in which PPB's systems run each frame, and the collision filter
 #include "PCH.h"
 #include "PerfSys.h"
 #include "Tuning.h"        // ObjectHold::Perf* accessors
+#include "WdRule.h"
 #include "DismemberGuard.h"
 #include "Interop.h"       // Interop::GetHiggs / IsActorGrabbedByPlayer
 #include "HiggsInterface.h"
 #include "NpcFingerTest.h" // NpcFinger::FilterDecision/OnFrame — spliced into FilterCB + the frame lambda
+#include "PoseSmooth.h"
 #include "HandBox.h"
 #include "FsmpLink.h"
 #include "PpbApi.h"
 #include "DeviceGesture.h"
 #include "HoldPool.h"
+#include "HiggsDropTag.h"
 #include "HandStop.h"
 #include "PushStep.h"       // HandBox::FilterDecision/OnFrame/RegisterHiggs — same splice points
 #include "Orifice.h"      // Orifice::Sweep — the gate-independent teardown (see the lambda below)
 #include "RayTel.h"       // RayTel::OnFrame — raycast/query telemetry arm + 1 Hz report (knob-gated, ships OFF)
+#include "breast/Softbody.h"
+#include "breast/OwnSkin.h"
+#include "breast/SkinMesh.h"
+#include "WeaponSwing.h"
+#include "butt/HavokButt.h"
+#include "tail/HavokTail.h"
+#include "shlong/HavokShlong.h"
+#include "lips/HavokLips.h"
+#include "pelvis/HavokPelvis.h"
+#include "OStrandsLink.h"
+#include "LegSet.h"
+#include "WcBody.h"
+#include "RigWorld.h"
+#include "breast/PrivateWorld.h"
+#include "PpbCheck.h"
+#include "PcwCheck.h"
+#include "MtpProbe.h"
+#include "FrameLanes.h"
+#include "PerfCut.h"
+#include "TestSeq.h"
+#include "EpochRule.h"
+#include "PPBHook.h"
+#include "HavokMeter.h"
+#include "HopLog.h"
+#include "NodeMemo.h"
+#include "AirMovers.h"
 
 #include <atomic>
 #include <iterator>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <string>
+#include <thread>
+#ifndef NOMINMAX
+#   define NOMINMAX
+#endif
+#include <Windows.h>
+#include <DbgHelp.h>
+#pragma comment(lib, "Dbghelp.lib")
 
 namespace logger = SKSE::log;
 
@@ -44,8 +85,47 @@ namespace {
 
     using CFRes = Higgs::IHiggsInterface001::CollisionFilterComparisonResult;
 
+    void MtpStepLine() {
+        if (!MtpProbe::g_armed) return;
+        static auto          s_t0    = std::chrono::steady_clock::now();
+        static std::uint64_t s_steps = 0, s_thr = 0;
+        const auto           now     = std::chrono::steady_clock::now();
+        if (now - s_t0 < std::chrono::seconds(10)) return;
+        s_t0 = now;
+        const std::uint64_t st = MtpProbe::g_steps.load(std::memory_order_relaxed), th = MtpProbe::g_threaded.load(std::memory_order_relaxed);
+        const std::uint64_t ds = st - s_steps, dth = th - s_thr;
+        s_steps = st;
+        s_thr   = th;
+        std::uint32_t forced = 0;
+        const int     path   = PpbBreast::PrivateWorld::MtpPath(nullptr, nullptr, &forced);
+        logger::info("MTP STEP (10 s): {} game Havok steps, {} of them with the game's filter asked from another thread = run on several threads ({:.0f} %) | "
+                     "private worlds built as type 2 this session {} | the engine worker's router call: {}", ds, dth,
+                     ds ? 100.0 * static_cast<double>(dth) / static_cast<double>(ds) : 0.0, forced,
+                     path == 1 ? "Multithreaded Physics NG's hook (accepted, pcwWithMtp 1)" : path == 0 ? "the game's own" : "not read yet");
+    }
+
     CFRes FilterCB(void*, std::uint32_t infoA, std::uint32_t infoB)
     {
+
+        MtpProbe::FilterNote();
+
+        if (LegSet::FilterDecision(infoA, infoB) == 2) return CFRes::Ignore;
+
+        WcBody::NoteFilterAsk(infoA, infoB);
+
+        if (const CFRes b = PpbBreast::Softbody::Filter(infoA, infoB); b != CFRes::Continue) return b;
+
+        if (int d = PpbButt::FilterDecision(infoA, infoB))
+            return d == 1 ? CFRes::Collide : CFRes::Ignore;
+
+        if (int d = PpbTail::FilterDecision(infoA, infoB))
+            return d == 1 ? CFRes::Collide : CFRes::Ignore;
+
+        if (int d = PpbShlong::FilterDecision(infoA, infoB))
+            return d == 1 ? CFRes::Collide : CFRes::Ignore;
+
+        if (int d = PpbWeapon::FilterDecision(infoA, infoB))
+            return d == 1 ? CFRes::Collide : CFRes::Ignore;
         // NPC FINGER TEST + HAND BOXES (2026-07-09): spliced AHEAD of the perf rules —
         // first non-Continue wins in HIGGS's dispatch, so a finger/box decision must
         // preempt the thigh/pelvis logic below. Both early-out on one relaxed "live"
@@ -254,6 +334,167 @@ namespace {
 
 }   // namespace
 
+namespace {
+    std::atomic<std::int64_t> g_wdHbMs{ 0 };
+    std::atomic<const char*>  g_wdStep{ "none" };
+    std::atomic<bool>         g_wdStarted{ false };
+
+    std::atomic<std::int64_t> g_wdDrawMs{ 0 };
+    std::wstring              g_wdDir;
+
+    std::int64_t WdNowMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void WdStamp(char* buf, std::size_t n, const char* fmt)
+    {
+        const std::time_t t = std::time(nullptr);
+        std::tm lt{};
+        localtime_s(&lt, &t);
+        std::strftime(buf, n, fmt, &lt);
+    }
+
+    void WdLine(const char* msg)
+    {
+        std::FILE* f = nullptr;
+        if (_wfopen_s(&f, (g_wdDir + L"\\PPB_watchdog.log").c_str(), L"a") != 0 || !f) return;
+        char ts[32];
+        WdStamp(ts, sizeof ts, "%Y-%m-%d %H:%M:%S");
+        std::fprintf(f, "[%s] %s\n", ts, msg);
+        std::fclose(f);
+    }
+
+    bool WdDump(char* nameOut, std::size_t n)
+    {
+        char stamp[32];
+        WdStamp(stamp, sizeof stamp, "%Y%m%d_%H%M%S");
+        std::snprintf(nameOut, n, "PPB_hang_%s.dmp", stamp);
+        const std::wstring path = g_wdDir + L"\\" + std::wstring(nameOut, nameOut + std::strlen(nameOut));
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        const auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory |
+                                                     MiniDumpWithHandleData | MiniDumpWithUnloadedModules);
+        const BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), h, type, nullptr, nullptr, nullptr);
+        CloseHandle(h);
+        return ok != FALSE;
+    }
+
+    void WdLoop()
+    {
+        bool reported = false, dumped = false;
+        bool         stillSaid = false;
+        std::int64_t stillFrom = 0;
+        std::int64_t pausedSeen = 0, stallFrom = 0, lastLine = 0;
+        char line[512];
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            const int mode = ObjectHold::HangWatch();
+            const std::int64_t hb = g_wdHbMs.load(std::memory_order_relaxed);
+            if (mode <= 0 || hb == 0) { reported = dumped = false; stillSaid = false; continue; }
+            const std::int64_t now = WdNowMs();
+            if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) pausedSeen = now;
+
+            WdRule::In wdIn;
+            wdIn.now        = now;
+            wdIn.hb         = hb;
+            wdIn.pausedSeen = pausedSeen;
+            wdIn.drawn      = g_wdDrawMs.load(std::memory_order_relaxed);
+            wdIn.drawnOn    = ObjectHold::HangWatchDrawnOn();
+            const WdRule::Out wdOut = WdRule::Decide(wdIn);
+            const std::int64_t alive = wdOut.alive;
+            const std::int64_t silent = wdOut.silent;
+            if (wdOut.worldStill && !stillSaid) {
+                stillSaid = true;
+                stillFrom = now - wdOut.gameSilent;
+                std::snprintf(line, sizeof line,
+                              "GAME WORLD STILL %.1f s while the main thread still draws frames (the last %.0f ms ago) - NOT a hang: a pause the game's "
+                              "menu counter does not count (the SteamVR dashboard, the headset off, the window's focus ...) - no minidump (hangWatchDrawn 1)",
+                              wdOut.gameSilent / 1000.0, static_cast<double>(now - wdIn.drawn));
+                WdLine(line);
+            } else if (stillSaid && wdOut.gameSilent < WdRule::kSilentMs) {
+                stillSaid = false;
+                std::snprintf(line, sizeof line, "game world moving again after %.1f s still (frames were drawn while it stood)", (now - stillFrom) / 1000.0);
+                WdLine(line);
+            }
+            const char* step = g_wdStep.load(std::memory_order_relaxed);
+            const bool inPpb = std::strcmp(step, "frame.exit") != 0;
+            if (silent < 2000) {
+                if (reported) {
+                    std::snprintf(line, sizeof line, "main thread RESUMED after %.1f s silent (last PPB step marker '%s')",
+                                  (now - stallFrom) / 1000.0, step);
+                    WdLine(line);
+                }
+                reported = dumped = false;
+                continue;
+            }
+            if (!reported) {
+                reported = true; stallFrom = alive; lastLine = now;
+                std::snprintf(line, sizeof line,
+                              "MAIN THREAD SILENT %.1f s (game not paused) - %s '%s'", silent / 1000.0,
+                              inPpb ? "INSIDE PPB's frame work, last step marker" :
+                                      "OUTSIDE PPB (PPB's frame callback had finished) - last marker", step);
+                WdLine(line);
+            } else if (now - lastLine >= 5000) {
+                lastLine = now;
+                std::snprintf(line, sizeof line, "still silent %.1f s - last PPB step marker '%s'", silent / 1000.0, step);
+                WdLine(line);
+            }
+            if (mode >= 2 && !dumped && silent >= 5000) {
+                dumped = true;
+                char name[64] = "?";
+                const bool ok = WdDump(name, sizeof name);
+                std::snprintf(line, sizeof line, ok ? "minidump written: %s (all thread stacks - send it for analysis)"
+                                                    : "minidump FAILED (%s)", name);
+                WdLine(line);
+            }
+        }
+    }
+
+    struct FrontClock {
+        std::chrono::steady_clock::time_point at{};
+        std::uint64_t                         frames{ 0 }, hits{ 0 }, first{ 0 };
+        double                                us[3]{};
+        bool                                  on{ false };
+        double                                more[6]{};
+    } g_front;
+    struct FrontLap {
+        double t{ 0.0 };
+        bool   on{ false };
+        void   Start() {
+            on = TestSeq::Running();
+            if (on) t = RigWorld::SeatsNowUs();
+        }
+        void End(int a_k) const {
+            if (on) g_front.more[a_k] += RigWorld::SeatsNowUs() - t;
+        }
+    };
+    void FrontFrame(const double (&a_us)[3])
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (!g_front.on) {
+            g_front       = FrontClock{};
+            g_front.on    = true;
+            g_front.at    = now;
+            g_front.hits  = NodeMemo::g_hits;
+            g_front.first = NodeMemo::g_first;
+            return;
+        }
+        ++g_front.frames;
+        for (int k = 0; k < 3; ++k) g_front.us[k] += a_us[k];
+        if (now - g_front.at < std::chrono::seconds(10)) return;
+        const double f = static_cast<double>(g_front.frames);
+        logger::info("PERF FRONT (10 s): gate {:.1f} us, shaft {:.1f} us, scan {:.1f} us per frame | memo {:.1f} hits + {:.1f} first look-ups per frame | gate = the mouth gate, her eyes "
+                     "and the finger rigs; scan = the whole touch API tick; {} frames, nodeMemo {} | test-only | (B114) more of it, us per frame: pose watch {:.1f}, heels' watch {:.1f}, "
+                     "passengers' watch {:.1f}, Havok tail + tail scan {:.1f}, Havok breast (with the wait for PPB's workers and the PCW host's early half) {:.1f}, behind the start {:.1f}",
+                     g_front.us[0] / f, g_front.us[1] / f, g_front.us[2] / f, static_cast<double>(NodeMemo::g_hits - g_front.hits) / f,
+                     static_cast<double>(NodeMemo::g_first - g_front.first) / f, g_front.frames, PerfCut::Mode(ObjectHold::g_tune.nodeMemo),
+                     g_front.more[0] / f, g_front.more[1] / f, g_front.more[2] / f, g_front.more[3] / f, g_front.more[4] / f, g_front.more[5] / f);
+        g_front.on = false;
+    }
+}   // namespace
+
 namespace PerfSys {
 
     void RegisterHiggs()
@@ -262,28 +503,167 @@ namespace PerfSys {
         auto* h = Interop::GetHiggs();
         if (!h) return;                                        // retried at kDataLoaded
         h->AddCollisionFilterComparisonCallback(&FilterCB);
+
+        h->AddPreVrikPreHiggsCallback([]() { PpbShlong::PreVrikCapture(); });
+        h->AddPreVrikPostHiggsCallback([]() { PpbShlong::PreVrikHandWrite(); });
+        PpbShlong::NoteHiggsSeats();
         h->AddPostVrikPostHiggsCallback([]() {
+            PerfSys::MarkStep("frame.enter");
+            FrameLanes::NoteFrameCallback(true);
+            RigWorld::SeatB();
+            FrontLap lap;
+            lap.Start();
+            PoseSmooth::OnFrame();
+            lap.End(0);
+            HopLog::OnFrame();
+            JitRec::Frame();
             PerfSys::OnFrame();
+
+            TestSeq::OnFrame();
+
+            PcwCheck::OnFrame();
+            PerfCut::Tick();
+
+            PhysSteps::Tick();
+
+            lap.Start();
+            ArmIK::HeelRetOnFrame();
+            lap.End(1);
+
+            lap.Start();
+            ArmIK::PassengerOnFrame();
+            lap.End(2);
+            ArmIK::CacheRootSweep();
+            PpbEpoch::Sweep();
+            const bool front = TestSeq::Running();
+            double     frontUs[3]{};
+            double     frontT = front ? RigWorld::SeatsNowUs() : 0.0;
+            {
+                const NodeMemo::Scope nodeMemo;
             NpcFinger::OnFrame();   // finger-rig frame counter + stale/retarget/knob-off destroys
+            }
+            if (front) frontUs[0] = RigWorld::SeatsNowUs() - frontT;
+
+            const float dt = RE::GetSecondsSinceLastFrame();
+            PpbAir::OnFrame(dt);
+
+            lap.Start();
+            PpbTail::OnFrame();
+            lap.End(3);
+
+            if (front) frontT = RigWorld::SeatsNowUs();
+            PpbShlong::OnFrame(dt);
+            if (front) frontUs[1] = RigWorld::SeatsNowUs() - frontT;
             FsmpLink::OnFrame();    // SMP-link deferred logging (stage 1)
             Orifice::Sweep();       // gate-independent teardown: restore any bone ring whose actor
                                     // stopped reaching the drive seam (dismembered, left the driven
                                     // set). Self-throttled; instant no-op while nothing is held.
+            if (front) frontT = RigWorld::SeatsNowUs();
             PpbApi::OnFrame();      // touch API tick: scan, contact table, events, snapshot
+            if (front) {
+                frontUs[2] = RigWorld::SeatsNowUs() - frontT;
+                FrontFrame(frontUs);
+            }
+            PpbCheck::OnFrame();
             DeviceGesture::OnFrame();
             HoldPool::OnFrame();         // 1 Hz: release held actors who died or left the world
-            // (DeviceGesture = hand-gesture device layer: equip / eject / undress /
-                                        // plug. AFTER PpbApi::OnFrame so it reads THIS frame's
-                                        // contact snapshot, which is the whole input it needs.
+            HiggsDropTag::OnFrame();
+
             HandStop::OnFrame();
             PushStep::OnFrame();        // trunk pressure -> engine bump-walk (knob pushStep)        // hand-vs-NPC penetration probe (stage 1 of the
                                         // PCVR-style hand clamp). After PpbApi::OnFrame: it
                                         // reads this frame's contact snapshot, nothing else.
             HandBox::OnFrame();     // frame counter + deferred telemetry (2026-07-10 lag fix: the
                                     // pose snapshot moved into HandBox's first PrePhysicsStep fire)
-            RayTel::OnFrame();      // 2026-08-22 raycast/query telemetry: arm/disarm on the `rayTel`
-                                    // knob edge + the ~1 Hz report line. Knob 0 (shipping default) =
-                                    // one float read and return; the vtable slots hold vanilla.
+            RayTel::OnFrame();
+
+            PpbBreast::SkinMesh::CensusFrame();
+
+            PpbBreast::OwnSkin::Frame();
+
+            static std::uint64_t s_breastFrame = 0;
+
+            HopLog::Lap(HopLog::kSegMisc);
+            const bool  rigHost = RigWorld::LatchFrame();
+
+            lap.Start();
+            if (rigHost && RigWorld::PcwFrame()) {
+                PerfSys::MarkStep("frame.rigworld.early");
+                const double joinUs = PpbBreast::PrivateWorld::JoinAll();
+                RigWorld::OnFrameEarly(dt);
+                PerfSys::MarkStep("frame.breast");
+                PpbBreast::Softbody::OnFrame(dt, ++s_breastFrame, true, &joinUs);
+            } else
+                PpbBreast::Softbody::OnFrame(dt, ++s_breastFrame, rigHost);
+            lap.End(4);
+            if (rigHost) RigWorld::NoteBreastDone();
+            HopLog::Lap(HopLog::kSegBreast);
+
+            RigWorld::SeatFrame* const seats = RigWorld::SeatsBegin();
+            double                     seatT = seats ? RigWorld::SeatsNowUs() : 0.0;
+
+            LegSet::OnFrame(dt);
+            if (seats) {
+                const double n = RigWorld::SeatsNowUs();
+                seats->legUs   = n - seatT;
+                seatT          = n;
+            }
+            HopLog::Lap(HopLog::kSegLeg);
+
+            WcBody::OnFrame(dt);
+            if (seats) {
+                const double n = RigWorld::SeatsNowUs();
+                seats->wcUs    = n - seatT;
+                seatT          = n;
+            }
+            HopLog::Lap(HopLog::kSegWc);
+
+            PpbWeapon::OnFrame(dt);
+            if (seats) {
+                const double n = RigWorld::SeatsNowUs();
+                seats->wpnUs   = n - seatT;
+                seatT          = n;
+            }
+
+            PpbButt::OnFrame(dt, rigHost);
+            if (seats) {
+                seats->buttUs = RigWorld::SeatsNowUs() - seatT;
+                RigWorld::SeatsEnd();
+            }
+
+            PpbLips::OnFrame(dt, rigHost);
+
+            PpbPelvis::OnFrame(dt, rigHost);
+
+            PpbStrands::OnFrame(rigHost);
+            HopLog::Lap(HopLog::kSegWpn);
+
+            if (rigHost) {
+                PerfSys::MarkStep("frame.rigworld");
+                RigWorld::OnFrame(dt);
+                PpbBreast::PrivateWorld::StartAll();
+                lap.Start();
+                RigWorld::AfterStart();
+                lap.End(5);
+            } else if (RigWorld::TenantSeat()) {
+
+                PerfSys::MarkStep("frame.rigtenants");
+                RigWorld::OnFrameHostOff(dt);
+            }
+            WcBody::FrameEnd();
+            HopLog::Lap(HopLog::kSegHost);
+
+            PpbBreast::PrivateWorld::OverlapReceipt(ObjectHold::PcwOverlapLogOn());
+
+            PpbBreast::PrivateWorld::SetDealByCost(ObjectHold::PcwDealByCostOn());
+
+            PpbBreast::PrivateWorld::SetWorkerCcd(ObjectHold::PcwWorkerCcdOn(), TestSeq::Running());
+
+            HavokMeter::OnFrame();
+            MtpStepLine();
+            HopLog::Lap(HopLog::kSegTail);
+            FrameLanes::NoteFrameCallback(false);
+            PerfSys::MarkStep("frame.exit");
         });
         HandBox::RegisterHiggs();   // PrePhysicsStep callback (vfunc 21) — same handshake site, idempotent
         g_higgsRegistered = true;
@@ -373,6 +753,43 @@ namespace PerfSys {
                 else
                     logger::warn("PPBGAIN: could not set {} (getOk={} setOk={})",
                                  kName[gi], gotOk ? 1 : 0, setOk ? 1 : 0);
+            }
+        }
+
+        {
+            static int    s_lastSelf = -1;
+            static bool   s_haveOrig = false;
+            static double s_orig     = 0.0;
+            static constexpr const char* kSelf = "doBipedSelfCollisionForNPCs";
+            const float wantF = ObjectHold::PlanckSelfCollideNpc();
+            const int   want  = wantF >= -0.5f ? (wantF > 0.5f ? 1 : 0) : -1;
+            if (want != s_lastSelf) {
+                s_lastSelf = want;
+                if (want >= 0) {
+                    double before = -1.0, after = -1.0;
+                    const bool gotOk = DismemberGuard::PlanckGetSetting(kSelf, before);
+                    if (gotOk && !s_haveOrig) { s_haveOrig = true; s_orig = before; }
+                    const bool setOk  = DismemberGuard::PlanckSetSetting(kSelf, want ? 1.0 : 0.0);
+                    const bool backOk = DismemberGuard::PlanckGetSetting(kSelf, after);
+                    if (gotOk && setOk && backOk)
+                        logger::info("PLANCKSELF set {} {:.0f} -> {} (planckSelfCollideNpc {:g}) -> read back {:.0f}{}", kSelf, before, want, wantF,
+                                     after, after == static_cast<double>(want) ? "" : " - NOT the value asked for");
+                    else
+                        logger::warn("PLANCKSELF could not set {} (getOk={} setOk={} readBackOk={}) - PLANCK absent, or its settings vtable "
+                                     "moved (Get/SetSettingDouble at slots 13/14)", kSelf, gotOk ? 1 : 0, setOk ? 1 : 0, backOk ? 1 : 0);
+                } else if (s_haveOrig) {
+                    s_haveOrig = false;
+                    double before = -1.0, after = -1.0;
+                    const bool gotOk  = DismemberGuard::PlanckGetSetting(kSelf, before);
+                    const bool setOk  = DismemberGuard::PlanckSetSetting(kSelf, s_orig);
+                    const bool backOk = DismemberGuard::PlanckGetSetting(kSelf, after);
+                    if (gotOk && setOk && backOk)
+                        logger::info("PLANCKSELF released (planckSelfCollideNpc back to -1): {} {:.0f} -> PLANCK's own {:.0f} written back -> read "
+                                     "back {:.0f}", kSelf, before, s_orig, after);
+                    else
+                        logger::warn("PLANCKSELF could not write PLANCK's own {} {:.0f} back (getOk={} setOk={} readBackOk={})", kSelf, s_orig,
+                                     gotOk ? 1 : 0, setOk ? 1 : 0, backOk ? 1 : 0);
+                }
             }
         }
         // refresh the callback's hot caches from the tuning file (1 Hz reload)
@@ -520,6 +937,7 @@ namespace PerfSys {
         g_state.clear();
         g_nearestId.store(0, std::memory_order_relaxed);
         g_twoHeld = false;
+        g_wdHbMs.store(0, std::memory_order_relaxed);
     }
 
     // Nearest driven actor elected in OnFrame (0 = none) — NpcFingerTest's
@@ -537,6 +955,11 @@ namespace PerfSys {
         return g_higgsRegistered;
     }
 
+    std::uint64_t FrameNo()
+    {
+        return g_frame.load(std::memory_order_relaxed);
+    }
+
     // 2026-08-22 (RayTel): tier split of the actors driven in the last 3 frames.
     void TierCensus(int& a_full, int& a_reduced, int& a_core)
     {
@@ -552,5 +975,254 @@ namespace PerfSys {
                 default:            ++a_core;    break;
             }
         }
+    }
+
+    void DrivenCensus(std::vector<std::uint32_t>& a_ids)
+    {
+        a_ids.clear();
+        const std::uint64_t frame = g_frame.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> g(g_mx);
+        for (auto& [id, st] : g_state)
+            if (frame - st.lastSeenFrame <= 3) a_ids.push_back(id);
+    }
+    void MarkStep(const char* staticStepName)
+    {
+        g_wdStep.store(staticStepName ? staticStepName : "?", std::memory_order_relaxed);
+        g_wdHbMs.store(WdNowMs(), std::memory_order_relaxed);
+    }
+
+    void MarkDrawn()
+    {
+        g_wdDrawMs.store(WdNowMs(), std::memory_order_relaxed);
+    }
+
+    void WatchdogStart()
+    {
+        bool expected = false;
+        if (!g_wdStarted.compare_exchange_strong(expected, true)) return;
+        if (auto dir = SKSE::log::log_directory()) g_wdDir = dir->wstring();
+        if (g_wdDir.empty()) { logger::warn("WATCHDOG: no SKSE log folder - not started"); return; }
+        WdLine("---- PPB watchdog armed (new game session) ----");
+        std::thread(WdLoop).detach();
+        logger::info("WATCHDOG: main-thread watchdog armed - a silent main thread (> 2 s, game not paused) is written to "
+                     "PPB_watchdog.log with the last PPB step; hangWatch 2 also writes one minidump per stall at 5 s");
+    }
+}
+
+namespace HavokMeter {
+namespace {
+
+    constexpr double kLogPeriodS  = 1.0;
+
+    constexpr double kHudPeriodS  = 4.0;
+    constexpr double kGapS        = 0.3;
+    constexpr int    kHudMaxChars = 75;
+
+    struct Fold {
+        std::int64_t  wallTicks  = 0;
+        std::int64_t  stepTicks  = 0;
+        std::int64_t  worstTicks = 0;
+        std::uint32_t frames     = 0;
+        std::uint32_t stepFrames = 0;
+        std::uint32_t stepCalls  = 0;
+        std::uint32_t hist[4]    = { 0, 0, 0, 0 };
+        double        joinUs     = 0.0;
+        double        joinMaxUs  = 0.0;
+    };
+
+    Fold          g_sec;
+    Fold          g_hud;
+    std::int64_t  g_lastTick    = 0;
+    std::int64_t  g_ticksPerSec = 0;
+    std::uint32_t g_seenOn      = 0;
+    std::atomic<std::uint32_t> g_onCount{ 0 };
+
+    inline std::int64_t ClockNow()
+    {
+        LARGE_INTEGER t;
+        ::QueryPerformanceCounter(&t);
+        return t.QuadPart;
+    }
+    inline double TicksToMs(std::int64_t a_ticks)
+    {
+        return g_ticksPerSec > 0 ? static_cast<double>(a_ticks) * 1000.0 / static_cast<double>(g_ticksPerSec) : 0.0;
+    }
+    inline double Cap999(double a_v) { return !(a_v > 0.0) ? 0.0 : (a_v > 999.0 ? 999.0 : a_v); }
+
+    inline void FoldFrame(Fold& a_w, std::int64_t a_wall, std::int64_t a_step, std::uint32_t a_calls, double a_joinUs)
+    {
+        a_w.wallTicks += a_wall;
+        a_w.stepTicks += a_step;
+        if (a_step > a_w.worstTicks) a_w.worstTicks = a_step;
+        ++a_w.frames;
+        if (a_calls) ++a_w.stepFrames;
+        a_w.stepCalls += a_calls;
+        ++a_w.hist[a_calls > 3u ? 3u : a_calls];
+        a_w.joinUs += a_joinUs;
+        if (a_joinUs > a_w.joinMaxUs) a_w.joinMaxUs = a_joinUs;
+    }
+
+    void HudNum(char* a_out, std::size_t a_cap, double a_v)
+    {
+        a_v = Cap999(a_v);
+        if (a_v < 99.95) std::snprintf(a_out, a_cap, "%.1f", a_v);
+        else             std::snprintf(a_out, a_cap, "%.0f", a_v);
+    }
+
+    void HudText(char* a_out, std::size_t a_cap, const Fold& a_w, std::uint32_t a_worlds)
+    {
+        const double   frames = a_w.frames ? static_cast<double>(a_w.frames) : 1.0;
+        const double   secs   = static_cast<double>(a_w.wallTicks) / static_cast<double>(g_ticksPerSec > 0 ? g_ticksPerSec : 1);
+        const double   avgMs  = Cap999(TicksToMs(a_w.stepTicks) / frames);
+        const double   wstMs  = Cap999(TicksToMs(a_w.worstTicks));
+        const double   joinMs = Cap999(a_w.joinUs / 1000.0 / frames);
+        double         steps  = static_cast<double>(a_w.stepCalls) / frames;
+        double         fpsD   = secs > 0.0 ? frames / secs + 0.5 : 0.0;
+        if (steps > 99.0) steps = 99.0;
+        if (fpsD > 999.0) fpsD = 999.0;
+        const unsigned fps    = static_cast<unsigned>(fpsD);
+        const unsigned worlds = a_worlds > 999u ? 999u : a_worlds;
+        const bool     pcw    = a_worlds > 0u || a_w.joinUs > 0.0;
+        const char*    noun   = worlds == 1u ? "world" : "worlds";
+        char avg[16], wst[16], join[16];
+        HudNum(avg, sizeof avg, avgMs);
+        HudNum(wst, sizeof wst, wstMs);
+        HudNum(join, sizeof join, joinMs);
+        const int n = pcw ? std::snprintf(a_out, a_cap, "Havok %s ms/frame (worst %s), %.1f steps | PCW %u %s %s ms | %u fps", avg, wst, steps, worlds, noun, join, fps)
+                          : std::snprintf(a_out, a_cap, "Havok %s ms/frame (worst %s), %.1f steps | %u fps", avg, wst, steps, fps);
+        if (n > kHudMaxChars) {
+            if (pcw) std::snprintf(a_out, a_cap, "Havok %.0f ms/frame (worst %.0f), %.0f steps | PCW %u %s %.0f ms | %u fps", avgMs, wstMs, steps, worlds, noun, joinMs, fps);
+            else     std::snprintf(a_out, a_cap, "Havok %.0f ms/frame (worst %.0f), %.0f steps | %u fps", avgMs, wstMs, steps, fps);
+        }
+    }
+
+    void PrivateWorlds(std::uint32_t& a_host, std::uint32_t& a_own)
+    {
+        RigWorld::SeqCounters c{};
+        RigWorld::ReadSeqCounters(c);
+        a_host = c.worldsNow + c.holdWorldsNow;
+        const int own = PpbBreast::Softbody::PcwOwnWorldBreasts(nullptr, 0);
+        a_own = own > 0 ? static_cast<std::uint32_t>(own) : 0u;
+    }
+
+    void LogSecond(const Fold& a_w, std::uint32_t a_host, std::uint32_t a_own, const char* a_hud, double a_hudSecs)
+    {
+        const double frames = a_w.frames ? static_cast<double>(a_w.frames) : 1.0;
+        const double secs   = static_cast<double>(a_w.wallTicks) / static_cast<double>(g_ticksPerSec > 0 ? g_ticksPerSec : 1);
+        const double stepMs = TicksToMs(a_w.stepTicks);
+        char pcw[240] = "";
+        if (a_host + a_own > 0u || a_w.joinUs > 0.0)
+            std::snprintf(pcw, sizeof pcw,
+                          " | private worlds: %u (%u of the rig-world host, %u breast-own) - PPB's frame code waited for them at the "
+                          "join %.3f ms/frame avg, max %.3f ms",
+                          a_host + a_own, a_host, a_own, a_w.joinUs / 1000.0 / frames, a_w.joinMaxUs / 1000.0);
+        char hud[160] = "";
+        if (a_hud)
+            std::snprintf(hud, sizeof hud, " | HUD (the last %.1f s): \"%s\"", a_hudSecs, a_hud);
+        char b[900];
+        std::snprintf(b, sizeof b,
+                      "HAVOKMS %.1fs: %u frames, %.1f fps | game Havok step: %.2f ms/frame avg, worst frame %.2f ms, %.2f step call(s) "
+                      "per frame (%.1f ms in %u call(s), %.2f ms per call; %.2f ms/frame over the %u frame(s) that had one; frames "
+                      "with 0:%u 1:%u 2:%u 3+:%u)%s%s | clock QPC",
+                      secs, a_w.frames, secs > 0.0 ? frames / secs : 0.0, stepMs / frames, TicksToMs(a_w.worstTicks),
+                      static_cast<double>(a_w.stepCalls) / frames, stepMs, a_w.stepCalls,
+                      a_w.stepCalls ? stepMs / static_cast<double>(a_w.stepCalls) : 0.0,
+                      a_w.stepFrames ? stepMs / static_cast<double>(a_w.stepFrames) : 0.0, a_w.stepFrames,
+                      a_w.hist[0], a_w.hist[1], a_w.hist[2], a_w.hist[3], pcw, hud);
+        logger::info("{}", static_cast<const char*>(b));
+    }
+
+}   // namespace
+
+    void ConsoleToggle(char* a_out, std::size_t a_outSz)
+    {
+        char say[200];
+        if (detail::g_on.load(std::memory_order_relaxed)) {
+            detail::g_on.store(false, std::memory_order_relaxed);
+            std::snprintf(say, sizeof say, "PPB havokms OFF.");
+            logger::info("HAVOKMS OFF (console command 'havokms') - no clock is read for the meter any more, nothing is posted");
+        } else if (!PerfSys::HiggsRegistered()) {
+            std::snprintf(say, sizeof say, "PPB havokms: NOT switched on - PPB's frame code is not running (is HIGGS installed?). See PPB.log.");
+            logger::warn("HAVOKMS NOT ON - 'havokms' was typed but the meter was not switched on: PPB's frame callback is not registered "
+                         "with HIGGS (HIGGS is missing or did not answer), so nothing could fold a frame or post a line");
+        } else if (!detail::g_stepHook.load(std::memory_order_relaxed)) {
+            std::snprintf(say, sizeof say, "PPB havokms: NOT switched on - PPB's hook on the game's Havok step is not installed. See PPB.log.");
+            logger::warn("HAVOKMS NOT ON - 'havokms' was typed but the meter was not switched on: PPB's hook on the game's Havok step "
+                         "(module+0xDFB722) is not installed (the log has 'step timer NOT installed' near its top), so there is "
+                         "nothing to read");
+        } else {
+            g_onCount.fetch_add(1, std::memory_order_relaxed);
+            detail::g_on.store(true, std::memory_order_relaxed);
+            std::snprintf(say, sizeof say, "PPB havokms ON: one HUD line every %.0f s, one PPB.log line every second. Type havokms again to stop.",
+                          kHudPeriodS);
+            logger::info("HAVOKMS ON (console command 'havokms'; OFF at game start, never saved, a game load leaves it on) - from the next "
+                         "frame: one 'HAVOKMS' line here per second of running game, one HUD line per {:.0f} s. "
+                         "GAME HAVOK STEP = the time inside the game's Havok step call(s) of a frame (hkpWorld::stepDeltaTime at "
+                         "module+0xDFB722, with everything HIGGS, PLANCK and PPB run inside that call; the rest of the game's physics "
+                         "update is not in it), QueryPerformanceCounter read before and after each call on the thread that runs the "
+                         "game's physics. ms/frame avg = that time over the window / ALL its frames (a frame has 11.1 ms at 90 fps); "
+                         "worst frame = the one frame with the most of it. FRAMES = PPB's frame callbacks: one per rendered frame while "
+                         "the game runs, none in a menu, at the console or in a load screen - nothing is posted then, and a gap of "
+                         "{:.1f} s and more between two frames is not counted (one 'HAVOKMS gap' line). PRIVATE WORLDS = how many PPB "
+                         "steps on its own worker threads right now, and how long PPB's frame code WAITED for them at its join "
+                         "(steady_clock; breast and rig worlds together) - their own step time on the workers is in no number here. "
+                         "The HUD line carries the last {:.0f} s: their average, the WORST frame of them, their frame rate",
+                         kHudPeriodS, kGapS, kHudPeriodS);
+        }
+        if (a_out && a_outSz) std::snprintf(a_out, a_outSz, "%s", say);
+    }
+
+    void OnFrame()
+    {
+        if (!detail::g_on.load(std::memory_order_relaxed)) return;
+
+        const std::int64_t  now   = ClockNow();
+        const std::int64_t  step  = detail::g_stepTicks.exchange(0, std::memory_order_relaxed);
+        const std::uint32_t calls = detail::g_stepCalls.exchange(0, std::memory_order_relaxed);
+        const std::uint32_t on    = g_onCount.load(std::memory_order_relaxed);
+        if (on != g_seenOn || g_lastTick == 0) {
+            g_seenOn   = on;
+            g_lastTick = now;
+            g_sec      = Fold{};
+            g_hud      = Fold{};
+            if (g_ticksPerSec <= 0) {
+                LARGE_INTEGER f;
+                ::QueryPerformanceFrequency(&f);
+                g_ticksPerSec = f.QuadPart > 0 ? f.QuadPart : 1;
+            }
+            return;
+        }
+        const std::int64_t wall = now - g_lastTick;
+        g_lastTick = now;
+        const double tps = static_cast<double>(g_ticksPerSec);
+        if (static_cast<double>(wall) >= kGapS * tps) {
+
+            logger::info("HAVOKMS gap: {:.2f} s without a PPB frame (a pause, a menu or a load screen - or a stall) - not counted; the "
+                         "frame that ended it ran {} Havok step call(s), {:.2f} ms. The second and the HUD period start again",
+                         static_cast<double>(wall) / tps, calls, TicksToMs(step));
+            g_sec = Fold{};
+            g_hud = Fold{};
+            return;
+        }
+        const double joinUs = PpbBreast::Softbody::LastJoinUs();
+        FoldFrame(g_sec, wall, step, calls, joinUs);
+        FoldFrame(g_hud, wall, step, calls, joinUs);
+        if (static_cast<double>(g_sec.wallTicks) < kLogPeriodS * tps) return;
+
+        const bool hudDue = static_cast<double>(g_hud.wallTicks) >= kHudPeriodS * tps;
+        if (g_sec.stepCalls > 0u) {
+            PerfSys::MarkStep("frame.havokms");
+            std::uint32_t host = 0, own = 0;
+            PrivateWorlds(host, own);
+            char hud[96] = "";
+            const bool post = hudDue && g_hud.stepCalls > 0u;
+            if (post) {
+                HudText(hud, sizeof hud, g_hud, host + own);
+                RE::SendHUDMessage::ShowHUDMessage(hud);
+            }
+            LogSecond(g_sec, host, own, post ? hud : nullptr, static_cast<double>(g_hud.wallTicks) / tps);
+        }
+        g_sec = Fold{};
+        if (hudDue) g_hud = Fold{};
     }
 }

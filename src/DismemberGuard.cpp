@@ -1,3 +1,4 @@
+// DismemberGuard.cpp - Next-Gen Decapitations and Dismembering Framework support
 #include "PCH.h"
 #include "DismemberGuard.h"
 #include "Tuning.h"
@@ -54,16 +55,6 @@ namespace {
         virtual bool SetSettingDouble(const char* name, double val) = 0;
     };
 
-    // -- PLANCK 0.7.x vtable order (2026-08-08, the Nexus CTD report) ------------------------
-    // PLANCK REORDERED its interface vtable between 0.7.1 and 0.8.x: in 0.7.1 (an OLDER
-    // public release still on many users' machines — the current Nexus release is 0.8.1;
-    // 0.7.1 layout source-verified from tools/_research/planck/include/pluginapi.h) the
-    // settings sit at slots 3/4 and the ignore calls at 5/6; in 0.8.x the ignores sit at 3/4
-    // and the settings at 13/14. The struct above matches 0.8.x ONLY, so an outdated 0.7.1
-    // user's first settings call jumped into an RTTI descriptor -- execute-AV at
-    // activeragdoll+0084FC0 with "loosenRagdollConstraintPivots" still in RDX, exactly as
-    // reported. Slot 0 (GetBuildNumber) is identical in both layouts, so the build number
-    // read through EITHER declaration is safe and selects the layout below.
     struct IPlanck071 {
         virtual unsigned int GetBuildNumber() = 0;                                  // 0 (same)
         virtual bool Deprecated1(const std::string_view& name, double& out) = 0;    // 1
@@ -84,9 +75,6 @@ namespace {
 
     IPlanckInterface001* g_planck = nullptr;
 
-    // ── NGD + DF plugin APIs (consumer side; headers supplied by the user, same author) ───────
-    // Only the vtable ORDER matters — types we never touch are opaque. Both use the SKSE
-    // Dispatch(byteswap('KEY'), &g_API, sizeof(void*), NULL) handshake at kPostLoadGame/kNewGame.
     struct INGDecapitationsAPI {
         virtual std::size_t GetVersion() const = 0;
         virtual bool Decapitate(RE::Actor*, void* params) const = 0;
@@ -190,6 +178,24 @@ namespace {
         return "<unnamed>";
     }
 
+    thread_local std::uint32_t t_dgDriven = 0;
+    void DeathCutSeatLine(RE::Actor* a, std::uint32_t id, const char* node)
+    {
+        const std::uint32_t tid  = ::GetCurrentThreadId();
+        std::string         lock = "her cell has no physics world";
+        if (auto* cell = a->GetParentCell())
+            if (auto* bw = cell->GetbhkWorld()) {
+                const auto* w      = reinterpret_cast<const volatile std::uint32_t*>(&bw->worldLock);
+                const std::uint32_t writer = w[0], word = w[1];
+                lock = writer == tid ? std::string("her physics world's WRITE lock is held by THIS thread")
+                                     : (writer ? fmt::format("her physics world's write lock reads thread {} (lock word 0x{:08X})", writer, word)
+                                               : fmt::format("her physics world is not write-locked (lock word 0x{:08X})", word));
+            }
+        logger::info("DG: DEATH-CUT SEAT {:08X} '{}': DF's Dismember('{}') is called on thread {} inside the ragdoll drive of {:08X} (PPB's pre-drive at 0xB266AB: "
+                     "DismemberGuard::Tick's 2 Hz sweep); {}; PPB holds none of its own locks here (g_lk released) - a receipt (W4 sec. 3): nothing is changed",
+                     id, ActorName(a), node ? node : "", tid, t_dgDriven, lock);
+    }
+
     void PlanckIgnore(RE::Actor* a, Rec& r, const char* why)
     {
         if (!a || r.planckIgnored) return;
@@ -219,6 +225,12 @@ namespace {
             logger::info("DG: PLANCK-restore {:08X} '{}' ({})", a->GetFormID(), ActorName(a), why);
     }
 
+    bool HeadCloneGuess(RE::Actor* a, const Rec& r)
+    {
+        if (!a || g_ngd) return false;
+        return r.deathTime == 0.0 && a->GetFormID() >= 0xFF000000 && WearsDismemberGear(a);
+    }
+
     // Run one probe on a rec. Returns true when the rec flipped to permanent. Detection is now
     // NGD's authoritative IsHead()/IsDecapitated() when the API is live, with the worn-gear scan
     // as the fallback (and the DF-side signal for dismembered corpses).
@@ -241,32 +253,8 @@ namespace {
             logger::info("DG: {:08X} '{}' dismember-touched ({}) -> PPB skip + PLANCK ignore "
                          "PERMANENT", a->GetFormID(), ActorName(a),
                          isHead ? "NGD IsHead" : (g_ngd || g_df ? "API" : "worn gear"));
-        // ── PLANCK TEST (2026-07-28) ─────────────────────────────────────────────────────────
-        // HYPOTHESIS: PLANCK is what makes a grabbed ragdolled actor MOVE. A corpse you can drag
-        // is one PLANCK manages; we have PLANCK-ignored the severed-head clone permanently since
-        // day one of this work. That would explain the whole grab saga: HIGGS grabs and holds the
-        // head (callbacks fire), the physics are sound (a weapon shoves it), but nothing drives
-        // the body in response to the grab constraint.
-        // dgHeadPlanck 1 = LEAVE head clones under PLANCK's management (the test).
-        // ⚠ This is the setting whose absence originally caused the artifacts PPB was built to
-        // stop (PLANCK driving the clone's invisible skeleton — floating head, driven SMP hair).
-        // If those return, that is the trade and the answer is "PLANCK is required for the grab".
-        // ── VICTIM vs CLONE PROP (2026-08-02, the floating-draugr fix) ──────────────────────
-        // User report, A/B-confirmed twice: decapitated draugr hang in mid-air, and the bug
-        // disappears with PPB removed OR dgEnable 0 — while dgDeathCut 0 alone does NOT fix it,
-        // which acquits our death-cut and convicts this ignore.
-        // The defect: `permanent` gates the ONLY PlanckRestore call site (`!r.permanent`) and is
-        // never cleared anywhere, so ANY DF/NGD-touched actor was dropped from PLANCK FOREVER —
-        // including a real victim that merely lost a limb. PLANCK's documented "re-adds unmanaged
-        // ragdolls within 50u" recovery is defeated by the ignore too, so nothing ever took the
-        // body back.
-        // The reasoning behind the fix is the reporter's own known-good state rather than any
-        // theory about PLANCK's internals: WITH PPB UNINSTALLED THE VICTIM STAYS UNDER PLANCK.
-        // So to match the state we know works, a victim must stay under PLANCK. Only genuine
-        // head-clone PROPS — the invisible full-skeleton actors PPB was built to stop PLANCK
-        // driving — keep the permanent ignore. Same test the clone classifier already uses.
-        // `exclPpb` still applies to victims, so the arms-off artifact stays fixed.
-        const bool cloneProp = isHead || (r.deathTime == 0.0 && a->GetFormID() >= 0xFF000000);
+
+        const bool cloneProp = isHead || HeadCloneGuess(a, r);
         const bool leaveVictim = !cloneProp && ObjectHold::DgVictimPlanckOn();
         r.planckPerm = cloneProp;   // ONLY props are ignored forever
 
@@ -319,12 +307,8 @@ namespace {
             logger::info("DG:   -> race-swap target: give this race a head-only skeleton, or "
                          "spawn the head on a dedicated head race");
         }
-        // ⚠ 2026-07-28: classification must NOT be gated on dgCloneStrip. That knob was set to 0
-        // after the shared-shape incident, which silently killed the head PARK too (it keys off
-        // isClone/stripAt) — zero "NFING PARK" lines while the user watched the joints orbit.
-        // Classify whenever ANY head treatment is enabled; the action knobs decide what runs.
-        const bool cloneLikely = isHead ||
-            (r.deathTime == 0.0 && a->GetFormID() >= 0xFF000000);
+
+        const bool cloneLikely = isHead || HeadCloneGuess(a, r);
         if (!r.isClone && cloneLikely &&
             (ObjectHold::DgCloneStripOn() || ObjectHold::DgHeadParkOn() ||
              ObjectHold::DgHeadGrabFixOn())) {
@@ -375,12 +359,6 @@ namespace {
         RE::HitData* hitData = nullptr;
     };
 
-    // Manual ABSOLUTE-JUMP detour (2026-07-26): the target is inside DismemberingFramework.dll,
-    // loaded >2GB from PPB.dll — a rel32 jump (SKSE write_branch) overflows ("displacement out
-    // of range"). A 14-byte `FF 25 [rip+0] <abs64>` jump has no range limit. We steal the first
-    // 14 bytes (7 whole position-independent prologue instructions: mov [rsp+20],rbx + push
-    // rbp/rsi/rdi/r12/r13/r14 — no rip-relative operands, so a verbatim copy relocates safely),
-    // build a stub [stolen 14][abs-jmp back to src+14], and patch src with an abs-jmp to our hook.
     void* InstallAbsDetour14(std::uintptr_t src, void* hook)
     {
         constexpr std::size_t kSteal = 14;
@@ -755,6 +733,7 @@ namespace {
             const char* node = (t == 0 && hi.node) ? hi.node : kCutNodes[(s_rot++) % nNodes];
             RE::BSFixedString bs(node);
             if (g_df->IsDismemberedNode(a, &bs)) continue;   // already off — offer the next one
+            if (DgLog()) DeathCutSeatLine(a, id, node);
             g_df->Dismember(a, &bs, agg, hi.weapon, nullptr);
             const bool cut = g_df->IsDismemberedNode(a, &bs);
             if (DgLog())
@@ -766,14 +745,6 @@ namespace {
         }
     }
 
-    // ── NGD HEAD-BIRTH TRACKER (2026-07-27) ─────────────────────────────────────────────────
-    // The engine's DecapitateHandler is NOT in DF/NGD's path (0 fires, proven in-game), so the
-    // tracker moves to NGD's OWN decap steps:
-    //   OnDecapitate_Step01(victim, params, bool) -> RETURNS the head ref  (birth moment)
-    //   OnDecapitate_Step02(victim, HEAD, u32, bool, params)               (head as a parameter)
-    // Both log the head's race + skeleton + whether its 3D exists YET. A head with NO 3D at
-    // Step01 is the window where swapping its race would make the engine load a PPB head-only
-    // skeleton instead of the victim's full 130-capsule body bake — the user's race-swap design.
     using NgdStep01Fn = RE::TESObjectREFR*(*)(RE::Actor*, void*, bool);
     using NgdStep02Fn = void(*)(RE::Actor*, RE::Actor*, std::uint32_t, bool, void*);
     NgdStep01Fn g_ngdStep01Orig = nullptr;
@@ -808,7 +779,6 @@ namespace {
               "head-only skeleton)");
     }
 
-
     // ── HAIR STRIP (2026-07-28, user-directed) ─────────────────────────────────────────────
     // HIGGS holds the body skinned to the mesh triangle nearest the palm; a wig-covered head
     // resolves to a kinematic SMP hair strand, so the grab holds hair and the head never moves.
@@ -836,16 +806,6 @@ namespace {
         }
     }
 
-    // ── THE HEAD SKELETON SWAP (2026-07-27, the user's design) ──────────────────────────────
-    // Proven in-game: at Step01's RETURN the head actor exists with NO 3D (bodies=0) — it loads
-    // its skeleton AFTERWARDS, from ITS RACE. And its race is the victim's, which is why the
-    // severed head inherits our full 130-capsule body bake.
-    // So: for the duration of the head's 3D load we point that race's female skeleton at the
-    // matching *_head.nif (PPB's bake with every non-head capsule collapsed and every non-head
-    // body set to collide with nothing). The head then loads a skeleton whose ONLY collision is
-    // the head — exactly "give the head its own Havok body" — and because it is a SEPARATE FILE
-    // used only by heads, the shared-shape contamination that broke live NPCs cannot happen.
-    // The path is restored the moment the head's 3D exists (polled in Tick) or on timeout.
     struct PendingSkelRestore {
         RE::TESRace*    race = nullptr;
         std::string     original;
@@ -978,7 +938,6 @@ namespace DismemberGuard {
         return reinterpret_cast<IPlanck071*>(g_planck)->SetSettingDouble(name, val);
     }
 
-
     void AcquirePlanck()
     {
         if (g_planck) return;   // idempotent (the AcquireHiggs pattern)
@@ -1096,9 +1055,7 @@ namespace DismemberGuard {
                 constexpr std::uintptr_t kProcDismemberRVA = 0xAD200;
                 auto addr = reinterpret_cast<std::uintptr_t>(dfMod) + kProcDismemberRVA;
                 const auto* p = reinterpret_cast<const std::uint8_t*>(addr);
-                // Verify the 14-byte steal lands on the known prologue: mov [rsp+20],rbx (48 89
-                // 5C 24 20) + push rbp (55) + push rsi (56) + push rdi (57) + push r12/r13/r14
-                // (41 54 / 41 55 / 41 56). All position-independent -> a verbatim copy relocates.
+
                 const bool ok =
                     p[0]==0x48 && p[1]==0x89 && p[2]==0x5C && p[3]==0x24 && p[4]==0x20 &&
                     p[5]==0x55 && p[6]==0x56 && p[7]==0x57 &&
@@ -1150,6 +1107,7 @@ namespace DismemberGuard {
     void Tick(RE::Actor* driven)
     {
         if (!DgOn()) return;
+        t_dgDriven = driven ? driven->GetFormID() : 0u;
         const double now = NowS();
 
         // Enrollment: a runtime-spawned (FF-ref) actor on its driven frames. First gear-probe
@@ -1190,7 +1148,10 @@ namespace DismemberGuard {
         if (now - g_lastSweep < 0.5) return;
         g_lastSweep = now;
 
-        std::scoped_lock lk(g_lk);
+        struct DueCut { RE::ActorHandle handle; std::uint32_t id; double sinceDeath; };
+        std::vector<DueCut> dueCuts;
+
+        std::unique_lock<std::mutex> lk(g_lk);
         for (auto it = g_recs.begin(); it != g_recs.end();) {
             Rec& r = it->second;
             RE::Actor* a = nullptr;
@@ -1211,19 +1172,8 @@ namespace DismemberGuard {
             // it could not make at hit time (main thread, public API, DF keeps full authority).
             if (!r.cutDone && r.cutAt > 0.0 && now >= r.cutAt) {
                 r.cutDone = true;
-                // 2026-08-02: a draugr kill produced a scheduled cut and ZERO DEATH-CUT lines,
-                // although every exit inside RequestDeathDismember logs. The one silent path is
-                // this `if (a)` — a handle that fails to resolve for a just-dying actor — so the
-                // skip now says so instead of vanishing. Same rule as the heel receipt: a branch
-                // that declines to act must leave a trace, or its silence gets read as "it ran
-                // and found nothing".
-                if (a) {
-                    RequestDeathDismember(a, it->first);
-                } else if (DgLog()) {
-                    logger::info("DG: DEATH-CUT {:08X} SKIPPED — actor handle did not resolve at "
-                                 "the scheduled cut ({:.2f}s after death); no cut was offered.",
-                                 it->first, now - r.deathTime);
-                }
+
+                dueCuts.push_back(DueCut{ r.handle, it->first, now - r.deathTime });
             }
 
             // Death-grace expiry: hand an ordinary corpse back to PLANCK. dgGraceDeadS <= 0 =
@@ -1293,6 +1243,19 @@ namespace DismemberGuard {
             else
                 ++it;
         }
+        lk.unlock();
+
+        for (const auto& d : dueCuts) {
+
+            auto p = d.handle.get();
+            if (p) {
+                RequestDeathDismember(p.get(), d.id);
+            } else if (DgLog()) {
+                logger::info("DG: DEATH-CUT {:08X} SKIPPED — actor handle did not resolve at "
+                             "the scheduled cut ({:.2f}s after death); no cut was offered.",
+                             d.id, d.sinceDeath);
+            }
+        }
     }
 
     void ClearOnLoad()
@@ -1304,4 +1267,9 @@ namespace DismemberGuard {
         g_lastHit.clear();
         g_lastSweep = 0.0;
     }
+}
+
+#include "PpbCheckParts.h"
+namespace DismemberGuard {
+    unsigned PlanckBuild() { return g_planck ? g_planckBuild : 0u; }
 }

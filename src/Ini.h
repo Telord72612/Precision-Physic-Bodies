@@ -1,3 +1,4 @@
+// Ini.h - reads PPB.ini and PPB_Options.ini (declarations)
 #pragma once
 #include <cstdint>
 
@@ -23,6 +24,8 @@ namespace Ini {
     bool  GetString(const char* section, const char* key, const char* def,
                     char* out, std::size_t cap);
 
+    void  SettingsChanged();
+
     // ── [Features] — the FOMOD-level feature switches (2026-09-11, user) ───────────────────
     //  A SHIP SWITCH, not a dial. Chosen once at install and delivered as a file, which is why
     //  it lives here and not among PPB_tuning.txt's 1906 knobs: a FOMOD installs FILES, so a
@@ -41,21 +44,26 @@ namespace Ini {
     //  that path is the same defect already logged against WearsDismemberGear. Still hot — a
     //  saved edit applies within ~1 s, so the switch can be tested without a rebuild.
     bool  FeaturePushShove();        // push / shove / stagger / knockdown (the whole mechanism)
-    bool  FeatureEquipGestures();    // press-to-equip / two-hand undress / fingertip plug
-    // ★ 2026-09-12: the FEET-LIFT RAGDOLL as its own opt-out, per the user: "there is a high chance
-    // it will cause problem, so let's have the user decide." A SUB-feature of push/shove — with
-    // bPushShove=0 it is already off (PushStep::OnFrame returns first), so this only matters when
-    // push is on. Covers BOTH feet paths: the lift (both feet raised by a player contact) and the
-    // char-controller-unsupported fall. Push, shove, stumble and the push-tier knockdown are untouched.
+    bool  FeatureEquipGestures();
+
     bool  FeatureFeetLift();
-    // ★★ 2.2.0 (2026-09-12, user): every push OUTCOME is its own install choice — "if someone chose push/shove,
-    // give option between push/walk, push/stumble, shove/ragdoll and leg sweep/ragdoll". Each is a SUB-feature of
-    // bPushShove (moot when it is 0) and ANDed with its tuning dial, like the others. All default TRUE.
-    //   bPushWalk     — a push that crosses the walk bar makes her step back (PPB's planner-controlled walk)
-    //   bPushStumble  — a firm push plays the vanilla stagger, facing the push
-    //   bShoveRagdoll — a hard shove knocks her down. OFF + stumble ON: the shove plays a stumble instead
-    //   bFeetLift     — (above) the leg sweep / feet-lift knockdown
+
     bool  FeaturePushWalk();
     bool  FeaturePushStumble();
     bool  FeatureShoveRagdoll();
+
+    bool  FeatureSetDontMoveGuard();
+
+    bool  FeatureHavokBreast();
+    bool  FeatureOutfitGuard();
+
+    bool  FeatureHeelsFixFollow();
+
+    bool  FeatureHavokTail();
+
+    bool  FeatureHavokOpenings();
+
+    int   FeatureBreastModel();
+
+    bool  FeatureHavokButt();
 }

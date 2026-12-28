@@ -1,9 +1,16 @@
+// Probe.cpp - dumps the state of the NPC in the crosshair
 #include "PCH.h"
 #include "Probe.h"
 #include "Tuning.h"    // ObjectHold::HeelFixEnabled — heel context
 #include "PPBHook.h"   // ArmIK::IsStatueFlagged — statue context
 #include "PivFix.h"    // ObjectHold::PivReadJointLocal — the loaded-pivot dump (bake-mapping diagnosis)
+#include "PushStep.h"
+#include "HoldGuard.h"
+#include "Restraint.h"
+#include "CapFix.h"
+#include "Interop.h"
 
+#include <algorithm>
 #include <cmath>
 #include <xmmintrin.h>   // _mm_store_ps
 
@@ -46,9 +53,10 @@ namespace {
         default: return "?";
         }
     }
-    // RE::ACTOR_LIFE_STATE (ActorState.h) — remember kRestrained reads as "dead" via IsDead (ledger).
+
     const char* LifeStateName(int l) {
         switch (l) {
+        case 9: return "undocumented-9";
         case 0: return "Alive";
         case 1: return "Dying";
         case 2: return "Dead";
@@ -150,6 +158,68 @@ namespace Probe {
             logger::info("PROBE {:08X} graph: bAnimationDriven={} (read {})", id, animDriven, ok ? "OK" : "FAILED/absent");
         }
 
+        {
+            const auto& rt   = actor->GetActorRuntimeData();
+            const std::uint32_t bf = rt.boolFlags.underlying();
+            const std::uint32_t bb = rt.boolBits.underlying();
+            const char* pkgName = "";
+            std::uint32_t pkgId = 0;
+            if (auto* pkg = actor->GetCurrentPackage()) {
+                pkgId = pkg->GetFormID();
+                if (auto* n = pkg->GetFormEditorID()) pkgName = n;
+            }
+
+            logger::info("PROBE {:08X} hold: kMovementBlocked(bit27, NOT SetDontMove)={} paralyzed={} | bleedout: "
+                         "noRecovery={} inBleedoutAnim={} | killMove={} attackDisabled={} castDisabled={} "
+                         "| IsMoving={} | boolFlags=0x{:08X} boolBits=0x{:08X}",
+                         id,
+                         (bf >> 27) & 1,
+                         (bb >> 31) & 1,
+                         (bf >> 5)  & 1,
+                         (bf >> 6)  & 1,
+                         (bf >> 14) & 1,
+                         (bf >> 20) & 1,
+                         (bf >> 21) & 1,
+                         actor->IsMoving() ? 1 : 0,
+                         bf, bb);
+            logger::info("PROBE {:08X} package: {:08X} '{}'  (an FF-prefixed, unnamed package is a runtime hold "
+                         "package from a captive/pose mod; DefaultMasterPackage 0003EAB9 is normal sandbox AI)",
+                         id, pkgId, pkgName);
+
+            bool hDm = false, hRs = false; float hS = 0.f;
+            if (HoldGuard::Pending(id, hDm, hRs, hS))
+                logger::info("PROBE {:08X} HOLD: DEFERRED {}{}{} for {:.1f}s — a captive/pose mod asked to pin her while she "
+                             "was down/airborne; it lands the frame she is standing and grounded",
+                             id, hDm ? "SetDontMove(true)" : "", (hDm && hRs) ? " + " : "", hRs ? "SetRestrained(true)" : "", hS);
+            else
+                logger::info("PROBE {:08X} HOLD: nothing deferred (any SetDontMove/SetRestrained on her has passed through to the game)", id);
+
+            {
+
+                const bool  cov = Restraint::Covers(actor) && !GrabDiag::IsWerewolfActor(actor);
+                const bool  on  = ObjectHold::HoldGuardOn();
+                const float gm  = ObjectHold::HoldGuardMode();
+
+                const char* what = !cov ? "passes through to the engine untouched (not covered)"
+                                 : !on  ? "reaches the game — the SetDontMove guard is OFF (holdGuard 0, or PPB.ini "
+                                          "bSetDontMoveGuard=0 and no consumer required it); SetRestrained and every "
+                                          "release are still announced"
+                                 : gm >= 3.f ? "SetDontMove is REFUSED and announced; SetRestrained is APPLIED by the game "
+                                               "and announced"
+                                             : "SetDontMove is deferred/dropped while she is down (legacy holdGuard 1-2); "
+                                               "SetRestrained is applied and announced";
+                logger::info("PROBE {:08X} RESTRAINT GUARD: {} — for her, {}. "
+                             "STAND and the Havok Bind are VRCD's (it listens for PPB_RestraintIntercept and "
+                             "PPB_RestraintRelease); PPB never holds anyone.",
+                             id, cov ? "COVERS her" : "does NOT cover her",
+                             !cov ? std::string("a SetDontMove/SetRestrained ") + what : std::string(what));
+            }
+        }
+
+        logger::info("PROBE {:08X} push: PPB driving={} (YES = PPB holds planner-direct-control and the "
+                     "engine's motion/animation-driven arbitration is being SKIPPED for her)",
+                     id, PushStep::IsDrivingActor(id) ? "YES" : "no");
+
         // Occupied furniture
         {
             auto handle = actor->GetOccupiedFurniture();
@@ -178,6 +248,49 @@ namespace Probe {
                          cc->flags.underlying());
         } else {
             logger::info("PROBE {:08X} charCtrl: NONE", id);
+        }
+
+        if (auto* cc = actor->GetCharController()) {
+            const std::uint32_t fl = cc->flags.underlying();
+            alignas(16) float up[4], rc[4], cp[4];
+            _mm_store_ps(up, cc->up.quad);
+            _mm_store_ps(rc, cc->rotCenter.quad);
+            RE::hkVector4 hp{};
+            cc->GetPosition(hp, false);
+            _mm_store_ps(cp, hp.quad);
+            const float upTiltDeg = std::acos(std::clamp(up[2], -1.f, 1.f)) * 57.29578f;
+            logger::info("PROBE {:08X} charCtrl2: pitch={:.4f} roll={:.4f} rad ({:.1f}/{:.1f} deg) up=[{:.3f} {:.3f} {:.3f}] "
+                         "(tilt from world-up {:.1f} deg) pitchTimer={:.2f} doOrientUpdate(31F)={} gravity={:.2f} "
+                         "inHavokWorld={} ccPos=[{:.1f} {:.1f} {:.1f}]u rotCenter=[{:.2f} {:.2f} {:.2f}]u",
+                         id, cc->pitchAngle, cc->rollAngle, cc->pitchAngle * 57.29578f, cc->rollAngle * 57.29578f,
+                         up[0], up[1], up[2], upTiltDeg, cc->calculatePitchTimer, cc->unk31F, cc->gravity,
+                         cc->GetHavokWorld() ? "YES" : "NO(null)",
+                         cp[0] * kHavokToSkyrim, cp[1] * kHavokToSkyrim, cp[2] * kHavokToSkyrim,
+                         rc[0] * kHavokToSkyrim, rc[1] * kHavokToSkyrim, rc[2] * kHavokToSkyrim);
+            logger::info("PROBE {:08X} charCtrl2 flags=0x{:08X}: followRagdoll={} noSim={} notPushable={} "
+                         "noGravityOnGround={} support={} canPitch={} canRoll={} farAway={} noCharCollisions={} chaseBip={}",
+                         id, fl, (fl >> 12) & 1, (fl >> 17) & 1, (fl >> 14) & 1, (fl >> 1) & 1, (fl >> 8) & 1,
+                         (fl >> 25) & 1, (fl >> 26) & 1, (fl >> 18) & 1, (fl >> 27) & 1, (fl >> 11) & 1);
+        }
+
+        {
+            const auto ang = actor->GetAngle();
+            const auto pos = actor->GetPosition();
+            float rootTiltDeg = -1.f, rootZ = 0.f;
+            bool haveRoot = false;
+            if (auto* root = actor->Get3D()) {
+                haveRoot = true;
+
+                const float uz = root->world.rotate.entry[2][2];
+                rootTiltDeg = std::acos(std::clamp(uz, -1.f, 1.f)) * 57.29578f;
+                rootZ = root->world.translate.z;
+            }
+            const float paralysis = static_cast<RE::ActorValueOwner*>(actor)->GetActorValue(RE::ActorValue::kParalysis);
+            logger::info("PROBE {:08X} ref: pos=[{:.1f} {:.1f} {:.1f}] angle=[{:.3f} {:.3f} {:.3f}] rad | root3D {} z={:.1f} "
+                         "tilt-from-world-up={:.1f} deg | AI={} paralysis={:.1f}",
+                         id, pos.x, pos.y, pos.z, ang.x, ang.y, ang.z,
+                         haveRoot ? "present" : "MISSING", rootZ, rootTiltDeg,
+                         actor->IsAIEnabled(), paralysis);
         }
 
         // ── Heel / statue context (the floating bug is heel-fix-adjacent) ────
@@ -230,5 +343,65 @@ namespace Probe {
         }
         logger::info("PROBE {:08X} bodies: {}/18 with rigid bodies", id, found);
         logger::info("================ PROBE {:08X} end ================", id);
+    }
+
+    std::string ScanControllerText(RE::Actor* actor)
+    {
+        auto* cc = actor ? actor->GetCharController() : nullptr;
+        if (!cc) return "charCtrl: NONE";
+        const int  state = static_cast<int>(cc->context.currentState);
+        const auto sup   = cc->surfaceInfo.supportedState.underlying();
+        alignas(16) float sn[4], up[4], cp[4];
+        _mm_store_ps(sn, cc->surfaceInfo.surfaceNormal.quad);
+        _mm_store_ps(up, cc->up.quad);
+        RE::hkVector4 hp{};
+        cc->GetPosition(hp, false);
+        _mm_store_ps(cp, hp.quad);
+        const std::uint32_t fl        = cc->flags.underlying();
+        const float         upTiltDeg = std::acos(std::clamp(up[2], -1.f, 1.f)) * 57.29578f;
+        return fmt::format("charCtrl state={}({}) supported={}({}) surfNormal=[{:.2f} {:.2f} {:.2f}] surfDynamic={} fallStartH={:.1f} fallTime={:.2f} supportBody={} | "
+                           "charCtrl2 pitch={:.1f} roll={:.1f} deg up=[{:.3f} {:.3f} {:.3f}] (tilt from world-up {:.1f} deg) pitchTimer={:.2f} doOrientUpdate(31F)={} "
+                           "gravity={:.2f} inHavokWorld={} ccPos=[{:.1f} {:.1f} {:.1f}]u | flags=0x{:08X}: followRagdoll={} noSim={} notPushable={} noGravityOnGround={} "
+                           "support={} canPitch={} canRoll={} farAway={} noCharCollisions={} chaseBip={}",
+                           state, CharStateName(state), sup, SupportedName(sup), sn[0], sn[1], sn[2], cc->surfaceInfo.surfaceIsDynamic, cc->fallStartHeight,
+                           cc->fallTime, cc->supportBody.get() ? "SET" : "null", cc->pitchAngle * 57.29578f, cc->rollAngle * 57.29578f, up[0], up[1], up[2],
+                           upTiltDeg, cc->calculatePitchTimer, cc->unk31F, cc->gravity, cc->GetHavokWorld() ? "YES" : "NO(null)", cp[0] * kHavokToSkyrim,
+                           cp[1] * kHavokToSkyrim, cp[2] * kHavokToSkyrim, fl, (fl >> 12) & 1, (fl >> 17) & 1, (fl >> 14) & 1, (fl >> 1) & 1, (fl >> 8) & 1,
+                           (fl >> 25) & 1, (fl >> 26) & 1, (fl >> 18) & 1, (fl >> 27) & 1, (fl >> 11) & 1);
+    }
+    std::string ScanActorText(RE::Actor* actor)
+    {
+        if (!actor) return "no actor";
+        const std::uint32_t id    = actor->GetFormID();
+        const int           knock = static_cast<int>(actor->GetKnockState());
+        const int           life  = static_cast<int>(actor->GetLifeState());
+        const int           sit   = static_cast<int>(actor->GetSitSleepState());
+        bool                animDriven = false;
+        const bool          adOk       = actor->GetGraphVariableBool(RE::BSFixedString("bAnimationDriven"), animDriven);
+        std::uint32_t       pkgId      = 0;
+        const char*         pkgName    = "";
+        if (auto* pkg = actor->GetCurrentPackage()) {
+            pkgId = pkg->GetFormID();
+            if (auto* n = pkg->GetFormEditorID()) pkgName = n;
+        }
+        std::uint32_t furnId   = 0;
+        const char*   furnName = "";
+        auto          handle   = actor->GetOccupiedFurniture();
+        if (auto furn = handle.get()) {
+            furnId   = furn->GetFormID();
+            furnName = furn->GetName() ? furn->GetName() : "";
+        }
+        auto*      st  = actor->AsActorState();
+        bool       hDm = false, hRs = false;
+        float      hS  = 0.f;
+        const bool hg  = HoldGuard::Pending(id, hDm, hRs, hS);
+        return fmt::format("sit={}({}) knock={}({}) life={}({}) IsInRagdollState={} killMove={} AI={} swimming={} bAnimationDriven={} (read {}) | package {:08X} '{}' | "
+                           "furniture {:08X} '{}' | HIGGS holds her: {} | HoldGuard: {} | PPB push driving: {}",
+                           sit, SitSleepName(sit), knock, KnockStateName(knock), life, LifeStateName(life), actor->IsInRagdollState(), actor->IsInKillMove(),
+                           actor->IsAIEnabled(), st && st->IsSwimming(), animDriven, adOk ? "OK" : "FAILED/absent", pkgId, pkgName, furnId, furnName,
+                           Interop::IsActorGrabbedByPlayer(actor) ? "YES" : "no",
+                           hg ? fmt::format("DEFERRED {}{}{} for {:.1f} s", hDm ? "SetDontMove(true)" : "", (hDm && hRs) ? " + " : "", hRs ? "SetRestrained(true)" : "", hS)
+                              : std::string("nothing deferred"),
+                           PushStep::IsDrivingActor(id) ? "YES" : "no");
     }
 }

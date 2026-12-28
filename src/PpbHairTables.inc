@@ -1,17 +1,4 @@
-// PpbHairTables.inc — GENERATED hair chord tables, #included inside NpcFingerTest.cpp's
-// anonymous namespace right after kWigPairs (so FingerPair is in scope).
-//
-// Full per-segment coverage of the user's two custom-follower hairs: every skinned SMP bone
-// gets a capsule, chords span ADJACENT skinned bones (endpoints ON the nodes). Produced offline
-// by tools/ppb-scratch/gen_tables.py from each hair's NIF (bone world-positions + skin weights).
-// Rows 0..13 = the push SENSORS (mid-strand on the LONGEST strands — spread + whip-safe, never
-// root-bunched). Safe to be this dense: hair strands are SHORT + INDEPENDENT, so there is no
-// long single-chain servo-lag whip (the 19-chord tail regression, Report 15), and rig capsules
-// never self-collide (Report 08). Bone names are PLAIN — the equipped-hair AutoRename prefix is
-// resolved by FindBoneSuffix's ends-with match. Regenerate: python gen_tables.py.
-//   Jeeta     = HG_wing1111 (Xing HG wig) — 52 chords
-//   DreadGirl = dH02_11 (DINT999 dreadlocks, incl. the b2opt/b3pot layers = real distinct
-//               dreads, not ghosts) — 164 chords
+// PpbHairTables.inc - SMP tail and test hair chains
 constexpr FingerPair kJeetaPairs[52] = {
   { "HG_wing1111_B2 5", "HG_wing1111_B2 6", "B2.5" },  // sensor
   { "HG_wing1111_B1 5", "HG_wing1111_B1 6", "B1.5" },  // sensor

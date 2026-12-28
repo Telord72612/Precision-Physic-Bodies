@@ -1,3 +1,6 @@
+> **These are engineering notes from the 2.x time (July to September 2026).** They explain why things were built the way they were, but many
+> numbers and names have changed since. Up to date for 3.0.0: [16_Public_Touch_API.md](16_Public_Touch_API.md), and the source itself.
+
 # 00 — Precision Physic Bodies (PPB): README & Reference Index
 
 ## What this project is

@@ -1,14 +1,7 @@
+// Tuning.h - every tuning value with its default
 #pragma once
 #include <cstdint>
 
-// ============================================================================
-//  Tuning — PPB_tuning.txt: the live hot-reload knob set for the Precision
-//  Physic Bodies stack (CapFix capsules, PivFix joint pivots, auto-seat,
-//  clavicle-follow, capsule auto-fit, heel fix, per-joint world-Z lift).
-//  Split verbatim from AIHands' GrabTune (PalmCollider.cpp) — ONLY the PPB
-//  keys; the weld/give/vis knobs stay in AIHands. The namespace stays
-//  ObjectHold so every ported call site compiles unchanged.
-// ============================================================================
 namespace ObjectHold {
 
     // ── bhkListShape CHILD KNOB BLOCK (2026-07-08, wave-2 torso bake) ────────────────────────────
@@ -237,6 +230,8 @@ namespace ObjectHold {
         // as {-AX,AY,AZ}/{-BX,BY,BZ}/same r — verified two ways (bake script + NIF dump: every L/R pair
         // is an exact X-negation in body-local space). Center slots (head/spine/neck/com) have no twin.
         float capMirrorL = 1.f;
+
+        float capMirrorComputedTol = 0.05f;
         // ── PIV GRAB GATE (2026-07-07): pause the 1 Hz pivot re-seat/heal while the PLAYER is grabbing
         // this actor (HIGGS IsHoldingObject/GetGrabbedObject poll; drift heuristic when HIGGS is absent)
         // plus a 1.5 s post-release grace. The 07-07 in-VR bug: a grab displaced wrist/elbow ~12u UNDER
@@ -319,11 +314,11 @@ namespace ObjectHold {
         // our weld anchor with it). 0 = off (ship default until proven); 1 = on. Watch for the two failure
         // modes: the NPC visually RISING ~heelZ (double-raise via the ragdoll→pose feedback) or foot-IK fights.
         float heelFix = 0.f;
-        // ── PER-JOINT WORLD-Z LIFT (2026-07-07, PPB split — NEW): raise a joint's seated pivot straight
-        // UP in WORLD space by this many game units (negative = down). Applied in PivFixApply AFTER the
-        // child target is selected (manual knob AND sticky auto-seat alike): the world offset [0,0,upU]
-        // is transformed into the child body frame (childTarget += R_bodyᵀ·[0,0,upU]). The partner copy
-        // inherits automatically through the bind-relation mapping. 0 = off. Same joint order as PivFixSlot.
+
+        float heelFixBlendIn = 0.f;
+
+        float heelRetLog     = 0.f;
+
         float pivWristUpU = 0.f, pivElbowUpU = 0.f, pivShoulderUpU = 0.f;
         float pivSpine0UpU = 0.f, pivSpine1UpU = 0.f, pivSpine2UpU = 0.f;
         float pivNeckUpU = 0.f, pivHeadUpU = 0.f;
@@ -372,11 +367,7 @@ namespace ObjectHold {
         // call for a measured filter-CPU millisecond figure (integer intrinsic, hard-rule-1 safe;
         // costs ~2 rdtsc per call, so it perturbs what it measures — read it as a floor).
         float rayTel           = 0.f;
-        // ── CONTACT DECIMATION (2026-07-10, Diag.cpp contact listener): keep only 1 NEW contact
-        // point in N on NPC-involved dynamic pairs (bit-15 body present, NO fixed body — ground
-        // contacts stay full so ragdolled NPCs never sink). The user's "1 collision out of 10"
-        // test. -1 = follow preset (50 -> keep 1-in-2, 80 -> 1-in-5, 90 -> 1-in-10); 0 = off;
-        // else N directly. Disabled points get hkContactPointMaterial kIsDisabled (solver skips).
+
         float perfContactKeep  = -1.f;
         // ── PIVOT DESCALE (2026-07-09): undo the engine's pivot-x-GetScale at NIF load (probe-proven:
         // loaded = baked x 0.9514 on scale-0.9514 Carmella; scaled NPCs' joints chain-drift 1-4u without
@@ -445,6 +436,8 @@ namespace ObjectHold {
         // compute — the built-in mitigation lever if the ~50us/actor-frame budget is ever exceeded.
         // 1 = recompute every frame (default).
         float poseConformEveryN = 1.f;
+
+        float poseConformRagdollOffset = 1.f;
         // ── NPC FINGER TEST v2 (2026-07-09, NpcFingerTest.cpp; FINGER_BUILD_PLAN.md): 4 runtime
         // DYNAMIC capsules on ONE NPC's right-hand finger chords, velocity-driven onto the live
         // bone, colliding only with the player's HIGGS hand/wielded weapon. All PK_NOSNAP (read
@@ -550,33 +543,8 @@ namespace ObjectHold {
         float apiRawEvents     = 0.f;    // 1 = also fire the verbose PPB_TouchRaw* events (one
                                          // per capsule per source class). Ships OFF: the digest
                                          // stream is what consumers want; raw is opt-in.
-        float apiSuppressHeldHand = 2.f; // 2 = STRICT (2026-09-06 user ruling: "there is a reason the player is
-                                         // holding the apple, it's deliberate" — the held thing reports, the hand
-                                         // does not; was 1 = the 07-31 index exception). 1 = a hand holding a weapon/object stops reporting
-                                         // bare-hand contacts (your palm is on the grip). The
-                                         // OTHER hand is unaffected.
-        // ── BREAST TOUCH REACH (2026-09-03, VRTE_API_Change_Request_BreastTouchReach) ──────
-        // User report: "Breast capsules are easily half the size of the breast ... touch is now
-        // way late. It's particularly worse on bigger breasts."
-        // MEASURED CAUSE, from PPB's own numbers: the breast radius is r = lmBrRc + lmBrRm*cup
-        // (-0.6418 + 0.3645*cup) and `cup` SATURATES at lmBrCupSat 10.40 — but the captured
-        // zero-slider neutrals are CBBE 9.97 / 3BA 9.63, i.e. the clamp sits ~4% above the BASE
-        // BODY. So the whole dynamic range of the capsule radius, from a zero-slider CBBE to the
-        // largest preset in the game, is 2.99 -> 3.15u (~5%) while the flesh can comfortably
-        // double. Above the clamp the capsule stops growing and the mesh keeps going — which is
-        // exactly why the complaint scales with breast size.
-        //   ⛔ The clamp is NOT the bug and must not be unclamped: it exists so an extreme preset
-        // gets the boundary response instead of an extrapolation that could reshape the middle
-        // of the calibrated range (CapFix.cpp:2470). This carries the above-clamp response
-        // OUTSIDE the fit, leaving the model untouched.
-        //   The pad is a CONTACT-side term only: it is subtracted from the reported/gating
-        // distance and NEVER from the ranking distance, so a padded breast can never steal the
-        // nearest-capsule race from the sternum, ribs or collarbone beside it ("rank by true
-        // geometry, gate by reach", v9.2). Nothing physical changes — not the Havok radius, not
-        // the bake, not the sculpt, not jiggle.
-        //   ⚠ A pad is shape-blind: it also extends reach ~padU FORWARD past the nipple (a hover
-        // counts as contact, an extension of what apiTouchU 1.0 already does) and backward into
-        // the chest (harmless — the rib capsules are nearer there).
+        float apiSuppressHeldHand = 2.f;
+
         float apiBreastPadU     = 1.5f;   // base pad, GAME units. 1.5 = ghostBreastPadU, PPB's
                                           // own eye-calibrated capsule->skin gap in the visualiser.
                                           // 0 disables the feature entirely.
@@ -655,13 +623,9 @@ namespace ObjectHold {
         float genBendHoldSec   = 60.f;
         float genBendDecaySec  = 5.f;
         float genBendArousal   = 60.f;   // sla_Arousal floor that blocks decay
-        float genBendTouchU    = 8.f;    // hand-to-chord distance that counts as touching
-        // ★ FRONT NECK (2026-08-22): the neck was a bare bhkCapsuleShape on every skeleton —
-        // no list, so slot 7 had no child support at all. The argonian vehicle's neck is now a
-        // 2-child list: child 0 = the neck proper (capNeck*), child 1 = "front neck", the
-        // front-of-throat capsule that becomes the CHOKING target. Females get it after the
-        // argonian dial is settled, so this ships with the beast vehicle only for now.
-        CapChild neckC[1] = { { 1.f, 0.f, 4.20f, 3.00f, 0.f, 4.20f, 6.20f, 1.60f } };
+        float genBendTouchU    = 8.f;
+
+        CapChild neckC[4] = { { 0.f, 0.f, 4.20f, 3.00f, 0.f, 4.20f, 6.20f, 1.60f } };
         float npcTailMassKg    = 2.0f;   // 2026-07-15: MEATY mass for TAIL capsules (tbl 1/2 fluffy/foxtail).
                                          // 0.05 (hair) is too light for a tail — it flies + can't hold a
                                          // push. Dial for feel/drag; recreate the rig (reload/reequip) to apply.
@@ -735,10 +699,7 @@ namespace ObjectHold {
         // wall-relative ones above drive SIZE. 0 = uncaptured -> that shift stays off.
         float boneNeutralBreastAbs = 0.f;
         float boneNeutralButtAbs   = 0.f;
-        // ★ LIVE UV LANDMARKS (2026-07-22): the landmark table used to be a compiled constexpr, so
-        // every by-eye correction cost a rebuild. These are the same values as live knobs — edit +
-        // pulse and the landmark moves. Defaults = the validated table; belly V carries the user's
-        // 2026-07-22 correction (0.75465 -> 0.82031, the old point sat too high).
+
         float lmNipU   = 0.424242f, lmNipV   = 0.698242f;
         float lmBrUpU  = 0.424242f, lmBrUpV  = 0.662100f;
         float lmBrDnU  = 0.424242f, lmBrDnV  = 0.740200f;
@@ -750,9 +711,7 @@ namespace ObjectHold {
         // chord. Arms/legs grow in radius only, so a chord is the whole measurement.
         float lmLegAU  = 0.278320f, lmLegAV  = 0.781250f;
         float lmLegBU  = 0.112300f, lmLegBV  = 0.781250f;
-        // HEAD nose landmark (2026-07-23). PLACEHOLDER UV — awaiting the user's read off
-        // femalehead.dds. Facegen sculpts move vertices, never UVs, so one nose UV is the
-        // same anatomical point on every human head (incl. High Poly Head — same layout).
+
         float lmNoseU  = 0.480950f, lmNoseV  = 0.468750f;   // user-read 2026-07-23
         float lmChinU  = 0.484400f, lmChinV  = 0.695800f;   // user-read 2026-07-23
         float lmArmAU  = 0.244140f, lmArmAV  = 0.561520f;
@@ -773,41 +732,38 @@ namespace ObjectHold {
         // only damps how hard extreme presets throw the cheeks out. A flat lmButtOutU change
         // moves EVERY body and is the wrong lever for a high-end overshoot.
         float lmButtPosGain = 0.482f;
-        float lmButtNeutX =   7.08f;   // Lydia butt_cheek landmark (6.75,-10.24,5.23), COM-local,
-        float lmButtNeutY = -10.74f;   // pushed 0.6u along its own outward radial (+X/-Y)
-        float lmButtNeutZ =   5.23f;
-        // ★ NEUTRAL SHAPE (2026-07-23) — LYDIA's UV landmarks, bone-local, scale-free base-mesh
-        // units. THE reference body: every other NPC's ReShape is an interpolation away from
-        // these. Live knobs so the neutral can be re-captured without a rebuild.
-        // Full record + provenance: tools/ppb-scratch/neutral_shape_lydia.txt
-        float lmNeutNipX   =  7.240f, lmNeutNipY   = 13.000f, lmNeutNipZ   =  5.520f;
-        float lmNeutBrUpX  =  4.460f, lmNeutBrUpY  = 10.370f, lmNeutBrUpZ  =  9.620f;
-        float lmNeutBrDnX  =  7.290f, lmNeutBrDnY  = 11.810f, lmNeutBrDnZ  =  1.060f;
-        float lmNeutChestX =  0.000f, lmNeutChestY = 12.090f, lmNeutChestZ =  4.020f;
-        float lmNeutBellyX =  0.000f, lmNeutBellyY = 11.010f, lmNeutBellyZ =  1.400f;
-        float lmNeutWaistX =  0.000f, lmNeutWaistY = 10.850f, lmNeutWaistZ =  2.680f;
-        float lmNeutButtX  =  6.750f, lmNeutButtY  =-10.240f, lmNeutButtZ  =  5.230f;
-        // LIMB neutrals are a CHORD, not a point: arms and legs grow in radius only, so the
-        // distance across the limb at a fixed band is the entire measurement. Lydia zero-slider.
-        float lmNeutLegChord = 11.382f;
-        float lmNeutArmChord =  6.437f;
-        // ★ MALE NEUTRAL SHAPE (2026-08-21) — the lmNeutM* family. Same conventions as the
-        // female lmNeut* block above (bone-local, scale-free base-mesh units, live so a male
-        // re-capture never needs a rebuild), derived offline from the load order's WINNING
-        // HIMBO male body against the shipped PPB male skeleton (sculpt.nif):
-        // tools/ppb-scratch/derive_male_landmarks.py + derive_male_landmarks_results.md.
-        // The code defaults ARE the shipping defaults (knob rule) and stay INERT until
-        // maleGeometry 1 — the user eye-verifies before trusting them. 0 on a neutral =
-        // uncaptured -> that channel self-disables (doc 04 §10b). No breast fields ON
-        // PURPOSE: the male landmark table has no breast channel to neutralise.
-        // ★ 2026-08-22 PASS 2 — re-derived on the TRUE winning male mesh (Bodyslide Output,
-        // 11007 verts) at the pass-2 UVs, with the runtime's own math: ring driver =
-        // sqrt(localX^2+localY^2); limb driver = the 3-D chord. Bind frames re-checked against
-        // sculpt.nif this pass and IDENTICAL to the compiled constants (the sculpt moved
-        // capsules, not joints). ⚠ The previous values measured the `ashe - fire and blood`
-        // FOLLOWER body — legChord 11.924 / armChord 9.963 reproduce it to 3 d.p. On the real
-        // base body those neutrals gave a ratio of 0.86/0.88 instead of 1.00, i.e. every male
-        // thigh ~14% and arm ~12% too THIN, on the reference body itself.
+
+        float lmButtNeutX =   7.141f;
+        float lmButtNeutY = -11.288f;
+        float lmButtNeutZ =   5.243f;
+
+        float lmLegacyButtNeutX =   7.08f;   // Lydia butt_cheek landmark (6.75,-10.24,5.23), COM-local,
+        float lmLegacyButtNeutY = -10.74f;   // pushed 0.6u along its own outward radial (+X/-Y)
+        float lmLegacyButtNeutZ =   5.23f;
+
+        float lmNeutNipX   =  7.438f, lmNeutNipY   = 14.401f, lmNeutNipZ   =  4.412f;
+        float lmNeutBrUpX  =  4.160f, lmNeutBrUpY  = 10.769f, lmNeutBrUpZ  =  9.399f;
+        float lmNeutBrDnX  =  7.300f, lmNeutBrDnY  = 12.333f, lmNeutBrDnZ  = -0.480f;
+        float lmNeutChestX =  0.000f, lmNeutChestY = 12.022f, lmNeutChestZ =  3.999f;
+        float lmNeutBellyX =  0.000f, lmNeutBellyY = 12.119f, lmNeutBellyZ =  1.530f;
+        float lmNeutWaistX =  0.000f, lmNeutWaistY = 11.958f, lmNeutWaistZ =  2.665f;
+        float lmNeutButtX  =  6.821f, lmNeutButtY  =-10.781f, lmNeutButtZ  =  5.243f;
+        float lmLegacyNeutNipX   =  7.240f, lmLegacyNeutNipY   = 13.000f, lmLegacyNeutNipZ   =  5.520f;
+        float lmLegacyNeutBrUpX  =  4.460f, lmLegacyNeutBrUpY  = 10.370f, lmLegacyNeutBrUpZ  =  9.620f;
+        float lmLegacyNeutBrDnX  =  7.290f, lmLegacyNeutBrDnY  = 11.810f, lmLegacyNeutBrDnZ  =  1.060f;
+        float lmLegacyNeutChestX =  0.000f, lmLegacyNeutChestY = 12.090f, lmLegacyNeutChestZ =  4.020f;
+        float lmLegacyNeutBellyX =  0.000f, lmLegacyNeutBellyY = 11.010f, lmLegacyNeutBellyZ =  1.400f;
+        float lmLegacyNeutWaistX =  0.000f, lmLegacyNeutWaistY = 10.850f, lmLegacyNeutWaistZ =  2.680f;
+        float lmLegacyNeutButtX  =  6.750f, lmLegacyNeutButtY  =-10.240f, lmLegacyNeutButtZ  =  5.230f;
+        float lmDecoyNipX   =  7.240f, lmDecoyNipY   = 13.000f, lmDecoyNipZ   =  5.520f;
+        float lmDecoyChestX =  0.000f, lmDecoyChestY = 12.090f, lmDecoyChestZ =  4.020f;
+        float lmDecoyButtX  =  6.750f, lmDecoyButtY  =-10.240f, lmDecoyButtZ  =  5.230f;
+
+        float lmNeutLegChord = 11.985f;
+        float lmNeutArmChord =  6.325f;
+        float lmLegacyNeutLegChord = 11.382f;
+        float lmLegacyNeutArmChord =  6.437f;
+
         float lmNeutMChestX =  0.000f, lmNeutMChestY = 12.832f, lmNeutMChestZ = 8.096f;   // dial: capsule -1%
         float lmNeutMBellyX =  0.000f, lmNeutMBellyY = 12.450f, lmNeutMBellyZ = 5.149f;   // pass-3 belly
         float lmNeutMWaistX =  0.000f, lmNeutMWaistY = 11.645f, lmNeutMWaistZ = 4.179f;
@@ -820,15 +776,19 @@ namespace ObjectHold {
         // face size (es alone made her head capsules ~9% oversized, the original complaint).
         float lmNeutNoseChin = 5.161f;
         float lmGainHead     = 1.f;
-        // ══ DISMEMBER GUARD (2026-07-26, DF/NGD ↔ PLANCK) ═════════════════════════════════════
-        // See DismemberGuard.h. dgEnable = master; dgGraceDeadS = how long a fresh corpse stays
-        // PLANCK-ignored (the killing-blow surgery window); dgLog = per-action log lines.
+
+        float lmHeadMethod     = 2.f;
+        float lmNeutEyeSpacing = 4.844f;
+        float lmGainHeadEye    = 1.f;
+        float lmNeutHeadBoundR = 12.19f;
+        float lmGainHeadSkull  = 1.f;
+        float lmHeadNodeScale  = 1.f;
+
         float dgEnable      = 1.f;
         float dgGraceDeadS  = 15.f;
         float dgLog         = 1.f;
-        float dgHeadTrack    = 1.f;   // log head-actor creation during decap (race-swap research)
-        // DEATH-CONFIRMED DISMEMBERMENT (replaces DF's worker-thread confirm; needs DF's own
-        // bDeferredHitProcess = 0 so no DF worker exists and the VR deadlock cannot happen).
+        float dgHeadTrack    = 0.f;
+
         float dgDeathCut       = 1.f;   // master: ask DF to dismember once death is confirmed
         float dgDeathCutDelayS = 0.20f; // wait after death before asking (lets the ragdoll settle)
         float dgDeathNodeTries = 1.f;   // how many limb nodes to offer DF per death (1 = natural)
@@ -837,10 +797,10 @@ namespace ObjectHold {
                                         // span or nothing is severed (0 = no gate)
         // HEAD SKELETON SWAP: give the severed head a skeleton whose only collision is the head
         // (PPB\<skeleton>_head.nif) instead of the victim's full body bake.
-        float dgHeadSkel       = 1.f;   // master switch
+        float dgHeadSkel       = 0.f;
         float dgHeadSkelHoldS  = 3.0f;  // max seconds to hold the swap while the head loads 3D
-        float dgHeadStripHair  = 1.f;   // unequip hair-slot armor (SMP wigs) from a severed head —
-                                        // wig strands intercept HIGGS's palm-triangle pick
+        float dgHeadStripHair  = 0.f;
+
         float touchProbeHud    = 0.f;   // mapping session HUD: show slot.child + proposed name
                                         // in-view on touch (needs touchProbe on)
         float touchProbeHudU   = 1.0f;  // how close counts as a TOUCH for the HUD (units)
@@ -910,31 +870,31 @@ namespace ObjectHold {
         // qualifying contact, with both velocities zeroed. Rest of the body stays dynamic.
         // PushStep (2026-08-29): sustained trunk pressure -> the engine's own bump-walk,
         // re-issued every pushStepRepeatS until pressure has been zero for pushStepStopS.
-        float pushStep          = 0.f;
+        float pushStep          = 1.f;
         float pushStepRepeatS   = 0.7f;
-        float pushStepStopS     = 1.0f;
-        float pushStepWalkU     = 60.f;  // (bump-fallback distance; the FBG handshake)
-        float pushStepSpeedU    = 85.f;  // PushWalk planner speed, game units/sec (~walk pace)  // base walk distance per push bump (per-region scaled)
+        float pushStepStopS     = 0.2f;
+        float pushStepWalkU     = 16.f;
+        float pushStepSpeedU    = 42.f;
         float pushStepWeapon    = 1.f;   // 1 = weapon pressure on the trunk also drives steps
         // v4 (user spec 2026-08-29): DISPLACEMENT is the trigger, not contact. "I want it to be
         // when her body get pushed away from what she is supposed to be" — engage only when a
         // trunk bone sits ≥ pushStepDispU off its XP32 home (baseline-corrected), and walk a
         // distance PROPORTIONAL to that displacement (3u chest push → ~10u stabilizing step).
-        float pushStepDispU     = 2.0f;  // engage threshold: bone displaced ≥ this many game units
+        float pushStepDispU     = 0.4f;
         float pushStepDispGain  = 3.5f;
         float pushStepSensor    = 5.f;   // 5 = v5 intent-gap sensor (body vs FK'd drive pose); 4 = legacy body-vs-node
         // v6 envelope (2026-08-30, user spec: gentle push = slow drift, running shove = fast+far;
         // ramp in over ~1s, fade out over ~2s, no stop-pause-restart chain under sustained contact)
-        float pushStepSettleS   = 0.35f; // she must be settled this long before a fresh measurement (was 0.8 hardcoded)
-        float pushStepRefracS   = 0.25f; // beat between full stop and the next engage (was 0.5 hardcoded)
-        float pushStepSpeedRefU = 3.0f;  // the displacement that earns exactly pushStepSpeedU of speed
+        float pushStepSettleS   = 0.15f;
+        float pushStepRefracS   = 0.15f;
+        float pushStepSpeedRefU = 2.0f;
         float pushStepSpeedMinU = 18.f;  // clamp: gentlest walk
         float pushStepSpeedMaxU = 90.f;  // clamp: hardest shove response
         float pushStepRampInS   = 1.0f;  // seconds to reach target speed (starts at 15%)
-        float pushStepRampOutS  = 2.0f;  // seconds to fade to a stop once pressure is gone
+        float pushStepRampOutS  = 0.4f;
         float pushStepExtendMul = 3.0f;  // sustained contact may extend the walk to budget x this
-        float pushStepStopU     = 0.75f; // v7: live gap below this = the push ended -> fade out
-        // v7.1 (2026-08-30): every movement variable on a knob (user request).
+        float pushStepStopU     = 0.45f;
+
         float pushStepMulChest  = 0.85f; // distance multiplier when the CHEST was pushed
         float pushStepMulBelly  = 1.00f; // ... belly (spine1)
         float pushStepMulWaist  = 1.10f; // ... waist (spine0)
@@ -943,31 +903,24 @@ namespace ObjectHold {
         float pushStepRampFloor = 0.15f; // ramp-in starting fraction of target speed (0..1)
         float pushStepResumeS   = 0.2f;  // contact this fresh + a real re-push may resume a fade
         float pushStepExitSpeedU= 2.0f;  // fade hands control back below this speed
-        float pushStepNearU     = 0.5f;  // contact counts as pressure at/below this surface distance
+        float pushStepNearU     = 1.5f;
         float pushStepDirOffDeg = 0.f;   // TEST lever: rotate the walk direction by this many degrees
         float pushStepAccel     = 10.f;  // movement-params override: acceleration  (PLANCK ships 10)
         float pushStepDecel     = 10.f;  // ... deceleration (PLANCK ships 10)
         float pushStepRotPct    = 2.5f;  // ... rotation percent (PLANCK ships 2.5)
         float pushStepAngAccel  = 10.f;  // ... angle acceleration (PLANCK ships 10)
         float pushStepWalkRun   = -1.f;  // gait dial: -1 = keep the actor's own walkRunPercent, else override
-        float pushStepVelGainS  = 0.15f; // v7.3: gap GROWTH counts toward the trigger (eff = gap + rate x this)
-        float pushStepLeverF    = 1.0f;  // v7.5: measure the push this far up the bone segment (0 = at the joint, 1 = at the child joint) so BEND registers
-        float pushStepBreastMul = 2.5f;  // v8.0: a press whose ONLY contacts are BREAST capsules needs dispU x this (their spring levers ~1-1.3u of real body motion from a mere touch)
+        float pushStepVelGainS  = 0.25f;
+        float pushStepLeverF    = 0.0f;
+        float pushStepBreastMul = 1.6f;
         float pushStepRampMinFrac= 0.2f;
-        float pushStepRateVetoU = 2.0f;
-        float pushStepSideGain  = 1.8f;
+        float pushStepRateVetoU = 4.0f;
+        float pushStepSideGain  = 1.0f;
         float pushStepMulHead   = 1.0f;  // v8.3: distance multiplier for a HEAD push
         float pushStepMulNeck   = 1.0f;  // v8.3: ... neck
         float pushStepHeadTrig  = 1.5f;
-        float pushStepPressU    = 0.3f;
-        // ★★ TRUE COLLISION-BOX CONTACT for a held object (2026-09-03, user ruling). 1 = rank and
-        // gate a held item by its REAL Havok collision shape's oriented box; 0 = the legacy
-        // point-plus-capped-pad. The legacy path could not see a big item at all — a 50u armour
-        // resting a corner on her chest has its ORIGIN 25u away, so the equip gesture never fired
-        // — while inflating the sphere instead is what made a yoke engulf her whole body. A box is
-        // big where the item is big and small where it is small, so neither cap applies to it.
-        // ⚠ When the box is in use, objectPadMaxU and apiObjectRMaxU are BYPASSED by construction
-        // (pad = 0): the box IS the honest reach, so there is nothing to inflate or to cap.
+        float pushStepPressU    = 1.2f;
+
         float apiObjectBox      = 1.f;
         // Refuse a box whose half-extent exceeds this (game units) and fall back to the legacy
         // path. A real two-handed item is ~40u; 150 is a garbage/uninitialised-shape guard, not a
@@ -978,16 +931,16 @@ namespace ObjectHold {
         // touch must travel further before she reacts, a shove almost none. "gate the distance
         // of the shove between .5u at fast speed, and 3u at low speed."
         float pushStepDispSlowU = 3.0f;  // depth required when the gap is barely growing
-        float pushStepDispFastU = 0.5f;  // ... when it is growing at pushStepRateFastU
+        float pushStepDispFastU = 1.5f;
         float pushStepRateFastU = 15.f;  // the growth rate that counts as a full-speed shove
         // ★ v9.5 REACTION TIERS (user spec 2026-08-30): a shove big and fast enough plays the
         // vanilla STAGGER (facing the push), and an enormous one RAGDOLLS her. Both are
         // ANIMATION-side, so they work in the animation-driven states where planner control is
         // forbidden - which is exactly the weapon-push case.
         float pushStepReaction  = 1.f;   // master for the stagger/ragdoll tiers
-        float pushStepStaggerU  = 5.f;   // displacement that earns a stagger
+        float pushStepStaggerU  = 10.f;
         float pushStepStaggerRate = 0.f; // ★ v11 rule 3 (user 2026-09-06 23:30): 0 = NO speed gate on the stagger — "at 10 u it's a shove, so the NPC should do a stumble. 10 u means she bends backward, that's unstable". Set back to 10 in the tuning file to restore the v9.9 speed test HOT, without a rebuild. (was 10.f: "and it must be growing at least this fast (a SHOVE, not a lean)")
-        float pushStepRagdollU  = 12.f;  // displacement that knocks her down outright
+        float pushStepRagdollU  = 20.f;
         float pushStepReactCoolS= 1.5f;
         // ★ v9.7 THE KNOCKDOWN SETTLE. A hard push has the hand/BLADE deep INSIDE her (measured
         // -2.48u for a sword in the chest). The instant she goes dynamic, the solver sees a huge
@@ -1000,15 +953,10 @@ namespace ObjectHold {
         // DURING a walk with the live gap, so a push that keeps building can promote a gentle
         // back-away into a stumble or a knockdown; a stagger also ENDS the walk (the animation
         // owns her). 0 = the pre-09-06 behaviour: tiers only at engage, a stagger still engages.
-        float pushStepEscalate  = 0.f;   // v10.3: OFF by default — the during-walk sensor is corrupted by the walk (see PushStep.cpp); was 1
-        // ★ v9.9 (user in VR 2026-09-06): the lateral stiffness gain (pushStepSideGain) also scales the
-        // depth that meets the ENGAGE bar and the STAGGER bar, so a sideways push is recognised as
-        // readily as a frontal one (the knockdown bar stays raw). 0 = raw depth everywhere (v9.8).
+        float pushStepEscalate  = 1.f;
+
         float pushStepLatTrig   = 1.f;
-        // ★ v9.9: the reaction tiers judge speed over this window (s) instead of one frame — 0.6u of
-        // sensor wobble at 75 Hz read as +45 u/s and staggered her one frame after engage. The engage
-        // bar keeps the one-frame rate (the fast-engage the user likes). Speed reads 0 until the
-        // history spans half the window.
+
         float pushStepRateWinS  = 0.10f;
         // ★ v10.0 LIVE SPEED (2026-09-06, user in VR: "too fast and deliberate ... smoother ... ramping
         // up the speed as the push continues ... ramping down as the push stops"): the walk speed is
@@ -1018,9 +966,8 @@ namespace ObjectHold {
         // engage-locked speed, timed fade-out; pushStepRampInS/Floor/MinFrac/RampOutS then apply).
         float pushStepSpeedTrack = 1.f;
         float pushStepSpeedUpU   = 60.f;
-        float pushStepSpeedDownU = 120.f;
-        // ★ PALM PROBE (2026-09-06, user in VR: "HIGGS's box IS the palm"): HIGGS's own hand body
-        // joins the touch probes as box 5 (PpbApi.cpp CollectProbes). 0 = the four finger boxes only.
+        float pushStepSpeedDownU = 50.f;
+
         float apiPalmProbe       = 1.f;
         // ★ v10.1 (2026-09-06 ~21:50, user in VR after v10.0 — "the shove happens almost right away";
         // "sideways she stumbled in place, not facing me"; "ramp it up faster, exponential to the push";
@@ -1028,7 +975,7 @@ namespace ObjectHold {
         float pushStepReactGraceS   = 0.30f; // no stagger/ragdoll tier for this long after engage (the walk-onset transient read as a shove)
         float pushStepStaggerFace   = 1.f;   // on a stagger turn her FIRST: face the player (front/side) or away (behind), then stumble
         float pushStepStaggerFaceDeg= 110.f; // aggressor within ±this of her front = "front or side" → face the player; beyond → face away
-        float pushStepStaggerMagMin = 0.25f; // staggerMagnitude floor (was a 0.25 literal; below ~0.25 the vanilla anim barely reads)
+        float pushStepStaggerMagMin = 0.50f;
         float pushStepSpeedExp      = 2.f;   // walk target = SpeedU × (depth/ref)^exp; the up-slew scales by the same factor
         float pushStepEngageWinRate = 1.f;   // the engage bar reads the WINDOWED growth rate (0 = one-frame, the v9.x "too prime" bar)
         // ★ v10.2 (2026-09-06 ~22:30, user in VR after v10.1):
@@ -1051,13 +998,9 @@ namespace ObjectHold {
         // 2.10 u, and of 8 refused pushes only one (3.51 u) newly engages at 2 u.
         // RETIRED by this block (still parsed, no longer read): pushStepDispU / DispSlowU / DispFastU /
         // RateFastU / BreastMul / HeadTrig / EngageWinRate.
-        float pushStepBarU          = 2.0f;  // flat engage bar, every tracked bone, game units
-        float pushStepBarHeadU      = 3.5f;  // ★ ABSOLUTE, not a multiplier like the retired pushStepHeadTrig.
-                                             // Raised until the head's 3–4 u body-vs-intent offset is found (report 32 §2.4).
-        // Rule 7 — held OBJECTS as a push source. ⛔ MASTER SHIPS 0 ON PURPOSE: press-to-equip holds an
-        // object against her for equipDwellS (1.0 s) and DeviceGesture exposes no "dwell in flight" query
-        // (DeviceGesture.h has only Install/OnFrame/Reset/SetPaused), so arming this without that mute
-        // walks her away mid-equip — report 32 §3.5's own warning. Build the mute, then flip.
+        float pushStepBarU          = 5.0f;
+        float pushStepBarHeadU      = 5.0f;
+
         float pushStepObjectPush    = 0.f;
         float pushStepObjectBarMul  = 1.75f; // object bar = pushStepBarU x this (~3.5 u) — "most go on the chest"
         // ★ Rule 5 — the feet lift is measured from each NPC's own REST height, not her origin.
@@ -1076,9 +1019,7 @@ namespace ObjectHold {
         // spin). The split angle is pushStepStaggerFaceDeg (110 → 220/140), shared with the stagger so
         // one dial moves both.
         float pushStepWalkFaceSplit = 1.f;
-        // ★ v11 PUSHTRIAD probe (user, 2026-09-07): per sense bone, node<->intent / body<->intent / node<->body,
-        // 1 Hz idle and 20 Hz while a probe is within 20 u. Read-only. Decides whether the sensor should read the
-        // XP32 node (the user's model) instead of the rigid-body origin. SHIPS 0.
+
         float pushSenseTriad = 0.f;
         // ★ v11 SENSE REWRITE (2026-09-07, from the PUSHTRIAD session): the sensor reads the XP32 NODE against the
         // drive pose, in 3-D, with a baseline that only learns from idle-looking data and stands down during reactions.
@@ -1119,24 +1060,15 @@ namespace ObjectHold {
         // planted it up to 250 ms late, so her head had a quarter-second head start on the hand and the walk gate
         // could never win (16:45:42.990: gap 13.02 u, hand travel 0.00, stagger 155 ms later).
         float pushStepAnchorSrc       = 1.f;   // 1 = engine contact (API anchor stands in while none); 0 = API snapshot only (the 16:32 behaviour)
-        float pushStepAnchorTrunkOnly = 0.f;   // 1 = only a TRUNK capsule contact (slots 3/4/5/6/7/8/11) may start the clock; 0 = ANY capsule (the user's words)
-        // ★ v11.1: the lift verdict and its rest latch ask the ACTOR whether she is moving on her own (Actor::IsMoving
-        // + the walking/running/sprinting gait flags), not only whether PPB's walk drives her — 16:45:48 a walking
-        // Sofia ragdolled from a thigh brush, and her rest latch carried a 6 u spread from her own gait.
-        float pushStepLiftGait        = 1.f;   // 0 = the 16:32 behaviour (PPB-walk only)
-        // ★★ v12 THE TRAVEL SENSOR (user's design, 2026-09-07 evening, verbatim): "Player's hand contact, start
-        // calculating distance of push. Pass 3u, start walking sequence. Pass 10u, do stumble. That's it, no
-        // complicated gate, swing, state, just distance from origin on the XP32."
-        // At first contact PPB captures every sensed node's position IN HER FRAME (origin-relative, de-yawed, so
-        // walking and turning cancel); the push is |now - captured| on the TOUCHED bone. In this mode the engage
-        // bar, the hand-travel gate, the press gate, the rebound veto, the hemisphere clamp, the peak latch, the
-        // rate terms, the lateral factor and the tier hold are ALL bypassed — the distance is the whole test.
-        // 0 = the v11 gap sensor with all of its gates (full A/B rollback, hot).
+        float pushStepAnchorTrunkOnly = 0.f;
+
+        float pushStepLiftGait        = 0.f;
+
         float pushStepTravelMode      = 1.f;
-        float pushStepTravelWalkU     = 3.0f;   // start walking
-        float pushStepTravelStumbleU  = 10.0f;  // stumble
-        float pushStepTravelRagdollU  = 20.0f;  // knockdown
-        // How long the contact may lapse before the NEXT touch counts as a new push (a fresh origin).
+        float pushStepTravelWalkU     = 10.0f;
+        float pushStepTravelStumbleU  = 20.0f;
+        float pushStepTravelRagdollU  = 35.0f;
+
         float pushStepOriginHoldS     = 0.5f;
         // ★ v12 (user): "belly and breast got FSMP physic, they MUST be excluded." A soft-body surface yields
         // long before her frame moves, so a contact there is not evidence her BODY was pushed. Those capsules
@@ -1146,22 +1078,10 @@ namespace ObjectHold {
         // in her own frame, so the travel sensor cannot see a push through her gait — and an animation-driven actor
         // refuses planner control anyway, leaving the stumble as the only thing that can fire. While self-moving the
         // origin is re-captured every frame and neither the walk nor the tiers may fire. 0 = measure through her gait.
-        float pushStepSelfMoveGate    = 1.f;
-        // ★★ v13a: how many of the tracked joints VOTE on the push magnitude, in the order
-        // COM, Spine0, Spine1, Spine2, Neck, Head. 3 = the trunk BASE only. Measured 00:16:49 on one slight
-        // chest push: COM 1.4 / spine0 2.4 / spine1 5.2 / spine2 8.4 / neck 9.5 / head 9.8 — the head reads 7x
-        // the COM because it sits at the end of the lever, so letting it vote made every push a stumble.
-        // All eight joints are still measured and printed on every receipt; this only chooses who sets the number.
-        float pushStepVoteN           = 3.f;
-        // *** v14 THE LEVER (user 2026-09-08): "the bar decide the movement, the lever is for deciding the
-        // ramp and speed ... detecting how fast it goes from 0 to 5, so make a ramp goes accordingly. The
-        // starting ramp should be aggressive, the ending ramp should be smooth."
-        // The lever is the CROSSING RATE: how fast her worst voting joint travelled the WALK BAR's distance
-        // from its animation point. Measured on the SAME number the bar uses, so it re-normalises for free
-        // whenever the bar moves. It replaces `eff` (= displacement + rate x 0.25), which mixed a distance
-        // and a velocity with no natural scale and needed a hand-picked reference: 42 x (disp/2)^2 hit the
-        // 60 u/s ceiling at 2.39 u, BELOW the 5 u bar itself, so every walk engaged pinned at max speed and
-        // max distance. Speed and distance are now INTERPOLATIONS across their own bands and cannot pin.
+        float pushStepSelfMoveGate    = 0.f;
+
+        float pushStepVoteN           = 6.f;
+
         float pushStepLever           = 1.f;    // master. 0 = the pre-v14 eff mapping (hot A/B)
         float pushStepCrossRefU       = 30.f;   // crossing rate (u/s) that earns FULL speed and distance
         float pushStepCrossExp        = 1.f;    // curve on the normalised lever (1 = linear)
@@ -1219,16 +1139,8 @@ namespace ObjectHold {
         // touch line. A press is NOT a push: most never become one. 0 = off.
         // ⛔ NOT pushStepPressU — that is the v8.4 press gate (0.3 u, "a contact actually pressing").
         float pushStepPressEventU      = 3.0f;
-        float pushStepPressEventGapS   = 2.0f;   // at most one PushPress per NPC per this many seconds
-        // *** v16 THE WALK WINDOW (user 2026-09-08: "is it possible to recognize that the NPC is still
-        // being pushed while she walk?"). The travel origin was captured ONCE, at walk-engage, so
-        // everything after it accumulated - including her own backward-walk animation and its servo lag.
-        // Measured: the head crossed the 20u stumble bar 0.30-0.41 s after engage on three separate walks,
-        // each firing the instant pushStepReactGraceS (0.30) expired. She was stumbling out of her own
-        // walk. Re-capturing on a cadence changes what the number MEANS while she is driving: no longer
-        // "how far has she moved since the walk began", but "how far has the player pushed her BEYOND what
-        // the walk is already doing" - which is exactly the question the user asked for.
-        // 0 = off (the single capture-at-engage, pre-v16).
+        float pushStepPressEventGapS   = 2.0f;
+
         float pushStepWalkReCapS      = 0.4f;
         // *** v16 DURING-WALK BAR BONUS (user: "i like the current setting for starting, but once it
         // started walking, if it's too sensible, it is a problem"). Added to every voting node's three
@@ -1267,23 +1179,8 @@ namespace ObjectHold {
         // between two evaluations. A HIGHER tier is an escalation, not a repeat, so it may now pre-empt
         // the cooldown. Ragdoll -> ragdoll stays fully gated, so she can never chain-fall.
         float pushStepRagEscalate     = 1.f;    // 0 = flat cooldown for every tier (pre-v19)
-        float pushStepRagEscalateMinS = 0.15f;  // a stagger must have stood this long before a knockdown
-                                                // may pre-empt it - stops both firing on one frame
-        // *** v20 PER-NODE WALK OFFSETS (user 2026-09-09: "augment the threshold of some node once the
-        // walk start"). While she walks, her own gait rotates her about the hips and every node reads
-        // high - by an amount that scales with height up the spine. MEASURED p90 lift, 99 standing vs
-        // 120 walking samples: COM +3.5, Spine0 +6.8, Spine1 +13.8, Spine2 +23.9, Neck +41.7, Head +47.1.
-        // Standing, the head is the QUIETEST node (p90 3.4); walking it sits +47 above its animation
-        // point before the player has touched her - past the stumble bar AND the knockdown bar.
-        // These are added to that node's THREE rungs while driving, on top of its standing offset.
-        // ⛔ ALL THREE RUNGS, deliberately: this compensates a contaminated READING, not a threshold
-        // balance. Lift only the stumble bar and the knockdown bar stays under the gait lift, so she
-        // would ragdoll from walking instead of stumbling from it.
-        // At these values every node lands 4-5u below its own walk bar at walking p90, so the gait
-        // engages nothing and whichever node the PUSH actually loads is the one that crosses.
-        // v29 (report 35 §0.5.1, user 2026-09-10 "yes"): the ZEROS the user approved on 09-09 are now the compiled defaults
-        // too - the tuning file held 0 while these read 5/5/15/25/40/45, so a reverted file silently raised the head's walking
-        // ragdoll bar to 80. Behaviour with the live file (all six at 0) is unchanged.
+        float pushStepRagEscalateMinS = 0.15f;
+
         float pushStepWalkOffCom      = 0.f;
         float pushStepWalkOffSpine0   = 0.f;
         float pushStepWalkOffSpine1   = 0.f;
@@ -1327,7 +1224,7 @@ namespace ObjectHold {
         float pushStepLiftEngineAttr  = 1.f;    // 1 = the Havok collision capsule a hand / palm / weapon hit attributes a lift (physics rate)
         float pushStepLiftThighMask   = 112.f;  // thigh children that credit a lift, bit N = child N (112 = C4 mid, C5 lower, C6 knee);
                                                 // the rod (child 0) is placed by pushStepLiftThighSplit
-        float pushStepLiftOneLegU     = 5.f;    // ONE LEG: the touched leg's foot rises this far from the contact -> ragdoll; 0 = off
+        float pushStepLiftOneLegU     = 0.f;
         float pushStepLiftWalkVerdict = 1.f;    // 1 = while walking / moving on her own, judge the feet against the ANIMATION and fire;
                                                 // 0 = no verdict while walking (v28)
         float pushStepLiftWalkFrames  = 10.f;   // consecutive frames a trip must hold while walking (strides and servo lag are brief)
@@ -1340,28 +1237,16 @@ namespace ObjectHold {
         // that did fire came 1-2 s after a `FLOOR re-armed` line. So the wait expires this long after she is back on
         // her feet (knock normal / off furniture), armed or not. 0 = no deadline (pre-v29e).
         float pushStepLiftGroundMaxS  = 0.6f;
-        float pushStepLiftSitGuard    = 1.f;    // 1 = no lift verdict while sitting / sleeping / in furniture / swimming / mid-killmove
-        // ★★ 2026-09-12 THE SIX-STATE FURNITURE RULE (user ruling, from the v34 FURNPROBE sessions). "In furniture" used to
-        // mean "sit state != Normal OR an occupied-furniture HANDLE". The handle is a RESERVATION, not a pose: measured
-        // 19:11:52 a chair handle 251u from its seat with sit=Normal while she walked to it (Travel package); 19:12:13 a
-        // handle to ANOTHER chair 932u away for 70+ s after she stood up (MovementBlocked); 19:26 a bedroll handle 22,230u
-        // away (another cell) on an idle NPC. Each blinded the push sensor ("0 of 8 joints read") and held the lift in
-        // `floor WAITING SEATED`. Busy is now her BODY's sit state only: 2 WaitingForSitAnim, 3 IsSitting, 4 WantToStand,
-        // 6 WaitingForSleepAnim, 7 IsSleeping, 8 WantToWake. 1 WantToSit / 5 WantToSleep ("on her way") are FREE.
-        // Applies to push / shove / feet-lift ONLY; ObjectHold::ActorRagdollAttached (ReScale / conform calibration) is
-        // untouched. 0 = the old handle-or-any-state rule, exactly (A/B lever).
+
+        float pushStepLiftTeleportU   = 100.f;
+        float pushStepLiftTeleportS   = 0.5f;
+        float pushStepLiftRunGate     = 1.f;
+        float pushStepLiftRunOnN      = 2.f;
+        float pushStepLiftRunOffN     = 1.f;
+        float pushStepLiftSitGuard    = 1.f;
+
         float pushStepFurnSitState    = 1.f;
-        // ★★ 2026-09-12 THE LEAN RULE (user ruling, v36, REPLACES v35's "a lean stays pushable"): "all lean are not pushable,
-        // but can be leg sweep — someone leaning against something is really stable, but will still fall if their legs are
-        // swept." A LEAN = busy by sit state AND either her nearest marker on the occupied furniture is lean-only (within
-        // 150u — WallLeanMarker, RailLeanMarker, the ZaZ bed's lean marker) OR the furniture carries a lean keyword: the
-        // census (39_research/furniture_census.txt) found counter / bar-counter / lean-table / soldier-wall leans are SIT
-        // markers, so they are named by keyword (FurnitureCounterLeanMarker, isBarCounter, isLeanTable, isIdleSoldierWall,
-        // ZaZ zpfFurnitureWallLean / zpfFurnitureRailLean — verified in the load order). Modes:
-        //   0 = a lean is as busy as a chair: no push, no shove, no sweep
-        //   1 = (default, the ruling) no push / shove / stumble / push-knockdown; the FEET path (sweep lift + unsupported
-        //       fall) still knocks her down
-        //   2 = a lean is fully free: push and sweep (v35's behaviour, kept as the A/B lever)
+
         float pushStepFurnLean        = 1.f;
         // *** v29b THE PELVIS BAR (user 2026-09-10 "Pelvis bar 5 u"). The 22:47 log: a 4.8 s finger touch on her pelvis lifted
         // both feet +3.3 / +2.8 against the 3 u bar - 0.2 u from a false ragdoll - while the real 12:09 crotch lift reached 26-34 u.
@@ -1403,9 +1288,8 @@ namespace ObjectHold {
         float mouthProbeLeverU  = 2.f;    // ★ kiss steering ARM: how far the mouth sits in front of the eyes (u).
                                           // Anatomy, NOT the box half-depth (using halfYU 6u lifted the probe to eye
                                           // level by 30 deg of upward gaze). No effect at level gaze. Source 1 only.
-        float mouthKissLips     = 1.f;    // ★ user ruling 2026-09-12: a kiss ALSO fires PPB_MouthLips.
-                                          // HARD-CAPPED AT LIPS — the head feeds a separate flag that
-                                          // the ENTER/THROAT logic never reads, so it can never open her mouth.
+        float mouthKissLips     = 1.f;
+
         float mouthKissLipU     = 2.2f;   // mouth probe -> her UPPER LIP capsule (head C1) surface gap
                                           // that counts as a kiss. C1 ONLY: the fingertip LIPS rule also
                                           // needs both chin lines, which a mouth on her lips rarely reaches.
@@ -1419,55 +1303,188 @@ namespace ObjectHold {
         float mouthProbeLog     = 0.f;    // DIAGNOSTIC: ~0.5 Hz while a lip is within 12u — the kiss gaps to
                                           // C1/C2/C3, and forward.z of BOTH headset nodes (settles whether
                                           // UprightHmdNode is yaw-only in one session: look down, compare).
-        float furnProbe         = 0.f;    // ★ DIAGNOSTIC, READ-ONLY (2026-09-12, report 39 §3 prerequisite): a FURNPROBE
-                                          // line per driven NPC within 1000u on every change of her furniture state,
-                                          // plus a 1 s heartbeat while furniture is involved. Prints each engine
-                                          // signal SEPARATELY — sit/sleep state, occupied furniture + distance to its
-                                          // nearest marker + that marker's animation type (sit/sleep/lean), knock,
-                                          // ragdoll, AI, killmove, the running package — and the ActorRagdollAttached
-                                          // verdict they add up to. Why: the 17:26-17:27 session showed the push
-                                          // sensor blind ("0 of 8 joints read") in a chair AND on the stairs on her
-                                          // way to furniture, and the SEATED label only printed the union. Writes nothing.
-        // ★ OUTFIT GUARD (2026-09-06): hook Actor::HasOutfitItems so a hold-pool NPC stripped naked is
-        // never re-issued her outfit by the engine (OutfitGuard.h). Installs only if the runtime prologue
-        // decodes cleanly — fail closed. 0 = do not install.
+        float furnProbe         = 0.f;
+
         float outfitGuard       = 1.f;
         float pushStepFacePush  = 1.f;   // v9.3: she TURNS toward the push and walks backward, instead of strafing with locked facing
         float pushStepBaseAlpha = 0.03f; // v8.8: how fast the sensor's REST-LAG baseline tracks her own idle deviation (frozen whenever a player probe is within 20u of the bone)
         float pushStepPeakWindowS= 0.45f; // v8.7: a latched push PEAK stays usable this long (fast pushes are impulses: they spike and collapse before the gates open)
         float pushStepIdleProbe = 0.f;   // v8.6 DIAGNOSTIC: 1 = log all 7 deviations at 1 Hz for the last-touched actor even with NOTHING touching her (is the body shaking, or the reference?)  // v8.4: ENGAGE needs a contact actually touching (<= this); hover at nearU only tracks (crowding with resting hands must not walk her)  // v8.3: head trigger needs dispU x this (easiest bone to displace; face touches must stay inert)  // v8.2: lateral gaps count this x toward trigger/speed/distance (the trunk is stiffer sideways and twist is lever-invisible)  // v8.1: engage vetoed while the gap COLLAPSES faster than this (rebound echo, not a push) // v8.0: hard pushes shrink the ramp-in to as little as this fraction (time-to-speed follows push intensity)
         float pushStepLeverGateU= 0.35f; // v7.9: the lever's ROTATION term only counts once the joint ITSELF displaced this far - a real push always moves the joint; pure rotation with a still joint is breast/belly torque ringing
-        float pushStepHemiDot   = 0.0f;  // v7.8: reject engage directions pointing INTO the player's hemisphere (dot vs away-from-player must exceed this; -1 disables). A push can never PULL
-        float pushStepChain     = 1.f;   // v7.6: spine NEIGHBORS of the touched bone may also trigger (whichever link registers first); pelvis only when touched  // walk distance = displacement × this, capped by pushStepWalkU × region
+        float pushStepHemiDot   = -0.35f;
+        float pushStepChain     = 0.f;
         float brace             = 0.f;
         float braceNearU        = 0.5f;
         float braceHoldS        = 0.25f;
+
+        float uprightGuard      = 0.f;
+
+        float uprightGraceS     = 1.0f;
+
+        float uprightRateRad    = 1.0f;
+        float uprightMinRad     = 0.02f;
+
+        float followRagGuard    = 0.f;
+
+        float followRagGraceS   = 1.0f;
+
+        float poseSmooth        = 0.f;
+
+        float poseSpikeDeg      = 6.f;
+        float poseSpikeU        = 0.5f;
+        float poseSmoothMs      = 0.f;
+        float poseSpikeLog      = 0.f;
+
+        float poseSpikeKinkU    = 1.5f;
+        float poseSpikeRangeU   = 1500.f;
+
+        float legSet             = 0.f;
+
+        float legSetThighMult    = 1.05f;
+
+        float legSetCalfMult     = 2.0f;
+        float legSetThighBaseU   = 5.0f;
+        float legSetCalfBaseU    = 3.5f;
+        float legSetThighReach   = 1.25f;
+
+        float legSetCalfToSole   = 1.f;
+        float legSetAnkleU       = 6.1f;
+        float legSetShape        = 1.f;
+        float legSetBuildsPerFrame = 2.f;
+        float legSetLog          = 1.f;
+
+        float wcBody             = 0.f;
+        float wcBodyBuildsPerFrame = 2.f;
+        float wcBodyLog          = 1.f;
+
+        float wcBodyScale        = 1.f;
+
+        float wcBodyKeepOffset   = 0.f;
+
+        float wcBuildingEarly    = 0.f;
+
+        float wcHeadThird        = 0.f;
+
+        float wcChestProudU      = 0.f;
+
+        float wcChestRide        = 0.f;
+
+        float wcNeck             = 1.f;
+
+        float rigWorld           = 0.f;
+
+        float rigWorldLog        = 1.f;
+        float rigWorldBuildsPerFrame = 1.f;
+        float rigWorldFloor      = 1.f;
+        float rigWorldPlayerSet  = 1.f;
+        float rigWorldArms       = 1.f;
+        float rigWorldHead       = 1.f;
+
+        float rigWorldLegs       = 0.f;
+
+        float rigWorldLimbPose   = 0.f;
+
+        float rigWorldBreast     = 1.f;
+        float rigWorldPlaceAtRest = 0.f;
+
+        float rigWorldJumpU      = -1.f;
+
+        float rigWorldJumpPlayerU = -1.f;
+
+        float rigWorldFloorDown  = 0.f;
+
+        float rigWorldFloorDeep  = 0.f;
+
+        float rigWorldFloorUnderHer = 0.f;
+
+        float rigWorldFloorFromLimbs = 0.f;
+
+        float rigWorldTest       = 0.f;
+
+        float rigWorldTestHands  = 0.f;
+
+        float rigWorldTestStrands = 8.f;
+        float rigWorldTestLinks  = 10.f;
+        float rigWorldTestMassKg = 0.02f;
+
+        float rigWorldTestFreeze = 0.f;
+
+        float rigWorldTestBody   = 0.f;
+
+        float rigWorldTestFloorLiftU = 0.f;
+
+        float pcwOverlapLog      = 0.f;
+
+        float pcwDealByCost      = 0.f;
+
+        float pcwOne             = 0.f;
+
+        float pcwOthers          = 0.f;
+
+        float rigWorldRoomProbe  = 0.f;
+
+        float rigWorldRoomProbeRangeU = 350.f;
+
+        float rigWorldRoomFacts = 0.f;
+
+        float rigWorldRoomPin = 0.f;
+
+        float rigWorldRoomSelfTest = 0.f;
+
+        float rigWorldRoomQuality = 0.f;
+
+        float rigWorldRoom = 0.f;
+
+        float rigWorldRoomFloor = 0.f;
+
+        float rigWorldRoomReachU = 350.f;
+
+        float rigWorldRoomDoorHold = 0.f;
+
+        float rigWorldRoomPlainProbe = 0.f;
+
+        float rigWorldRoomFloorGround = 1.f;
+
+        float rigWorldRoomOneWay = 0.f;
+
+        float rigWorldRoomStuck = 0.f;
+
+        float rigWorldRoomStuckU = 12.f;
+
+        float rigWorldLandProbe = 0.f;
+
+        float rigWorldLandPin = 0.f;
+
+        float rigWorldFreeOwn = 0.f;
+
+        float rigWorldTenantUnpin = 0.f;
+
+        float rigWorldLand = 0.f;
+
+        float rigWorldLandUnder = 0.f;
+
+        float rigWorldRoomMoveProbe = 0.f;
+
+        float rigWorldRoomMove = 0.f;
+
+        float rigWorldPlayerBody = 0.f;
+
+        float pcwCreatures = 0.f;
+
+        float higgsTagFix       = 1.f;
+        float higgsTagRestS     = 0.f;
+        float higgsTagRestU     = 30.f;
+        float higgsTagWhileHeld = 1.f;
+
+        float holdGuard         = 3.f;
+
         float sceneMode         = 2.f;
-        float bumperSceneOff    = 1.f;
+        float bumperSceneOff    = 0.f;
         float bumperSceneExcite = 1.f;   // excitement rank at/above which collision drops. The
                                          // faction rank DECAYS after a scene, so 1 covers the
                                          // scene plus its settle; raise it to gate later/tighter.
-        float planckLoosenOurs = 1.f;   // PivGuard v2: PLANCK pivot collapse 0 during PPB-skeleton
-        // ── LIVE PLANCK DRIVE GAINS (2026-09-09, the extremity-jitter hunt) ──────────────
-        // PLANCK re-stamps these three into hkaKeyFrameHierarchyUtility::ControlData for EVERY
-        // driven body EVERY frame (planck main.cpp ~4819), and registers them by name in its own
-        // settings registry (planck config.cpp:328), so a runtime write lands on the next frame
-        // with no ragdoll rebuild. -1 = leave PLANCK alone (default). >=0 = force that value.
-        //   hier: Havok default 0.17, PLANCK ships 0.6. 0 = target in MODEL space (Havok's own
-        //         header: "much stiffer and more stable"); 1 = target relative to the PARENT's
-        //         physical state, so servo error compounds root->leaf and the EXTREMITIES ring.
-        //   vel/pos: PLANCK ships 0.6 / 0.05.
-        // ★ Even at -1 the values are READ BACK and logged once at startup — that is how we learn
-        //   what PLANCK actually holds (its ini is NOT hot-reloaded and it logs no values).
-        // ── RIGHT-ARM 4-CHANNEL PROBE (2026-09-09, the extremity-shake hunt) ─────────────
-        // 1 = log, every second, for NPC R UpperArm / R Forearm / R Hand, the per-frame TRAVEL of
-        // each of four channels so we can finally say WHICH layer is moving:
-        //   node = the visible XP32 bone (what you SEE)
-        //   body = the Havok ragdoll rigid body (what PHYSICS holds)
-        //   anim = the incoming drive target (where the ANIMATION says it should be)
-        //   xp   = PPB's XP32 chain value (where the CONFORM says it should be)
-        // path = distance travelled summed over the second; net = start-to-end; ratio >>1 = it
-        // vibrated in place. A channel with path ~0 while the user SEES shaking is not moving.
+        float planckLoosenOurs = 1.f;
+
         float armProbe = 0.f;
         // ── LEG PROBE (2026-09-09, user: "add the foot probe") ──────────────────────────
         // ARMPROBE's twin for the legs, because the reported jitter is in the hands AND FEET and
@@ -1503,7 +1520,6 @@ namespace ObjectHold {
         // shakes LESS is therefore ambiguous; one that goes STILL, or shakes exactly as much,
         // is decisive. DIAGNOSTIC ONLY — she cannot be pushed or ragdolled while this is on.
         float forceKeyframe = 0.f;
-
 
         float planckGainHier = -1.f;
         float planckGainVel  = -1.f;
@@ -1576,22 +1592,7 @@ namespace ObjectHold {
         // how much that moved THIS frame (= the shake, measured), and where the body actually
         // ENDED UP versus where it was commanded (outcome, not command).
         float handBoxPhaseLog  = 0.f;
-        // handBoxStepDt (2026-08-02): source invDt from the REAL physics time accumulated across
-        // the frame's substeps, not a wall clock. The wall clock was measurably wrong — 764 live
-        // samples gave it 3.4x the variance of the true step and a gain of 0.11..1.87 (mean 0.92).
-        // ⚠ HISTORY: turning this on ALONE made the hands jitter, because gain then became exactly
-        // 1.000 = DEADBEAT tracking, and the box reproduced its target's own frame-to-frame noise
-        // (dR 0.007..0.057 u/frame). The old clock's chronic under-shoot had been an ACCIDENTAL
-        // low-pass, and it was load-bearing. The damping is now explicit (handBoxTrack), so this
-        // can be correct without being twitchy. Both must be set together.
-        // ⚠ 2026-08-02 OUTCOME: the hand jitter these knobs were built to chase was NOT PPB.
-        // Verified by the user on a NEW GAME WITHOUT PPB INSTALLED — the jitter was still there.
-        // All three below therefore default to ORIGINAL (pre-investigation) behaviour and exist
-        // only as instruments. Measured for the record: out of combat stance the player's hand
-        // BONE moves up to 4.2 u in one frame relative to HIGGS's controller-derived hand body;
-        // in combat stance the same walk gives 0.02 u. ~85x on the peak. That oscillation is
-        // upstream (VRIK/HIGGS/engine); PPB never writes the player's hand bone
-        // (PPBHook.cpp: "if (actor == PlayerCharacter) return; // VRIK owns player arms").
+
         float handBoxStepDt    = 0.f;
 
         // handBoxTrack — the fraction of the remaining position error the box closes each frame.
@@ -1618,45 +1619,12 @@ namespace ObjectHold {
         // and independent of the slab / clock / relation filter, which is why none of those
         // fixed it. 0 = off (the keyframe closes the full world-space error anyway), 1 = legacy.
         float handBoxWarp      = 1.f;
-        // ── PLAYER GENITAL WAND (2026-08-18, doc 20 step 7 v1) ─────────────────────────────
-        // Two keyframed segment boxes riding the player's OWN SOS chain (GenBase→mid→tip),
-        // HandBox-family: the player is excluded from the per-actor seam (PPBHook.cpp:1282),
-        // so the wand lives beside the hand boxes, driven from the same snapshot cadence.
-        // TEST INSTRUMENT first: proves existence + push vs clutter / NPC flesh / own hands.
-        // playerWandPart 9 by DESIGN: not 2 (PerfSys cross-pelvis Ignore), not 8/14 (its
-        // self-thigh Ignore), not 2/3/5/6 (HandBox belt + HIGGS hand parts — and |9-h|>1 so
-        // the OWN HANDS still collide), not 29/30 (marker/rig signatures), adjacent to 8
-        // (player L thigh) so it never fights the leg it hangs beside.
-        float playerWand       = 0.f;    // master enable (hot)
+
+        float playerWand       = 1.f;
         float playerWandR      = 1.3f;   // lateral half-extent, GAME UNITS (~1.9 cm)
         float playerWandPart   = 9.f;    // filter part bits (sanitized in the accessor)
-        float playerWandLog    = 0.f;    // ~1 Hz WAND line (pose, word, node resolution)
-        // ── PLAYER HEAD BOX (2026-09-03, user spec) ────────────────────────────────────────
-        // ONE keyframed box riding the VRIK-posed third-person "NPC Head [Head]" node. Purpose
-        // (user, verbatim): "i don't want my head to be stopped, i want the NPC's body to move
-        // when my head contact with it and push the NPC with it, like the hand does. which will
-        // make me not get inside their body anymore."
-        //   WHY IT CANNOT STOP YOU, and why that is fine: a keyframed body has INFINITE MASS and
-        //   its position is 100% commanded — nothing (wall, NPC, your own hand) can ever stop it.
-        //   What blocks the player is the bhkCharacterController capsule pair + the roomscale
-        //   linearCast on L_GROUND, and layer 56 excludes CharController(30) by construction, so
-        //   this box can never talk to either. It instead PUSHES her PLANCK-driven (dynamic)
-        //   ragdoll bodies, exactly as the hand boxes do — she yields, which is the same outcome
-        //   with no camera lurch (see Report/Follower Bump Guard Module/01 Part B).
-        //   ⚠ THE VELOCITY RISK (Ragdoll Research Module 02, mechanism H2): a keyframed body hands
-        //   its OWN velocity to a dynamic bone through the contact's velocity constraint. Walking
-        //   into her must not become a launch. Two defences, both live: PlayerSpaceWarp teleports
-        //   this body by the player's locomotion delta BEFORE the keyframe (so locomotion never
-        //   becomes velocity), and headBoxMaxVel clamps what is left — above it the body teleports
-        //   and re-keys to ~0 residual, so a fast approach resolves as DEPENETRATION (Havok caps
-        //   that near 1 m/s) instead of an impulse. Deliberately far tighter than handBoxMaxVel.
-        // Half-extents and offsets are GAME UNITS in the head node's own frame (+Y = forward /
-        // anterior, +Z = up the skull, +X = her right) — the same axes every capsule is dialled
-        // in. The node origin sits at the NECK JOINT, not the face, so the default offset walks
-        // the box forward and up into the skull; dial by eye in the Collision Visualizer.
-        // ★ 2026-09-06 (user in VR, v10.2): "the head collision box feels great — make this permanent."
-        // Ship defaults = the dialled live values. The offsets are HEADSET-relative (headBoxRider 1):
-        // 0/0 = centred on the HMD at eye level, which IS head centre.
+        float playerWandLog    = 0.f;
+
         float headBox          = 1.f;    // master enable (hot). SHIP DEFAULT 1 (was 0 until 2026-09-06).
         float headBoxHalfXU    = 5.5f;   // half-width  (~7.9 cm) — lateral   (was 3.5: "smaller than a head")
         float headBoxHalfYU    = 6.0f;   // half-depth  (~8.6 cm) — front/back (was 4.5)
@@ -1669,58 +1637,14 @@ namespace ObjectHold {
                                          // the wand for free; every other exclusion is an explicit
                                          // belt in FilterDecision (private group kills adjacency).
         float headBoxMaxVel    = 3.f;    // m/s; above -> teleport + re-key (see the risk note)
-        float headBoxLog       = 0.f;    // ~1 Hz HEADBOX line (pose, word, node-vs-HMD distance)
-        // ★ VRIK HEAD-HIDE COMPENSATION (2026-09-03, measured). VRIK deliberately shoves the
-        // 3rd-person head node BACKWARDS to keep your own face out of the camera — vrik.ini's
-        // `hidePlayerHeadDistance` ("This setting pushes the player head backwards to hide it
-        // from view"), 12.0 on this rig. The head box rides that node, so it inherited the hide
-        // and sat ~9u behind the headset: contact registered late, which is exactly what the
-        // user felt. We read VRIK's OWN value at runtime through its interface and add it back
-        // along the head's forward axis, so the box lands where the face actually is on ANY
-        // user's config instead of a number hardcoded from this machine.
-        //   1 = read hidePlayerHeadDistance from VRIK and compensate (default)
-        //   0 = ignore it; headBoxOffYU alone positions the box
-        // ⚠ headBoxOffYU is now the RESIDUAL dial from the un-hidden head to the NOSE, not the
-        // whole journey — it should end up small.
+        float headBoxLog       = 0.f;
+
         float headBoxVrikComp  = 1.f;
-        // ★★ THE RIDER (2026-09-03, user-diagnosed in VR and this is the real fix).
-        //   "when i'm sitting, it's at my eye level, and when i'm standing, it's at my chin
-        //    level? So it's not tracking the head correctly when i stand up? Like it need to
-        //    track the headset, not the physical bodies right?"
-        //   Exactly right, and the reason is structural. VRIK solves a BODY from your headset
-        // with the feet on the floor and the character's proportions fixed. Sitting, the body
-        // crouches under the HMD and the head bone lands near it. Standing at a real height the
-        // rig cannot reach, the bone tops out at the character's height and your headset floats
-        // above it — the chin-vs-eye gap the user feels. It is not a tracking bug; the bone is
-        // simply not the headset, and NO fixed offset can fix a gap that changes with posture
-        // (which is why the 2-point dial kept solving to "5.6u vertical, sign unknown").
-        //   0 = ride the VRIK 3P head bone (the old behaviour, kept for A/B)
-        //   1 = ride the HEADSET (PlayerCharacter::GetVRNodeData()->UprightHmdNode) — DEFAULT
-        // ⚠ UprightHmdNode is YAW-ONLY by construction (that is what "upright" means), so the
-        // box does not pitch when you look down. That is CORRECT for a skull-shaped pusher and
-        // it also means the box can never tilt into her chest when you glance at the floor.
-        // ⚠ On rider 1 the VRIK hide compensation is INERT by construction: the headset was
-        // never hidden, so there is nothing to add back. headBoxOff*U return to being small
-        // offsets from the headset to the skull centre (a few units BACK is the honest value —
-        // the HMD sits on your face, the head's centre is behind it).
+
         float headBoxRider     = 1.f;
-        // ── UNSUPPORTED -> RAGDOLL (2026-09-03, user spec) ─────────────────────────────────
-        // "If both feet IK are lifted from the ground together, like we detect she is now not
-        // supporting herself on the ground, she should go ragdoll, cause it's obvious that NPC
-        // can't support itself. Or the player sweeps the NPC's feet from under them, and they
-        // should fall."
-        //   Before this, being lifted airborne PREVENTED a knockdown: the engine flips her to
-        // animation-driven, planner control is refused, and the push logged "displaced 11.50u
-        // but animation-driven — standing down". The user's point is that this is backwards —
-        // an actor with nothing under her feet is the CLEAREST case for a ragdoll, not an
-        // exception to it.
-        //   ⚠ We do NOT read foot IK. The engine already answers this on the character
-        // controller: hkpCharacterControl::SupportedState (kUnsupported 0 / kSliding 1 /
-        // kSupported 2). Reading the authority that decides it beats inferring it from bones.
-        //   GATED ON THE PLAYER BEING THE CAUSE — otherwise every NPC who steps off a rock or
-        // walks down stairs ragdolls. Requires a recent player contact on that actor.
+
         float pushStepFallRag   = 0.f;   // master. SHIPS OFF until VR-verified.
-        float pushStepFallFrames = 6.f;  // consecutive unsupported frames before it fires (~0.1s)
+        float pushStepFallFrames = 4.f;
         float pushStepFallGraceS = 1.0f; // a player contact this recent = the player is the cause
         // ── RAGFRAME (2026-09-03) — the ragdoll-onset receipt ──────────────────────────────
         // Report/Ragdoll Research Module/05. A push-knockdown throws her instead of collapsing
@@ -1731,26 +1655,8 @@ namespace ObjectHold {
         // ⚠ IT WRITES NOTHING — every field is read. Safe to leave armed; costs a per-frame
         // 18-body read for ONE actor while on, which is why it still ships OFF.
         float ragFrame         = 0.f;    // master. 1 = arm the receipt.
-        float ragFramePost     = 20.f;   // frames logged after F0 (clamped 1..120)
-        // ── THE ONSET SELECTOR (2026-09-03) — Ragdoll Research 04 stage 1c / 05 section 4 ────
-        // How PPB asks for the knockdown. Two of the three are ALSO the candidate fixes for the
-        // launch, which is why this is a knob and not a code edit per experiment.
-        //   0 = graph "Ragdoll" (BASELINE). The Master wildcard cross-fades into FullyRagdoll
-        //       over 0.2 s, and PLANCK has no branch for "fading into ragdoll" — it keeps
-        //       driving her for ~13 frames with motors at 500, gravity zeroed and no floor on
-        //       layer 8, until its own watchdog fires PushActorAway(0) >= 159 ms later.
-        //   1 = ENGINE-FIRST: AIProcess::KnockExplosion(actor, pos, 0) — the engine's knock
-        //       state and IsInRagdollState land on the EVENT frame, so PLANCK stamps
-        //       getUpMaxForce 0 and returns before zeroing gravity, and its x0.3 ragdolled hit
-        //       multiplier applies from frame 0 instead of ~13 frames late. This is what PLANCK
-        //       itself calls for every deliberate ragdoll. Predicted milder under H10 AND H3.
-        //   2 = graph "RagdollInstant" — no transition effect, so the driven sweep disappears.
-        //       Predicted much milder under H10 ONLY, which is what makes it discriminating.
-        // Run all three on the same kind of push with ragFrame 1 and compare (07 section 3).
-        // ★★ 2.2.0: the default is 1 — the 2026-09-04 verdict (38 RAGFRAME windows: onset 1 removes the launch spike
-        // ~30x while keeping the blend) made it THE fix, and the live file has run 1 since. "A code default is a
-        // shipping default" — it was still 0 here and on the packager's must-be-off list, which would have ABORTED
-        // the 2.2.0 pack.
+        float ragFramePost     = 20.f;
+
         float pushStepOnset    = 1.f;
         // ── PRIVATE COLLISION GROUP (2026-08-18) — the grab-through fix ─────────────────────
         // ROOT CAUSE (verified in HIGGS source, physics.cpp:677-683): while HIGGS holds a body it
@@ -1774,26 +1680,11 @@ namespace ObjectHold {
         // The private group id. High and fixed: the engine allocates groups upward from 10 and
         // observed live values are ~0x0009-0x024B, so a clash needs ~65k allocations in one
         // session. Knob-exposed anyway so a clash is fixable without a build (PPB.log prints it).
-        float handBoxPrivGroupId = 65520.f;   // 0xFFF0
-        // PLANCK-hit fix. 0 = off; 1 = always-on; 2 = AUTO (off at game start, on after the
-        // first save/game load) — the user's safe-boot design. Default 2.
+        float handBoxPrivGroupId = 65520.f;
+
         float handBoxNullUserData = 2.f;
 
-        // sceneSuspendHands (2026-08-03) — destroy the player's hand colliders while an
-        // OStim/SexLab scene is running. During a scene OStimVR keeps your hands CONTROLLER-
-        // TRACKED (TrackHands=1) and the animation puts them inside the partner, so our boxes
-        // are live colliders in the middle of it. Nothing else suppresses them: HIGGS gates only
-        // held-object/two-handing (hand.cpp:658), and PLANCK's scene behaviour is incidental.
-        // NOTE FIRST: OStim Standalone VR ships DisablePLANCKduringScenes in OStimVR.ini and it
-        // defaults to 0 — that is the PLANCK half and is likely the bigger lever. This is the PPB
-        // half. 0 = ships (unchanged), 1 = suspend.
-        //   0 = never suspend (ships)
-        //   1 = suspend for the WHOLE scene
-        //   2 = suspend ONLY while the scene camera is in THIRD person; the boxes come
-        //       back the moment you return to first person, so precise touch is kept
-        //       exactly where the hands are controller-tracked and lost only where the
-        //       animation is driving them (which is what put them inside the partner).
-        float sceneSuspendHands = 0.f;
+        float sceneSuspendHands = 1.f;
         // sceneFirstDistU (2026-08-07): mode 2's first/third-person signal. The engine's
         // IsInFirstPerson() NEVER flips in VR (verified in-game: one THIRD-person line at scene
         // start, none after), so mode 2 measures what the mode actually IS: the distance from
@@ -1821,17 +1712,12 @@ namespace ObjectHold {
         float pivGuardCombatLoose = 0.f;
         float dgHeadGrabFix    = 1.f;   // clear the severed head's anchor ragdoll sub-layer so
                                         // HIGGS's hand can contact it (Report 09 §6)
-        float dgHeadPark       = 1.f;   // park every severed-head body ON the COM anchor + cut its
-                                        // constraints (per-actor, safe: bodies are not shared)
-        float dgDeferDf      = 1.f;   // DF FREEZE FIX (2026-07-27): hook ProcessDismemberment and
-                                      // marshal off-thread cuts to the main thread. 0 => no
-                                      // foreign-DLL patch (and the VR dismember freeze returns).
-        // v2 (2026-07-26): dgDeathIgnore OPT-IN — the death-instant PLANCK ignore starved DF
-        // of the victim's ragdoll (3/3 dismember declines); default OFF, flip to 1 only if
-        // the NPC-vs-NPC freeze reproduces without it (then capture the dump). dgCloneStrip:
-        // reduce NGD head-clones to their COM body so the severed head is grabbable/throwable.
+        float dgHeadPark       = 0.f;
+
+        float dgDeferDf      = 0.f;
+
         float dgDeathIgnore = 0.f;
-        float dgCloneStrip  = 1.f;
+        float dgCloneStrip  = 0.f;
         float dgStripDelayS = 3.f;
         // ══ ReTouch GHOST ZONES + MOUTH TOUCH (2026-07-24, Path B test) ═══════════════════════
         // Detection is virtual (recomputed from live transforms every frame — zero Havok cost,
@@ -1846,11 +1732,11 @@ namespace ObjectHold {
         float mouthGhostAX = -1.2f, mouthGhostAY = 8.6f, mouthGhostAZ = 0.2f;
         float mouthGhostBX =  1.2f, mouthGhostBY = 8.6f, mouthGhostBZ = 0.2f;
         float mouthGhostR  =  1.0f;
-        float mouthEnterU  =  0.5f;   // finger closer than this -> IN the mouth
-        float mouthExitU   =  1.5f;   // hysteresis: must leave past this to count as out
+        float mouthEnterU  =  2.2f;
+        float mouthExitU   =  3.2f;
         float mouthPhonemeIdx = 11.f; // facegen phoneme driven (11 = Oh; 12 = OohQ alternative)
         float mouthPhoneme2Idx = 1.f; // second blended phoneme (1 = BigAah: drops the jaw)
-        float mouthPhoneme2Max = 0.5f;// how far the jaw opens in the blend
+        float mouthPhoneme2Max = 1.f;
         float mouthNeedFinger = 1.f;  // gate requires the INDEX boxes to be the nearest hand part
         float mouthDeepChinU = 2.5f;  // deep hold: both chin lines within this
         float mouthDeepPalU  = 5.0f;  // ...and the palate within this loose range
@@ -1860,18 +1746,14 @@ namespace ObjectHold {
         // ("something reaching the end of her throat"). Child index is a knob so the wall
         // can move to another spare child if a custom skeleton uses C10 differently.
         float mouthThroatChild = 10.f; // which head child is the throat wall (default C10)
-        float mouthThroatU     = 1.5f; // tip within this of the throat wall = reached the end
-        // BEAST MOUTH (2026-07-26, TOUCHPROBE-mapped by the user on spawned Khajiit+Argonian):
-        // beast heads have no palate/throat children we control (v4 gates all head knobs off),
-        // so the gate ANDs their own BAKED face capsules — user design: "if all three detect
-        // the finger box, open the mouth". Two different bakes = two index sets. Deep hold =
-        // both chins (no palate condition, no throat event on beasts). All live-dialable.
+        float mouthThroatU     = 1.5f;
+
         float mouthKhaE1 = 6.f,  mouthKhaE2 = 7.f,  mouthKhaE3 = 8.f;   // Khajiit muzzle trio
         float mouthKhaC1 = 2.f,  mouthKhaC2 = 3.f;                      // Khajiit chin pair
         float mouthArgE1 = 1.f,  mouthArgE2 = 6.f,  mouthArgE3 = 8.f;   // Argonian lip + muzzle bar + end
         float mouthArgC1 = 2.f,  mouthArgC2 = 4.f;                      // Argonian chin pair
         float mouthBeastEnterU = 2.5f; // beast entry gate (muzzle capsules sit above the mouth line)
-        float mouthPhonemeMax = 0.9f; // how wide the O opens (0..1)
+        float mouthPhonemeMax = 1.f;
         float mouthRampIn  = 5.f;     // phoneme units/sec opening
         float mouthRampOut = 3.f;     // closing
         float mouthFingerBox = 1.f;   // which HandBox box is the pointing fingertip (0..3)
@@ -1883,6 +1765,10 @@ namespace ObjectHold {
         // Master switch. The old bodyScale/meshShape pair is GONE: one measurement source (UV
         // landmarks), one response path, no fallback that can silently take over.
         float lmReShape = 1.f;
+
+        float lmMeshSkinFirst = 1.f;
+
+        float lmKeepLastGood = 1.f;
         // RING CHANNELS — chest/belly/waist. Each is a pure radial ratio of the NPC's landmark
         // distance-from-its-node against Lydia's. Radius and radial position scale together;
         // Z is never touched (height belongs to ReScale). Gain 1.0 = capsule follows the flesh
@@ -1905,9 +1791,23 @@ namespace ObjectHold {
         float lmGainChest = 1.f;
         float lmGainBelly = 1.f;
         float lmGainWaist = 1.f;
-        float lmGainButt  = 1.f;    // butt cheek RADIUS (position comes from the landmark fit)
-        float lmGainThigh = 1.f;    // leg  RADIUS only - endpoints never move (user spec)
-        float lmGainArm   = 1.f;    // arm  RADIUS only
+        float lmGainButt  = 1.52f;
+        float lmGainThigh = 1.25f;
+        float lmGainArm   = 1.f;
+
+        float lmStrengthChest = 1.f;
+        float lmStrengthBelly = 1.f;
+        float lmStrengthWaist = 1.f;
+        float lmStrengthButt  = 1.f;
+        float lmStrengthThigh = 1.f;
+        float lmStrengthArm   = 1.f;
+
+        float lmLegacyStrengthChest = 1.096f;
+        float lmLegacyStrengthBelly = 1.032f;
+        float lmLegacyStrengthWaist = 1.129f;
+        float lmLegacyStrengthButt  = 1.043f;
+        float lmLegacyStrengthThigh = 1.18f;
+        float lmLegacyStrengthArm   = 1.f;
         float lmClampLo   = 0.70f;  // sanity bounds on any ring ratio
         float lmClampHi   = 1.60f;
         // BREAST CHANNEL — fully COMPUTED, not knob+delta. Fitted 2026-07-23 from the two
@@ -1930,12 +1830,14 @@ namespace ObjectHold {
         // SATURATION (extreme-preset guard): drivers are CLAMPED to the calibrated range so a
         // correction made at an extreme can never reshape the middle of the range again.
         //   cupSat from the approved extreme radius 3.148; sag range = anchors + margin.
-        float lmBrCupSat = 10.40f;
+        float lmBrCupSat = 10.9f;
+
+        float lmLegacyBrCupSat = 10.40f;
         float lmBrSagLo  = -0.60f;
         float lmBrSagHi  =  1.00f;
         float lmBrRc  = -0.6418f, lmBrRm  = 0.3645f;
         float lmBrAX  =  2.353f;    // capsule root X — never dialled on any anchor
-        float lmBrLatK=  0.25f;     // lateral = lmBrLatK * (B.Y - lmBrLatY0), user's 25% rule
+        float lmBrLatK=  0.25f;
         float lmBrLatX=  4.904f;    // Lydia front-point X
         float lmBrLatY0= 8.788f;    // Lydia front-point Y
         // ★ TIP PROBE (2026-07-21): live mesh-space offset applied to the BREAST tip marker so the
@@ -1982,38 +1884,15 @@ namespace ObjectHold {
         float meshArmFrac      = 0.55f;  // arm/torso x-split, fraction of bbox half-width (review
                                          // 2026-07-18: 0.35 clipped wide ribcages/hips; the split
                                          // is also z-gated to zn>0.55 so thighs never misclassify)
-        float npcBodyMat       = 3.f;    // 2026-07-18 BODY capsule touch-sound material (all 18 slots incl.
-                                         // list children): same selector as npcGarmentMat (0 skin/NIF,
-                                         // 1 cloth, 2 snow, 3 grass, 4 none). Default grass = the proven
-                                         // direction-proof near-silent choice — kills the body-fall thud
-                                         // on feet-drag / NPC-vs-NPC / hand-touch now that ragdolls are
-                                         // always on. NOTE death-fall thuds go quiet too (same bodies).
-                                         // ★ 2026-08-23 TRUE-SILENCE MODES — 1-4 only pick a QUIETER
-                                         // ENTRY in another material's impact set (grass = a rustle),
-                                         // and only when the other side is skin; two PPB capsules
-                                         // (NPC-vs-NPC) is both-null and untested. 5 and 6 remove the
-                                         // sound instead of softening it:
-                                         //   5 = unknown material hash — in no impact set, so neither
-                                         //       direction resolves. No null pointers; safer.
-                                         //   6 = null the shape->wrapper pointer — the engine cannot
-                                         //       reach a material at all. Absolute, but assumes the
-                                         //       engine null-checks that read; a CTD on first contact
-                                         //       IS the verdict, fall back to 5.
-                                         // A/B these in VR; the winner becomes the shipped default.
-        // ── 2026-07-18 MORPH-DRIVEN TRANSLATION (Report 21): displacement capsules MOVE with the
-        // region morph instead of inflating. u per morph unit, zero-scale bone-local (es-scaled).
+        float npcBodyMat       = 5.f;
+
         float bodyShiftBreastsUpU  = 1.25f;  // breasts: +2u UP at +1.62 morph (user-dialed 07-17)
         float bodyShiftBreastsFwdU = 0.6f;   // breasts: forward(+Y) share — UNCALIBRATED seed, dial in VR
         float bodyShiftButtBackU   = 7.1f;   // butt: 2.5u BACK at +0.35 morph (user-dialed 07-17)
         float bodyScaleLoBoost     = 2.f;    // shrink-side factor multiplier (net<0): petite meshes shrink
                                              // more than the grow-side factors predict (07-18 in-VR verdict)
-        float npcGarmentMat    = 3.f;    // 2026-07-16 garment (hair/tail/dress) capsule touch-sound material:
-                                         // 0 skin (the old body-fall THUD), 1 cloth (soft swish IF the engine
-                                         // keys our set), 2 snow (direction-proof whump), 3 grass (direction-
-                                         // proof rustle, DEFAULT), 4 none, 5 unknown-hash / 6 null-userData
-                                         // (the 2026-08-23 true-silence pair — see npcBodyMat above).
-                                         // Applied at rig CREATE — change the knob then flip
-                                         // npcFollower 0 -> 1 to rebuild rigs with the new sound.
+        float npcGarmentMat    = 5.f;
+
         float npcSilentVelMS   = 0.f;    // 2026-07-15 silent-contact drive-velocity cap (m/s) while a hand/
                                          // weapon is near a garment chord. DEFAULT OFF (0) — the 0.15 trial
                                          // fed servo lag into the FSMP push gate and dragged/whipped the SMP
@@ -2062,15 +1941,15 @@ namespace ObjectHold {
                                          // (2026-07-10 BAKED: user dialed +0.4u reach, 0.85 -> 1.15)
         float handBoxPlateTipFrac = 0.85f; // box 3 (tip plate) extrapolation — decoupled from handBoxTipFrac
                                          // (2026-07-10: user needs index long, plate short)
-        float handBoxPlateLenFrac = 0.5f;// box 3 down-the-bone length scale, FRONT (fingertip) face pinned
-                                         // (2026-07-10 BAKED: user's "cut it by half")
+        float handBoxPlateLenFrac = 0.5f;
+
         float handBoxSlabLenFrac = 1.0f; // box 2 (3-finger slab) down-the-bone length scale, BASE
                                          // (hand/knuckle-ward mn[2]) face pinned — the cut comes off the
                                          // fingertip-ward end, box 3 covers the tips (accessor clamps 0.2..1.0)
         // Box-3 TILT (2026-07-10): spin the plate in the rider frame. Axis 2 (down-the-bone) spins it
         // flat on the fingers; + degrees = toward the index. Axis/sign are knobs so a wrong guess is a
         // tuning-file edit, never a rebuild.
-        float handBoxPlateTiltDeg  = -30.f; // 2026-07-10 BAKED: user's dialed plate orientation
+        float handBoxPlateTiltDeg  = -30.f;
         float handBoxPlateTiltAxis = 2.f;   // 0=X 1=Y 2=Z (down-the-bone)
                                          // (accessor clamps 0.2..1.0)
         // Box-3 SECOND tilt stage (2026-07-10): composed ON TOP of stage 1 (rotOff := R2·R1·rotOff), so
@@ -2083,18 +1962,15 @@ namespace ObjectHold {
         float handBoxSlabHalfT = 0.0100f;// 3-finger slab half-thickness, metres (same floor)
         float handBoxPad       = 0.0010f;// slab cross-section padding, metres
         float handBoxSubLayer  = 4.f;    // ragdoll sub-layer; 4 = SkipBoth (adjacency-skips HIGGS's hand 3 / 5)
-        float handBoxRebuildFrac = 0.50f; // hand-scale drift that forces a rig REBUILD. **0 = NEVER
-                                        // rebuild on scale** (see HandBoxRebuildFrac()).
-                                        // 2026-07-29, raised 0.15 -> 0.50 from measured logs: the
-                                        // author's own session drifted 14.26% from the built-at
-                                        // scale (range 0.8264..0.9639) — 0.15 left only 0.74pp of
-                                        // margin. A third user's log peaked at 8.57%. The rebuild
-                                        // is VESTIGIAL anyway: geometry is re-solved live every
-                                        // snapshot, and beast form is handled by a separate path
-                                        // (handBoxBeast -> DestroyHand("off")), so nothing actually
-                                        // needs this. It survives only as a safety net.
-        float handBoxLeashU    = 30.f;   // max units a hand box (or its HIGGS anchor) may sit from
-                                        // the skeleton hand node before it is snapped home; 0 = off
+        float handBoxRebuildFrac = 0.50f;
+
+        float handBoxLeashU    = 30.f;
+
+        float handBoxAwayGate   = 2.f;
+        float handBoxAwayU      = 15.f;
+        float handBoxHiggsWandU = 25.f;
+
+        float hangWatch         = 1.f;
         float handBoxMaxVel    = 25.f;   // m/s; above this -> teleport (setPosition) instead of the keyframe ride
         float handBoxBeast     = 0.f;    // 0 = no boxes (and no slab writes) on beast skeletons
         float handBoxDump      = 0.f;    // edge-triggered (0 -> 1) one-shot diagnostic dump to PPB.log; set back to 0 to re-arm
@@ -2108,12 +1984,8 @@ namespace ObjectHold {
         float handBoxIdxOffX = 0.f, handBoxIdxOffY = 0.f, handBoxIdxOffZ = 0.f;         // boxes 0/1 center nudge (rider frame)
         float handBoxIdxTiltDeg  = 0.f;  // spin index boxes 0/1 in the rider frame, degrees
         float handBoxIdxTiltAxis = 2.f;  // 0=X 1=Y 2=Z (down-the-bone, default)
-        float handBoxDumpNow   = 0.f;    // edge-triggered (0 -> non-0): one line per box per hand (off/halfU/tilt/rider,
-                                         // GAME UNITS) to PPB.log — the readback for baking the dialed values into defaults
-        // ══ ORIFICE DRIVE (2026-08-19, Orifice.cpp) ═══════════════════════════════════════════
-        // Native orifice opening on ANY contact (finger / held object / weapon / wand), outside
-        // scenes. All read LIVE per frame -> PK_NOSNAP (a dial must never re-dress capsules).
-        // The MASTER ships 0: nothing in this block can move a bone until the user opts in.
+        float handBoxDumpNow   = 0.f;
+
         float orificeEnable    = 0.f;   // ★ master. 0 = every ring restored + the module inert
         float orificeVaginal   = 1.f;   // per-ring, under the master (female skeletons only —
         float orificeAnal      = 1.f;   //   the male sculpt has the Anus2 bones and no vaginal
@@ -2157,54 +2029,1305 @@ namespace ObjectHold {
         // it back from another writer (PPA during a scene). Short enough to feel immediate after
         // a scene, long enough that a mid-ramp pause cannot be mistaken for release.
         float orificeForeignHoldS = 1.5f;
-        float orificeLog       = 0.f;   // level-change edges + a 1 Hz open line
-        // ── TORSO LIST CHILDREN (2026-07-08 wave-2 bake). Child 0 = MAIN = the capSpine0*/capSpine1*/
-        // capSpine2*/capCom* slot knobs above; children 1..N = capSpine0C1..C10 / capSpine1C1..C10 /
-        // capSpine2C1..C10 / capComC1..C20. Baked seeds are TINY (r 0.2, 1u) rods buried on the main's
-        // axis — an Enable-0 child keeps its baked geometry, so a badly-seeded child would be a live
-        // invisible collider (it is not: the seeds are coaxial and strictly inside the main's surface).
-        // Torso bodies are CENTERLINE — kSlotNodeL[4..7] and [11] are nullptr, so capMirrorL never
-        // touches them (no left twin exists).
-        // 2026-07-08 wave-2b bake: spine2C grown 10->12 (2 breast-support children), headC[10] added
-        // (head becomes a bhkListShape for the first time). spine0C/spine1C stay [10] MAX capacity —
-        // the wave-2b bake gives the NIF only 7/6 children; array size is a cap, the apply loop is
-        // min-bounded, so no shrink is needed and the parked spare tuning lines stay inert no-ops.
-        // 2026-07-09 head wave-3: headC grown 10->14 (+4 final head-detail children; NIF head list 11->15).
-        // 2026-07-09 shoulder lock: spine2C grown 12 -> 14 (+2 shoulder-socket children; NIF list 13 -> 15).
-        // 2026-07-16 head 14 -> 16: C15/C16 = the KHAJIIT EAR pair (mirrors of C12/C13). They exist ONLY
-        // in skeletonbeast_female_khajiit.nif, so the CapFix loop (bounded by the actor's real
-        // childInfo.size()) can never reach them on a human/Argonian head — per-race by EXISTENCE, no
-        // race gate. ⚠ Growing this array needs all FOUR coupled edits (04_Pitfall_Ledger): this size,
-        // kArrays' count, CapFixChildKnobs(3), and CapFixChildSlot's ChildPtr bound.
-        // 2026-07-16 spine2C 14 -> 16: +C15/C16 for the ARGONIAN dorsal ridge (spine0/spine1 already had
-        // spare array room at [10]). Same per-race-by-existence trick as the ears: the extra children live
-        // ONLY in skeletonbeast_female.nif, so human/Khajiit heads+spines (fewer children) never see them.
-        // 2026-07-19 head 16 -> 22: C15..C22 now cover the 8 HEAD-JOINT SEEDS carried by EVERY head
-        // NIF (human 23-child bake + the draenei copy; beast heads stay 17 = C15/C16 only). Horn/
-        // antler dial sessions drive them live behind a sculpt gate (Yvanni: bake into her draenei
-        // NIF after; Auri: transcribe into her npcCap lines — the seeds must stay buried for the
-        // shared human NIF). Four coupled edits done in lock-step per the Ledger.
-        // 2026-07-29: spine1 10->12 (C9/C10 back), spine2 16->20 (C17/C18 shoulder blade),
-        // comC 20->32 (C21..C31 = the 11 pelvis sensors). All four skeletons carry the same
-        // counts so one knob index means one anatomy everywhere.
-        // 2026-08-22 MALE SCULPT headroom (sculpt.nif only — per-race-by-existence keeps every
-        // female skeleton at its current child count, so these extra indices are unreachable there):
-        //   spine0 12 (7 -> 13 children: 5 buried spares + the WaistLine landmark probe at C12)
-        //   spine1 13 (8 -> 14 children: 5 buried spares + the Belly probe at C13)
-        //   spine2 24 (19 -> 25 children: 5 buried spares + the Chest probe at C24)
-        //   headC  34 (25 -> 35 children: 10 buried spares, no probe)
-        //   comC   37 (27 -> 38 children: 10 spares + the ButtCheekR probe at C37)
-        // ⚠⚠ THE FOUR TORSO PROBES ABOVE (spine0 C12, spine1 C13, spine2 C24, com C37) ARE
-        //    REFERENCE RULERS — **STRIP BEFORE SHIP**, knobs AND the sculpt.nif tail children.
-        //    They are array-backed so they carry no per-index field to mark; the authoritative
-        //    strip list (all 6 knobs + all 8 nif children) lives in
-        //    Report/Precision Physic Bodies Module/23_Male_Body_Build_And_Sculpt.md
-        //    §"LANDMARK PROBES". Enable 0 does NOT neutralise them — the geometry is baked in
-        //    sculpt.nif, so a knob-only strip still ships live capsules proud of the skin.
-        // ⚠ FIVE coupled edits per slot (04_Pitfall_Ledger): this size, kArrays' count in
-        // Tuning.cpp, CapFixChildKnobs(slot), CapFixChildSlot's ChildPtr bound, and
-        // CapFix.cpp's kMaxListChildren.
-        CapChild spine0C[12]{}, spine1C[13]{}, spine2C[24]{}, headC[34]{}, comC[37]{};
+        float orificeLog       = 0.f;
+
+        CapChild spine0C[12]{}, spine1C[13]{}, spine2C[27]{}, headC[34]{}, comC[43]{};
+
+        float sheathFit = 0.f;
+
+        float wpnPhys = 0.f;
+        float wpnHz = 0.5f;
+        float wpnDamping = 0.5f;
+        float wpnConeDeg = 20.f;
+        float wpnTwistDeg = 6.f;
+        float wpnMassSword = 2.f;
+        float wpnMassDagger = 0.5f;
+        float wpnMassAxe = 1.5f;
+        float wpnMassMace = 2.f;
+        float wpnMassScb = 0.5f;
+        float wpnHiltR = 1.4f;
+        float wpnOwnLegs = 3.f;
+
+        float wpnSleepCbpc = 1.f;
+        float wpnSleepU = 3500.f;
+        float wpnWakeU = 3150.f;
+
+        float wpnBoundRSword = 1.6f;
+        float wpnBoundRDagger = 1.5f;
+        float wpnBoundRAxe = 2.1f;
+        float wpnBoundRMace = 2.1f;
+
+        float rigWorldRoomSphere = 0.f;
+
+        float rigWorldRoomStuckBorn = 0.f;
+
+        float pcwOthersSoft = 0.f;
+
+        float wcWorn             = 0.f;
+
+        float wcWornReachU       = 4.f;
+
+        float rigWorldFarPark    = 1.f;
+
+        float hopLog             = 0.f;
+
+        float hopLogU            = 0.5f;
+
+        float hopSnapU           = 30.f;
+
+        float rigWorldOffsetBlendS = 0.f;
+
+        float pcwBreastGame      = 0.f;
+
+        float pushStepLiftProbe  = 0.f;
+
+        float wpnBack            = 0.f;
+
+        float wpnHeld            = 0.f;
+
+        float wcWornAsync        = 0.f;
+
+        float wcWornReuse        = 0.f;
+
+        float wcNeckPart         = 1.f;
+
+        float wcWornSkin         = 0.f;
+
+        float wcWornSinkW        = 4.f;
+
+        float higgsMinPhysFps    = -1.f;
+
+        float spineWatch         = 0.f;
+
+        float spineWatchHz       = 0.f;
+        float spineWatchS        = 0.f;
+        float spineWatchRangeU   = 0.f;
+
+        float physSteps          = 0.f;
+
+        float physStepsOneAboveFps = 0.f;
+
+        float physStepsCountFrames = 1.f;
+
+        float calibFurnSitState  = 1.f;
+
+        float pushIdleBreak      = 1.f;
+
+        float pushIdleBreakDrawn = 0.f;
+        float pivLatchCheck      = 1.f;
+
+        float pivLatchTolPct     = 0.5f;
+        float pivLatchClean      = 1.f;
+
+        float pivLatchCleanTol   = 0.0005f;
+        float wcWornF6           = 1.f;
+
+        float wcWornGrooveU      = 0.f;
+
+        float privateShapes      = 1.f;
+
+        float cloneScaleFix      = 1.f;
+
+        float shapeCensus        = 1.f;
+
+        float physStepsThreeBelowFps = 30.f;
+
+        float pjAir              = 0.f;
+
+        float pjAirLog           = 0.f;
+
+        float wcWornPlate        = 1.f;
+
+        float dressGate            = 1.f;
+
+        float dressGateDropU       = 8.0f;
+
+        float dressGateDropLegacyU = 7.5f;
+
+        float dressGateTouch       = 1.f;
+
+        float poseConformKids      = 1.f;
+
+        float pivClavFollowMode     = 1.f;
+
+        float pivClavFollowGrabHold = 0.f;
+
+        float planckSelfCollideNpc  = -1.f;
+
+        float comReShape            = 1.f;
+
+        float comReShapeSides       = 2.f;
+
+        float wcWornData            = 1.f;
+
+        float pcwOthersNeck         = 1.f;
+
+        float wcPoseMapper          = 1.f;
+
+        float lmKeepFullRead        = 1.f;
+
+        float comReShapeMen         = 1.f;
+
+        float wcGhostViz            = 0.f;
+
+        float wcLimbs               = 2.f;
+
+        float wcWornLimbs           = 1.f;
+
+        float wcWornRebuiltAsync    = 1.f;
+
+        float wcBreastPcw           = 1.f;
+
+        float pcwKids               = 2.f;
+
+        float wcBreastRows          = 2.f;
+
+        float comReShapeSpine       = 2.f;
+
+        float wcWornHipRows         = 1.f;
+
+        float lmDiskRead            = 2.f;
+
+        float lmDiskReadKeys        = 0.f;
+
+        float lmDiskReadMen         = 1.f;
+
+        float spineReShapeSides     = 2.f;
+
+        float spineReShapeBack      = 1.f;
+
+        float pivReScaleBase        = 1.f;
+
+        float wcWornForward         = 1.f;
+
+        float sdmRagdollClear       = 1.f;
+
+        float corpsePinGuard        = 1.f;
+
+        float pivRagdollBase        = 1.f;
+
+        float wcWornMixShare        = 0.5f;
+
+        float wcWornShapeXf         = 1.f;
+
+        float wcWornChainTopDropU   = 4.f;
+
+        float wcWornDropReAsk       = 1.f;
+
+        float sbHoldSize            = 1.f;
+
+        float sbHoldRefU            = 8.7f;
+
+        float sbCoreHoldS           = 0.25f;
+
+        float neckReShape           = 3.f;
+
+        float neckReShapeMen        = 0.f;
+        float neckReShapeGain       = 1.f;
+
+        float neckReShapeEstimate   = 1.f;
+
+        float htEnabled             = 1.f;
+        float htSpecies             = 7.f;
+
+        float htSeat                = 0.f;
+
+        float htProof               = 0.f;
+
+        float htProofDeg            = 30.f;
+        float htWrite               = 1.f;
+        float htRangeU              = 7000.f;
+
+        float htCollideHands        = 1.f;
+        float htCollideWand         = 1.f;
+        float htCollideWorld        = 1.f;
+        float htCollideOwn          = 1.f;
+        float htCollideActors       = 1.f;
+        float htRootWorld           = 0.f;
+        float htOwnRoot             = 0.f;
+        float htLimp                = 1.f;
+        float htLimpDamp            = 2.f;
+        float htRecoverS            = 0.6f;
+        float htAlphaMax            = 0.9f;
+        float htMaxLin              = 10.f;
+        float htMaxAng              = 20.f;
+        float htInertiaMult         = 2.f;
+        float htWcRoute             = 1.f;
+
+        float htLog                 = 1.f;
+        float htStatsEveryFrames    = 900.f;
+        float htCrbFeel             = 0.f;
+
+        float htArgHz               = 3.5f;
+        float htKhaHz               = 1.6f;
+        float htArgDamp             = 25.f;
+        float htKhaDamp             = 9.f;
+        float htArgTipSoft          = 0.4f;
+        float htKhaTipSoft          = 0.5f;
+        float htArgHoldUp           = 1.f;
+        float htKhaHoldUp           = 0.9f;
+        float htArgCone             = 40.f;
+        float htKhaCone             = 55.f;
+        float htArgTwist            = 10.f;
+        float htKhaTwist            = 15.f;
+        float htArgMass             = 15.f;
+        float htKhaMass             = 12.f;
+        float htArgAngDamp          = 0.3f;
+        float htKhaAngDamp          = 0.15f;
+        float htArgLinDamp          = 0.1f;
+        float htKhaLinDamp          = 0.1f;
+        float htArgFriction         = 0.05f;
+        float htKhaFriction         = 0.f;
+
+        float htHoldOnce            = 1.f;
+
+        float htJointCentre         = 1.f;
+
+        float sbCoreSlipS           = 0.4f;
+
+        float sbCoreSlipEndS        = 0.8f;
+
+        float sbRoll                = 1.f;
+
+        float sbRollPivotS          = 0.5f;
+
+        float sbRollCapS            = 0.5f;
+        float sbRollBandS           = 0.15f;
+
+        float sbSoftUnder           = 1.f;
+
+        float sbSoftGapS            = 0.10f;
+
+        float sbSoftLinkMult        = 0.5f;
+
+        float sbSoftTip             = 1.f;
+        float sbFitTouchU           = 0.3f;
+
+        float sbHoldJiggle          = 0.75f;
+
+        float breastBigR            = 0.5f;
+
+        float wcBreastRowsBareSkin  = 1.f;
+
+        float wcWornShapeXfTrunk    = 1.f;
+
+        float sbSoftCarry           = 1.f;
+
+        float sbNipFlipGuard        = 1.f;
+
+        float sbSlipSize            = 1.f;
+
+        float sbRollCapSlipS        = 0.2f;
+
+        float wcWornShapeXfVote     = 1.f;
+
+        float htDrive               = 1.f;
+
+        float htArgSwingHz          = 2.4f;
+        float htKhaSwingHz          = 2.0f;
+        float htArgSwingFall        = 0.7f;
+        float htKhaSwingFall        = 0.7f;
+        float htArgSwingDamp        = 0.3f;
+        float htKhaSwingDamp        = 0.25f;
+        float htArgSwingCarry       = 0.f;
+
+        float htKhaSwingCarry       = 0.f;
+        float htArgDroopHz          = 2.2f;
+
+        float htKhaDroopHz          = 1.4f;
+        float htArgDroopTip         = 0.2f;
+        float htKhaDroopTip         = 0.3f;
+        float htArgWeight           = 1.f;
+
+        float htKhaWeight           = 1.f;
+        float htArgRootDroop        = 0.f;
+        float htKhaRootDroop        = 0.f;
+        float htArgCurl             = 0.f;
+        float htKhaCurl             = 0.f;
+        float htArgAnimBias         = 0.f;
+
+        float htKhaAnimBias         = 0.f;
+        float htTurnCarryDps        = 573.f;
+
+        float pjAirWind             = 1.f;
+
+        float pjAirTail             = 0.6f;
+
+        float pjAirMissileU         = 400.f;
+        float pjAirArrowU           = 1500.f;
+        float pjAirFlameU           = 350.f;
+        float pjAirConeU            = 900.f;
+        float pjAirBlastU           = 800.f;
+        float pjAirHitU             = 300.f;
+        float pjAirFire             = 1.f;
+        float pjAirFrost            = 1.f;
+
+        float pjAirDragon           = 1.5f;
+        float pjAirSizeBig          = 1.5f;
+
+        float pjAirSizeSmall        = 2.f;
+        float pjAirBlastSize        = 2.5f;
+        float pjAirSizeFrom         = 1.f;
+
+        float pjAirFlameR0          = 8.f;
+        float pjAirFlameSpreadDeg   = 8.f;
+        float pjAirBlastSpeedU      = 2000.f;
+        float pjAirCatchS           = 0.04f;
+        float pjAirRadial           = 0.3f;
+        float pjAirHitS             = 0.05f;
+
+        float pcwOthersTail         = 1.f;
+
+        float htRestMode            = 1.f;
+
+        float htRestAvgS            = 3.f;
+
+        float pjAirPush             = 1.f;
+
+        float pjAirVoice            = 0.f;
+
+        float pjAirOther            = 1.f;
+
+        float pjAirNoHarm           = 0.f;
+
+        float pjAirHair             = 0.6f;
+
+        float pjAirCape             = 0.6f;
+        float rigWorldTestAir       = 0.f;
+
+        float rigWorldRoomStuckSide = 1.f;
+
+        float wcWornStepRule        = 1.f;
+
+        float wcWornCapOwn          = 1.f;
+
+        float sbStaleSkinDisk       = 1.f;
+
+        float heelFixSigned         = 0.f;
+
+        float heelFixScaled         = 0.f;
+
+        float turnMirrorLog         = 0.f;
+
+        float turnMirror            = 1.f;
+
+        float wcWornGrowShare       = 0.5f;
+
+        float turnMirrorPivots      = 1.f;
+
+        float turnMirrorChop        = 1.f;
+
+        float turnMirrorLift        = 1.f;
+
+        float turnMirrorPelvisWc    = 1.f;
+
+        float sbCentreFollow        = 1.f;
+
+        float sbCentreReachS        = 0.f;
+
+        float sbCentreSkinU         = 0.f;
+
+        float wcButtFit             = 1.f;
+
+        float wcButtFitOutU         = 0.3f;
+
+        float sbCentreProjS         = 0.70f;
+
+        float sbCentreProjGain      = 0.80f;
+
+        float rigWorldRoomSoftHold  = 2.f;
+
+        float rigWorldRoomSoftHoldU = 1.f;
+
+        float rigWorldRoomSoftHoldK = 2.f;
+
+        float wcButtDress           = 1.f;
+
+        float wcButtDressOutU       = 0.3f;
+
+        float rigWorldRoomSoftHoldToi = 1.f;
+
+        float rigWorldRoomEntry = 0.f;
+
+        float htKhaRestMode         = 2.f;
+
+        float sbMassModel              = 0.f;
+        float sbMassShare              = 0.9f;
+        float sbMassInertiaMult        = 1.f;
+        float sbShellBall              = 1.f;
+        float sbTieStrength            = 0.3f;
+        float sbTieNipple              = 0.06f;
+        float sbLeashOutS              = 0.3f;
+        float sbLeashInS               = 0.7f;
+        float sbLeashTanS              = 0.5f;
+        float sbLeashNipS              = 0.3f;
+        float sbBoxSideS               = 0.5f;
+        float sbBoxUpS                 = 0.3f;
+        float sbBoxDownS               = 0.6f;
+        float sbBoxOutS                = 0.6f;
+        float sbBoxInS                 = 0.3f;
+        float sbBoxLight               = 0.4f;
+        float sbBoxClothing            = 0.7f;
+        float sbJiggleInMult           = 1.1f;
+        float sbMassTurnHz             = 12.f;
+        float sbMassTurnDamping        = 0.4f;
+        float sbMassTouchZeta          = 2.f;
+        float sbRealWeight             = 1.f;
+        float sbCapPinch               = 0.5f;
+        float sbCapFingerN             = 2.f;
+        float sbShellFriction          = 0.f;
+        float sbWcOnMass               = 1.f;
+        float sbMassLog                = 1.f;
+        float sbMassKick               = 0.f;
+        float sbMassForceFail          = 0.f;
+
+        float sbTieBase                = 0.f;
+        float sbTieMid                 = 0.f;
+        float sbTieTip                 = 0.f;
+        float sbRootBuild              = 0.f;
+        float sbRootTie                = 0.1f;
+        float sbRootMid                = 0.f;
+        float sbRootTouchOff           = 1.f;
+        float sbMassHzMult             = 1.f;
+
+        float sbClassic                = 0.f;
+        float sbClassicTie             = 0.05f;
+        float sbClassicTieFree         = 0.f;
+        float sbClassicCoreZeta        = 4.f;
+        float sbClassicBox             = 1.f;
+        float sbClassicCaps            = 1.f;
+        float sbTieTouchSet            = 0.f;
+        float sbMassBallRScale         = 1.f;
+        float sbMassBallScale          = 1.f;
+
+        float pcwSplitLog              = 0.f;
+        float rigWorldLimbsFromPass    = 0.f;
+        float rigWorldRoomShare        = 0.f;
+
+        float equipZoneRule            = 1.f;
+        float equipVerifyEarlyS        = 0.f;
+        float handoverDelayS           = 0.f;
+
+        float wcHipFit                 = 0.f;
+        float wcHipFitOutU             = 0.5f;
+        float wcButtFitWorker          = 1.f;
+        float wcWornRigUnder           = 0.f;
+        float wcWornBeltBand           = 0.f;
+        float wcWornBeltBandU          = 8.f;
+
+        float rwTagB                   = 0.f;
+        float rwHugVote                = 0.f;
+        float wpnTagSplit              = 0.f;
+        float wpnTagHookFrac           = 0.3f;
+
+        float handoverWhileHeld        = 1.f;
+        float ripDeferFrames           = 0.f;
+        float equipMeshClass           = 0.f;
+        float equipMeshPlugMaxR        = 8.f;
+
+        float sbNipRod                 = 0.f;
+        float sbNipRodJoint            = 0.f;
+        float sbNipRodCone             = 0.35f;
+        float sbNipRodTau              = 1.f;
+        float sbNipRodSoft             = 1.f;
+
+        float lmDiskPreReadAll         = 0.f;
+        float sbFitGrid                = 0.f;
+
+        float sbFitWorker              = 1.f;
+        float sbFitWorkerPing          = 0.f;
+
+        float hbModel                  = 1.f;
+        float hbMassKg                 = 14.f;
+        float hbCoreShare              = 0.8f;
+        float hbHzUp                   = 2.5f;
+        float hbHzDn                   = 6.5f;
+        float hbHzSide                 = 3.5f;
+        float hbHzOut                  = 7.f;
+        float hbHzIn                   = 10.f;
+        float hbZeta                   = 0.5f;
+        float hbZeta45                 = 0.6f;
+        float hbHzRot                  = 10.f;
+        float hbZetaRot                = 0.4f;
+        float hbCone                   = 0.2f;
+        float hbTwist                  = 0.17f;
+        float hbTau                    = 0.8f;
+        float hbRing                   = 0.2f;
+        float hbShapeHz                = 12.f;
+        float hbShapeZeta              = 0.7f;
+        float hbShellGrav              = 0.1f;
+        float hbFriction               = 0.5f;
+        float hbSeat                   = 1.f;
+        float hbSquash                 = 0.3f;
+        float hbReseatU                = 20.f;
+        float hbOwnArms                = 1.f;
+        float hbPing                   = 0.f;
+
+        float hbHomeRigs               = 1.f;
+
+        float wcHipTopRule             = 0.f;
+        float wcHipBuryScale           = 0.25f;
+        float hbBoneGain               = 4.f;
+        float hbPads                   = 7.f;
+        float hbPadOutU                = 0.f;
+        float hbRearThigh              = 1.f;
+
+        float pcwWorkDrive             = 0.f;
+        float rigWorldRoomFloorRecastU = 2.f;
+        float pcwWorkerCcd             = 0.f;
+
+        float rigWorldRoomWorker       = 0.f;
+        float rwPreStepLive            = 1.f;
+
+        float wcHipTagB                = 1.f;
+
+        float rigWorldRoomFloorRayProbe = 0.f;
+
+        float pcwLean                  = 1.f;
+        float pcwLeanMask              = 127.f;
+
+        float rigWorldRoomStuckPerWorld = 1.f;
+
+        float pcwSeatLog    = 0.f;
+        float pcwSeatSpinUs = 0.f;
+        float pcwSeatRoom   = 1.f;
+
+        float hbSpringByE   = 1.f;
+        float hbTiltGain    = 1.f;
+        float hbCarry       = 1.f;
+        float hbHzLat       = 3.f;
+        float hbHzMed       = 8.f;
+        float hbIdleCarry   = 1.f;
+        float hbBlockerPullU = 0.2f;
+
+        float hbFoldGain     = 1.f;
+        float hbGainLat      = 1.5f;
+        float hbPadRule      = 1.f;
+        float hbStumbleCarry = 1.f;
+        float hbBlockerFit   = 1.f;
+        float hbBlockerRoomU = 1.f;
+
+        float rigWorldIdleDry   = 1.f;
+        float rigWorldLogSpread = 1.f;
+
+        float sbOwnSkinCensus   = 0.f;
+
+        float hbUnderButtInU    = 2.6f;
+
+        float sbOwnSkin         = 2.f;
+        float sbOwnSkinFollow   = 0.f;
+
+        float sbOwnSkinButt     = 1.f;
+        float hbOwnPads         = 19.f;
+        float hbOwnSoft         = 1.f;
+        float hbOwnTieSoft      = 0.34f;
+        float hbOwnTieMed       = 0.45f;
+        float hbOwnTieFirm      = 0.6f;
+        float hbOwnRoomSoftU    = 1.2f;
+        float hbOwnRoomMedU     = 0.9f;
+        float hbOwnRoomFirmU    = 0.5f;
+        float hbOwnShapeHzSoft  = 8.f;
+        float hbOwnShapeHzMed   = 12.f;
+        float hbOwnShapeHzFirm  = 16.f;
+        float hbOwnGain         = 1.f;
+        float hbOwnGainLat      = 1.f;
+        float hbOwnTilt         = 1.f;
+        float hbOwnHipHold      = 0.4f;
+        float hbOwnTopHold      = 0.6f;
+        float hbBlockerDeep     = 1.f;
+        float hbBlockerDeepMidU = 1.2f;
+        float hbBlockerDeepLowU = 2.0f;
+
+        float heelFixPaired = 1.f;
+
+        float sbLayout = 1.f;
+
+        float sbLayoutShells = 1.f;
+
+        float sbLayoutSkinOutBase = 0.f;
+        float sbLayoutSkinOutMid  = 0.f;
+        float sbLayoutSkinOutTip  = 0.f;
+        float sbLayoutSkinOutNip  = 0.f;
+        float sbLayoutDepthDials  = 1.f;
+
+        float rigWorldRoomBodyWins  = 1.f;
+        float rigWorldRoomBodyWinsK = 2.f;
+
+        float hbRagdollCarry = 0.f;
+        float hbOwnPadFit    = 0.f;
+        float hbOwnTurn      = 1.f;
+
+        float hbOwnNetK     = 0.3f;
+        float hbOwnNetEdgeK = 0.f;
+
+        float hbSlip        = 0.f;
+        float hbSlipPivotS  = 0.5f;
+        float hbSlipCapS    = 0.2f;
+        float hbSlipBandS   = 0.15f;
+        float hbFirmU       = 0.f;
+        float hbOwnCore     = 1.f;
+        float hbOwnCoreGapU = 0.f;
+        float sbButtMapV    = 5.f;
+
+        float sbOwnSkinAll  = 2.f;
+        float sbOwnSkinFollowPlayer = 1.f;
+
+        float hbCoreCapFingerN = 2.f;
+        float hbCoreCapPinch   = 0.5f;
+        float hbCoreTouchZeta  = 2.f;
+        float hbCoreRoot       = 0.f;
+        float hbCoreRootTie    = 0.3f;
+        float hbCoreBox        = 0.f;
+
+        float hbLayoutV2 = 1.f;
+        float hbOwnPlace = 1.f;
+        float hbInner = 1.f;
+        float hbOwnAxial = 3.f;
+        float hbOwnLeashTanU = 0.2f;
+        float hbOwnLockRad = 0.f;
+        float hbOwnRimHold = 0.3f;
+        float hbInnerMassShare = 0.7f;
+        float hbInnerShare = 0.15f;
+        float hbInnerTieSoft = 0.08f;
+        float hbInnerTieMed = 0.12f;
+        float hbInnerTieFirm = 0.25f;
+        float hbInnerRoomSoftU = 2.5f;
+        float hbInnerRoomMedU = 2.f;
+        float hbInnerRoomFirmU = 1.f;
+        float hbInnerTanU = 0.2f;
+        float hbInnerHzSoft = 6.f;
+        float hbInnerHzMed = 8.f;
+        float hbInnerHzFirm = 12.f;
+        float hbInnerZeta = 1.f;
+        float hbInnerRingK = 1.f;
+        float hbInnerGapMul = 1.f;
+        float hbInnerCaps = 1.f;
+        float hbBlockerEdge = 1.f;
+        float hbGradient = 1.f;
+        float hbDentMaxU = 1.25f;
+        float hbDentMaxHiU = 1.5f;
+        float hbDentTopS = 0.12f;
+        float hbDentOuterS = 0.4f;
+        float hbWcFit = 1.f;
+
+        float hbTether = 1.f;
+        float hbTetherU = 1.25f;
+        float hbTetherLoS = 0.5f;
+        float hbTetherCheekU = 2.f;
+        float hbWcFitTurn = 0.f;
+        float hbWcFitTrustU = 4.f;
+
+        float sbOwnLips = 2.f;
+        float lipRiseMs = 40.f;
+        float lipFallMs = 150.f;
+        float lipMorphShare = 0.5f;
+        float lipMorphDepthU = 0.3f;
+
+        float lipCapsV2 = 1.f;
+        float lipPushV2 = 0.f;
+        float lipFwdShare = 0.f;
+        float lipNeighbourK = 0.4f;
+        float lipApproach = 0.f;
+        float lipApproachOpen = 0.5f;
+        float lipApproachFarU = 3.f;
+        float lipApproachNearU = 0.6f;
+        float lipCapsFollowMorph = 1.f;
+        float lipTalkYield = 1.f;
+        float hbPlaceSkinU = 0.05f;
+
+        float lipCapsV3 = 1.f;
+        float lipPushV3 = 1.f;
+        float lipUpShare = 0.3f;
+        float lipDownShare = 1.f;
+        float lipMorphHold = 0.f;
+        float hbNeighbourShare = 0.5f;
+
+        float lipCapsV4 = 1.f;
+        float lipDirV4 = 1.f;
+        float lipShareV4 = 1.f;
+        float lipShareK = 0.5f;
+        float lipMouthSensor = 1.f;
+        float lipPartStartU = 0.15f;
+        float lipPartFullU = 0.6f;
+        float mouthTeethAah = 1.f;
+        float lipSensorNearU = 0.5f;
+        float hbSkinComposed = 1.f;
+        float hbOwnRebuild = 1.f;
+
+        float lipTouchFollow = 1.f;
+        float lipTeethFirst = 1.f;
+        float lipSlideDir = 1.f;
+        float lipCornerMap = 1.f;
+
+        float hbDeepSolve = 1.f;
+        float hbShareSigned = 0.f;
+        float hbRestTrace = 0.f;
+        float hbShareTouchOnly = 1.f;
+
+        float hsModel = 1.f;
+        float hsNpc = 1.f;
+        float hsPlayer = 1.f;
+        float hsFuta = 1.f;
+        float hsWorld = 2.f;
+        float hsRangeU = 7000.f;
+        float hsBaseCone = 30.f;
+        float hsBasePlaneHard = 15.f;
+        float hsSegConeSoft = 30.f;
+        float hsSegConeHard = 3.f;
+        float hsTwistSoft = 5.f;
+        float hsTwistHard = 5.f;
+        float hsTwistTipMult = 1.f;
+        float hsTauSoft = 0.6f;
+        float hsTauHard = 0.95f;
+        float hsHzSoft = 1.4f;
+        float hsHzHard = 4.5f;
+        float hsZetaSoft = 0.3f;
+        float hsZetaHard = 0.3f;
+        float hsGravSoft = 0.4f;
+        float hsGravHard = 0.f;
+        float hsLinkKg = 2.f;
+        float hsInertiaMult = 2.f;
+        float hsScrotKg = 2.f;
+        float hsScrotCone = 30.f;
+        float hsScrotTwist = 10.f;
+        float hsScrotHz = 1.6f;
+        float hsScrotGrav = 0.5f;
+        float hsTipExtU = 0.f;
+        float hsQuality = 4.f;
+        float hsGapU = 1.5f;
+        float hsSmpSwap = 1.f;
+        float hsCbpcStop = 1.f;
+        float hsTestBend = -1.f;
+        float hsLog = 0.f;
+        float genBendPlayerOwn = 1.f;
+
+        float pcwWithMtp = 0.f;
+
+        float pivCacheOwner = 1.f;
+
+        float hsScenePerActor = 1.f;
+        float hsOwnProof = 1.f;
+        float hsRestMode = 0.f;
+        float hsRestAvgS = 3.f;
+        float hsHoldWindows = 0.f;
+        float hsTouchYield = 1.f;
+        float hsGapMode = 0.f;
+        float hsPlayerGrabShield = 1.f;
+
+        float lipCornerRide = 0.f;
+        float lipCornerDirDeg = 0.f;
+        float lipCornerShare = 1.f;
+        float lipCornerPair = 0.f;
+        float lipCornerLog = 0.f;
+
+        float hbCleftTrace = 0.f;
+        float hbOwnCleftHold = 1.f;
+        float hbCleftPair = 0.f;
+
+        float hsHardRigid = 1.f;
+        float hsRigidAtS = 0.8f;
+
+        float hsRigidByLevel = 1.f;
+        float hsRigidOnLvl = 4.f;
+        float hsRigidOffLvl = 2.f;
+        float hsRigidBaseVel = 1.f;
+        float hsTouchReal = 1.f;
+        float hsSoftBrake = 1.5f;
+        float hsScrotFsmp = 1.f;
+        float hsRestBase = 1.f;
+
+        float lipCornerAlongSkin = 1.f;
+        float lipCornerFadePast = 1.f;
+
+        float hbCleftOpen = 0.f;
+
+        float rwHugRows = 0.f;
+        float rwHugRowsFit = 0.f;
+        float rwHugRowsDev = 0.f;
+
+        float apiChoke = 1.f;
+
+        float hsFsmpBlind = 2.f;
+        float hsFsmpReswap = 1.f;
+        float hsStateHud = 0.f;
+
+        float lipOpenGraded = 1.f;
+        float lipOpenHalfU = 0.15f;
+        float lipOpenFullU = 0.6f;
+        float lipCornerOShape = 1.f;
+        float lipOUpNextU = 0.38f;
+        float lipOUpEdgeU = 1.1f;
+        float lipODnNextU = 1.17f;
+        float lipODnEdgeU = 0.6f;
+        float lipCornerFadePastU = 3.f;
+
+        float hbSpinTrace = 0.f;
+        float hbShellSpinDamp = 0.f;
+        float hbSpinDampHz = 2.f;
+
+        float apiChokePalm = 0.f;
+        float apiChokeHud = 0.f;
+
+        float hsTipFit = 2.f;
+        float hsTipFitInsetU = 0.1f;
+        float hsSegHzHard = -1.f;
+        float hsSegZetaHard = -1.f;
+        float hsYieldBaseOnly = 0.f;
+        float hsChainLockAim = 0.f;
+
+        float hsGrab = 3.f;
+        float hsGrabCurlDeg = 60.f;
+        float hsGrabHz = 8.f;
+        float hsGrabZeta = 0.9f;
+        float hsGrabStrokeU = 1.f;
+
+        float lipOSideInU = 0.6f;
+        float lipTalkEngine = 1.f;
+        float mouthReassert = 1.f;
+
+        float eyeTouch = 1.f;
+        float eyeProbe = 1.f;
+        float eyeTouchU = 0.f;
+        float eyeExitU = 0.5f;
+
+        float eyeCloseRate = 25.f;
+        float eyeOpenRate = 3.f;
+        float eyeOutU = 0.3f;
+        float eyeSensorR = 0.8f;
+        float eyeHalfW = 0.7f;
+        float eyeDx = 0.3f;
+        float eyeDy = 0.f;
+        float eyeDz = 0.f;
+        float eyeSwapLR = 0.f;
+        float eyeLog = 0.f;
+
+        float wcHipRide = 1.f;
+        float wcHipRideTopW = 0.f;
+        float wcHipRideLowW = 1.f;
+        float wcHipTopByName = 0.f;
+
+        float rwHugFitStyle = 0.f;
+
+        float apiChokeOrder = 2.f;
+
+        float mouthEnterCornerU = 0.47f;
+
+        float wcFitKeepLast = 1.f;
+
+        float genBendPlayerFrame = 1.f;
+        float genBendPlayerLiveLvl = 1.f;
+
+        float hsTwistHold = 1.f;
+
+        float hsHiggsHeldIgnore = 1.f;
+
+        float hsGrabNpc = 2.f;
+        float tuneFramePoll = 1.f;
+
+        float planckPassengerLog = 1.f;
+        float heelNodeLog = 1.f;
+        float planckPickup = 0.f;
+        float floorDrivenOnly = 0.f;
+        float passengerHandsOff = 2.f;
+
+        float planckSpinReset = 2.f;
+
+        float pcwTenantDriftLog = 1.f;
+
+        float apiChokeNotify = 1.f;
+
+        float eyeMfgInstant = 1.f;
+
+        float lipCornerWall = 3.f;
+
+        float hsGrabPalmU = -1.f;
+        float hsGrabSeatU = 0.f;
+
+        float hsGrabFingers = 1.f;
+        float hsGrabNode = 1.f;
+        float hsGrabPassEarly = 0.f;
+
+        float hsGrabNpcPull = 1.f;
+        float hsGrabWrist = 1.f;
+        float hsGrabSeatHiggs = 1.f;
+        float hsGrabFingHz = 4.f;
+        float hsGrabFingSnap = 0.f;
+        float hsGrabSide = 1.f;
+
+        float scanSteps = 5.f;
+
+        float lipOwnTouch = 1.f;
+
+        float hsGrabThumbPose = 1.f;
+        float hsGrabThumbCurve = 1.f;
+        float hsGrabWristTiltDeg = 0.f;
+
+        float hsGrabWristLine = 1.f;
+        float hsGrabPassEarlyOwn = 0.f;
+        float hsGrabPullRamp = 1.f;
+        float lipRec = 0.f;
+        float mouthGate = 1.f;
+        float mouthGateSizeU = 10.f;
+
+        float pelvisFollow = 2.f;
+
+        float wcBreastFit = 1.f;
+        float wcBreastFitOutU = 0.3f;
+
+        float lipHavok = 1.f;
+        float lipHavokWinU = 1.5f;
+        float lipHavokUpS = 0.5f;
+        float lipHavokCap = 0.5f;
+        float lipHavokHz = 2.3f;
+
+        float hsGrabFeedVel = 2.f;
+        float hsTipFitAlong = 1.f;
+        float hsTipFitThin = 1.f;
+        float hsPpbSkelOnly = 1.f;
+        float hsTipFitAsync = 1.f;
+
+        float wcButtFitCost = 1.f;
+        float wcButtTopSpine = 0.45f;
+        float wcHipFitCover = 1.f;
+        float wcSkinRowCover = 1.f;
+        float wcBreastFitAsync = 1.f;
+
+        float wcEpFit = 1.f;
+        float wcEpAvgU = 0.25f;
+        float wcEpTopU = 0.5f;
+        float wcEpRingGuard = 1.f;
+        float wcBreastFitMirror = 1.f;
+
+        float lipHavokUpU = 0.25f;
+        float lipHavokBackU = 0.2f;
+        float lipHavokBackSideU = 0.4f;
+        float lipHavokCornerInU = 0.5f;
+        float lipHavokCornerSkin = 1.f;
+        float lipHavokCheekAvg = 1.f;
+        float lipHavokRing = 1.f;
+        float lipHavokInnerOnly = 1.f;
+
+        float hsGrabGateDeg = 20.f;
+        float hsGrabGateSlantMid = 17.f;
+        float hsGrabGateTiltMid = 1.f;
+        float hsGrabGateReachU = 5.6f;
+        float hsShowingCheck = 1.f;
+        float hsTestFuta = 0.f;
+
+        float bodyFollowThighTop = 1.f;
+        float bodyFollowWaist = 1.f;
+
+        float lipHavokHeldShare = 0.5f;
+
+        float hsGrabNeedOpen = 1.f;
+        float hsTipFitFlat = 1.f;
+
+        float hsHold = 1.f;
+        float hsHoldButton = -1.f;
+        float hsHoldBendDeg = 15.f;
+        float hsHoldGameBlock = 1.f;
+        float hsHoldHiggsOff = 1.f;
+
+        float hsOCum = 1.f;
+        float hsOCumLegFrac = 0.25f;
+        float hsOCumPairs = 10.f;
+        float hsOCumWindowS = 5.f;
+        float hsOCumTipU = 3.f;
+        float hsOCumTrack = 1.f;
+
+        float lipHavokShaft = 1.f;
+
+        float hsOCumHit = 1.f;
+        float hsOCumBumperU = 30.f;
+        float hsOCumStop = 1.f;
+        float hsOCumHair = 0.3f;
+        float hsOCumEyeS = 15.f;
+        float hsOCumEyeU = 2.5f;
+        float hsOCumMouthS = 5.f;
+        float hsOCumMouthU = 3.f;
+        float hsOCumMouthOpen = 0.6f;
+        float hsOCumOrificeU = 6.f;
+        float hsOCumSoft = 1.f;
+        float hsOCumArousal = 50.f;
+        float hsOCumEvents = 1.f;
+        float hsOCumMarks = 1.f;
+        float hsOCumSplash = 0.f;
+
+        float hsHoldTravelU = 20.f;
+
+        float hsPalmGuard = 1.f;
+
+        float hsHoldStick = 1.f;
+        float hsHoldStickHand = 1.f;
+        float hsHoldStickU = 28.f;
+        float hsHoldStickMean = 1.f;
+        float hsHoldActGuard = 1.f;
+        float hsOCumMouthCloseS = 2.f;
+        float hsOCumMouthJaw = 1.f;
+        float handRealGate = 1.f;
+        float lipHavokRideAll = 1.f;
+        float hsHoldSeated = 0.f;
+
+        float pushFaceGuard = 1.f;
+        float pushFaceAngle = 45.f;
+        float pushFaceHeldIn = 1.f;
+        float pushFaceFrontU = 10.f;
+
+        float bodyFollowShoulder = 1.f;
+
+        float pelvHavok = 1.f;
+        float pelvHavokSet = 31.f;
+        float pelvHavokLipOutU = 3.2f;
+        float pelvHavokEntOutU = 3.8f;
+        float pelvHavokRimOutU = 2.4f;
+        float pelvHavokAentOutU = 3.0f;
+        float pelvHavokClitU = 0.8f;
+        float pelvHavokInU = 0.4f;
+        float pelvHavokSideU = 0.8f;
+        float pelvHavokAlongU = 0.8f;
+        float pelvHavokTie = 0.01f;
+        float pelvHavokClitHz = 4.f;
+        float pelvHavokClitZeta = 0.3f;
+        float pelvHavokHz = 2.3f;
+        float pelvHavokCap = 0.5f;
+        float pelvHavokMass = 1.f;
+        float pelvHavokQuality = 2.f;
+        float pelvHavokShaft = 1.f;
+        float pelvHavokSilence = 1.f;
+        float pelvHavokHerHands = 0.f;
+        float pelvHavokGtRing = 2.f;
+
+        float hsRodDrawnShape = 1.f;
+        float hsOCumMouthFace = 1.f;
+        float hsHoldStickAim = 1.f;
+
+        float pcwKeepTenants = 1.f;
+        float sbWornRefit = 1.f;
+        float pelvHavokBindBySkin = 1.f;
+
+        float pelvHavokHoldAtStop = 1.f;
+
+        float ownSkinTube = 1.f;
+        float pelvHavokNoOpeningMesh = 1.f;
+
+        float pelvHavokHoldScope = 1.f;
+        float hsFriction = 0.f;
+
+        float pelvHavokHoleRide = 1.f;
+
+        float hsGuide = 1.f;
+        float hsGuideReachU = 3.6f;
+        float hsGuideConeDeg = 60.f;
+
+        float pelvHavokInner = 1.f;
+        float pelvHavokHoleFirst = 1.f;
+        float pelvHavokInnerFit = 1.f;
+        float pelvHavokGenitalFollow = 1.f;
+        float pelvHavokFrontAlongSkin = 1.f;
+
+        float pelvHavokNodesBack = 1.f;
+        float pelvHavokFrontPush = 1.f;
+
+        float ostrLink = 1.f;
+        float ostrKeepU = 14.f;
+        float sqfxLink = 1.f;
+
+        float pelvHavokOwnSide = 1.f;
+        float pelvHavokHoldFit = 1.f;
+        float pelvHavokHoodOff = 1.f;
+        float rmTagPin = 1.f;
+        float sqfxSwipes = 30.f;
+        float sqfxDeepHits = 5.f;
+
+        float pelvHavokSideHeld = 1.f;
+        float pelvHavokSideRoom = 1.f;
+
+        float sbMassLayB = 1.f;
+
+        float hsGuideHeld = 4.f;
+
+        float heldOwnShape = 1.f;
+
+        float sbFirmNipSoft = 1.f;
+
+        float lmDiskReuse = 1.f;
+        float hangWatchDrawn = 1.f;
+
+        float hsGrabBaseLine = 1.f;
+        float hsSoftPush = 1.f;
+
+        float pelvHavokMen = 1.f;
+        float lmCheckLight = 1.f;
+
+        float scenePerActor = 1.f;
+
+        float scenePlayerOwn = 1.f;
+
+        float hbScene = 1.f;
+
+        float genBendScene = 1.f;
+        float sdmSceneLet = 1.f;
+
+        float hsGuideMid = 1.f;
+        float hsGuideInHole = 0.f;
+        float hsGuideLine = 1.f;
+
+        float lipHeldOwnFull = 1.f;
+        float heldHullSize = 1.f;
+        float heldHullLine = 1.f;
+        float heldHullPlaneFit = 1.f;
+
+        float hsSoftPushReach = 1.f;
+        float hsCanalEndVeto = 1.f;
+
+        float lipFitHer = 1.f;
+        float lipHeldBoxHalf = 1.f;
+        float hairRigSkipTenant = 1.f;
+
+        float hbTouchOnce = 1.f;
+        float bwOnWorker = 1.f;
+        float labelMemo = 1.f;
+        float nodeMemo = 1.f;
+        float perfSmall = 1.f;
+        float roomAskOnce = 1.f;
+
+        float perfSmall2 = 1.f;
+        float crNearFirst = 1.f;
+        float wcOnDemand = 1.f;
+        float pcwSeatMove = 0.f;
+        float bodyFarStop = 1.f;
+
+        float hsWallFirm = 1.f;
+        float hsGuideByLine = 1.f;
+
+        float lipFingerRound = 1.f;
+        float lipNoKick = 1.f;
+        float lipRealPartner = 1.f;
+        float mouthFitHer = 1.f;
+
+        float orfSkinTol = 1.f;
+        float sbSideByUv = 1.f;
+        static constexpr float kHeadPadCompiled = 1.f;
+        float lipHeadPad = kHeadPadCompiled;
+        float lipHeadUv = kHeadPadCompiled;
+        float skinStoreFix = 1.f;
+
+        float diskReadWorker = 1.f;
+        float diskHeadWorker = 1.f;
+        float diskMeasureWorker = 0.f;
+
+        float apiPlainNames = 1.f;
+        float apiLiveSurface = 1.f;
+        float apiHisShaft = 1.f;
+        float apiNippleU = 0.5f;
+        float apiOpenSize = 1.f;
+        float apiPartNow = 1.f;
+        float genBendMastHold = 1.f;
+        float apiEyeEvent = 1.f;
+        float apiDepthNames = 1.f;
+        float apiSayHud = 0.f;
+
+        float apiShaftEvents = 1.f;
+        float hsOCumBook = 1.f;
+
+        float lipHeadLe = 1.f;
+        float headLeFile = 1.f;
+
+        float hsPassFive = 1.f;
+        float hsPassDeep = 0.5f;
+        float hsRodKg = 6.f;
+
+        float pcwCheck = 1.f;
+        float pcwCheckBreak = 0.f;
+
+        float rwPostStepLive = 1.f;
+        float rigWorldTestPost = 0.f;
+
+        float hsFurnSolid = 1.f;
+
+        float heelFixDown = 1.f;
+
+        float ppbCheck = 1.f;
+        float ppbCheckBreak = 0.f;
+
+        float apiFluidSource = 1.f;
+
+        float eyeShut = 1.f;
+
+        float apiWord = 1.f;
+        float apiWordFirmX = 4.f;
+        float apiWordGentleS = 0.5f;
+        float apiWordHeadU = 0.75f;
+        float apiWordChestU = 1.5f;
+        float apiWordTrunkU = 1.f;
+        float apiWordOpeningU = 1.f;
+        float apiWordBreastU = 1.f;
+        float apiWordButtU = 1.f;
+        float apiWordThighU = 1.5f;
+        float apiWordUpperArmU = 2.f;
+        float apiWordCalfU = 2.f;
+        float apiWordForearmU = 2.5f;
+        float apiWordFootU = 2.5f;
+        float apiWordHandU = 4.f;
+        float apiWordJumpU = 15.f;
+
+        float hsRigidOffS = 0.5f;
+
+        float htWeatherWind = 1.f;
+        float htWindLeanDeg = 30.f;
+        float htWindScale = 1.f;
+        float htWindSeat = 1.f;
+        float htWindSmoothS = 3.744f;
+        float htWindTurnDeg = 0.f;
+        float htWater = 1.f;
+        float htWaterFloat = 0.4f;
+        float htWaterDrag = 3.f;
+        float htWaterDrag2 = 1.f;
+        float htWaterBandU = 4.f;
+        float htWaterCurrent = 1.f;
+        float htWaterGate = 1.f;
+        float htWaterHold = 1.f;
+        float htWaterAirCut = 1.f;
+
+        float mouthGateMany = 1.f;
+        float mouthGateRadiusU = 210.f;
+
+        float apiWordHeadFirmU = 2.f;
+        float apiWordChestFirmU = 3.5f;
+        float apiWordTrunkFirmU = 3.f;
+        float apiWordOpeningFirmU = 3.f;
+        float apiWordBreastFirmU = 4.f;
+        float apiWordButtFirmU = 2.f;
+        float apiWordThighFirmU = 4.f;
+        float apiWordUpperArmFirmU = 6.f;
+        float apiWordCalfFirmU = 6.f;
+        float apiWordForearmFirmU = 8.f;
+        float apiWordFootFirmU = 8.f;
+        float apiWordHandFirmU = 12.f;
+        float apiWordEyeU = 0.3f;
+        float apiWordRunCarry = 1.f;
+        float apiWordTapGentle = 1.f;
+        float apiWordSwing = 1.f;
+        float apiWordSwingU = 1.f;
+        float apiWordSwingFirmU = 1.2f;
+        float apiWordDentFirmU = 4.f;
+        float apiWordPushFirm = 1.f;
+        float apiWordFurniture = 1.f;
+        float apiMouthByStage = 1.f;
+        float apiRawGrace = 1.f;
+        float apiGrabHeldNode = 0.f;
+        float equipUndressMark = 1.f;
+
+        float apiStrokes = 1.f;
+        float apiStrokeSliceS = 5.f;
+
+        float gtPieces = 1.f;
+
+        float hpGenRestFromFile = 1.f;
+        float htWaterFloatAlive = 1.f;
+
+        float htWaterLift = 1.f;
+        float sqfxWindowS = 10.f;
     };
     extern GrabTune g_tune;           // the live tune instance — overwritten by the hot-reload
 
@@ -2216,8 +3339,19 @@ namespace ObjectHold {
     // CAP FIX control (the generation loop): the 1 Hz file poll arms a new generation when any
     // snapshotted knob changes; CapFixApply/PivFixApply consume the generation per actor.
     unsigned CapFixGen();
-    void     CapFixSet(const float a[3], const float b[3], float r);   // console-args path: store + arm (no file)
-    void     CapFixPollFile();   // ~1 Hz idle-safe file poll: auto-arm on knob change (Claude-driven loop)
+    void     CapFixSet(const float a[3], const float b[3], float r);
+
+    enum class TuneHold { kOk, kUnknownKey, kSnapshotted, kFull };
+    TuneHold TuneHoldCheck(const char* a_key);
+    TuneHold TuneHoldSet(const char* a_key, float a_value, float* a_was);
+
+    int      TuneHoldReleaseAll(const char** a_keys, float* a_now, int a_cap);
+    int      TuneHoldCount();
+    unsigned TuneParseCount();
+
+    bool     TunePresetWrite(const char* a_key, float a_value, bool* a_fileKept = nullptr);
+    void     CapFixPollFile();
+    void     CapFixPollFileFrame();
     bool     CapFixSlot(int slot, float a[3], float b[3], float& r);   // 0=hand 1=forearm 2=upper 3=head 4-6=spine0-2 7=neck 8=thigh 9=calf 10=foot 11=com; returns enable
     // bhkListShape child accessor (generalized 2026-07-07): slot = the CapFixSlot index, child = the
     // LIST child index. Hand (slot 0): C1..C3 = children 0..2 (the 07-03 bake layout, unchanged).
@@ -2226,6 +3360,7 @@ namespace ObjectHold {
     bool     CapFixChildSlot(int slot, int child, float a[3], float b[3], float& r);
     int      CapFixChildKnobs(int slot);          // knob-addressable child count per slot (0 = slot has no list support)
     bool     CapMirrorLEnabled();                 // capMirrorL knob: mirror every capsule write to the LEFT twin
+    float    CapMirrorComputedTol();
     bool     PivGrabGateEnabled();                // pivGrabGate knob: pause pivot heal while player-grabbed
     bool     PivFixSlot(int joint, float p[3]);   // 0..10 = wrist elbow shoulder spine0 spine1 spine2 neck head hipR kneeR ankleR
     float    PivFixUpU(int joint);                // NEW: per-joint world-Z lift knob (game units; same joint order)
@@ -2235,6 +3370,122 @@ namespace ObjectHold {
     float    PoseConformDump();                   // raw value; PPBHook edge-detects the 0 -> non-0 transition (jtrackNow idiom)
     bool     PoseConformRoot();                   // conform the root translation too (the 4.3u constant fix)
     int      PoseConformEveryN();                 // chain-recompute stride, clamped 1..16 (1 = every frame)
+    bool     PoseConformRagdollOffset();
+    bool     PoseConformKids();
+    int      PivClavFollowMode();
+    bool     PivClavFollowGrabHoldOn();
+    bool     ComReShapeOn();
+    bool     ComReShapeSidesThigh();
+    bool     WcWornDataOn();
+    bool     PcwOthersNeckOn();
+    bool     PcwOthersTailOn();
+    bool     WcPoseMapperOn();
+    int      LmKeepFullReadLevel();
+    bool     ComReShapeMenOn();
+    bool     WcGhostVizOn();
+    int      WcLimbsLevel();
+    bool     WcWornLimbsOn();
+    bool     WcWornRebuiltAsyncOn();
+    bool     WcBreastPcwOn();
+    int      PcwKidsLevel();
+    int      WcBreastRows();
+    int      ComReShapeSpineMode();
+    bool     WcWornHipRowsOn();
+    int      WcWornStepRule();
+    int      WcWornCapOwn();
+    float    WcWornGrowShare();
+    int      SbStaleSkinDisk();
+    int      SbCentreFollow();
+    float    SbCentreReachS();
+    float    SbCentreProjS();
+    float    SbCentreProjGain();
+    float    SbCentreSkinU();
+    bool     WcButtFitOn();
+    float    WcButtFitOutU();
+    bool     WcButtDressOn();
+    float    WcButtDressOutU();
+    int      LmDiskReadMode();
+    bool     LmDiskReadAllKeys();
+    bool     LmDiskReadMenOn();
+    int      SpineReShapeSidesMode();
+    bool     SpineReShapeBackOn();
+    bool     PivReScaleBaseOn();
+    int      ComReShapeSidesMode();
+    int      WcWornForward();
+    bool     SdmRagdollClearOn();
+    bool     CorpsePinGuardOn();
+    bool     PivRagdollBaseOn();
+    void     WcGhostVizTrk(char* a_msg, std::size_t a_n);
+    float    WcWornMixShare();
+    bool     WcWornShapeXfOn();
+    float    WcWornChainTopDropU();
+    bool     WcWornDropReAskOn();
+    float    SbHoldSize();
+    float    SbHoldRefU();
+    float    SbCoreHoldS();
+    int      NeckReShapeMode();
+    bool     NeckReShapeMenOn();
+    float    NeckReShapeGain();
+    bool     NeckReShapeEstimateOn();
+    float    SbCoreSlipS();
+    float    SbCoreSlipEndS();
+    float    SbRoll();
+    float    SbRollPivotS();
+    float    SbRollCapS();
+    float    SbRollBandS();
+    float    SbSoftUnder();
+    float    SbSoftGapS();
+    float    SbSoftLinkMult();
+    float    SbSoftTip();
+    float    SbFitTouchU();
+    float    SbHoldJiggle();
+    float    BreastBigR();
+    bool     WcBreastRowsBareSkinOn();
+    bool     WcWornShapeXfTrunkOn();
+    float    SbSoftCarry();
+    float    SbNipFlipGuard();
+    float    SbSlipSize();
+    float    SbRollCapSlipS();
+    bool     WcWornShapeXfVoteOn();
+
+    int      SbMassModel();
+    float    SbMassShare();
+    float    SbMassInertiaMult();
+    bool     SbShellBallOn();
+    float    SbTieStrength();
+    float    SbTieNipple();
+    float    SbLeashS(int a_row);
+    float    SbBoxS(int a_row);
+    float    SbBoxLight();
+    float    SbBoxClothing();
+    float    SbJiggleInMult();
+    float    SbMassTurnHz();
+    float    SbMassTurnDamping();
+    float    SbMassTouchZeta();
+    int      SbRealWeight();
+    float    SbCapPinch();
+    float    SbCapFingerN();
+    float    SbShellFriction();
+    bool     SbWcOnMassOn();
+    bool     SbMassLogOn();
+    float    SbMassKick();
+    int      SbMassForceFail();
+
+    float    SbTieRing(int a_ring);
+    int      SbRootBuild();
+    float    SbRootTie(int a_ring);
+    bool     SbRootTouchOffOn();
+    float    SbMassHzMult();
+
+    bool     SbClassicOn();
+    float    SbClassicTie();
+    float    SbClassicTieFree();
+    float    SbClassicCoreZeta();
+    bool     SbClassicBoxOn();
+    bool     SbClassicCapsOn();
+    float    SbTieTouchSet();
+    float    SbMassBallRScale();
+    float    SbMassBallScale();
     bool     CapAutoFitEnabled();   // capAutoFit knob
     bool     MeasuredScaleEnabled();// measuredScaleEnable knob: apply the 1 Hz tape-measure effScale (else GetScale)
     float    MeasuredScaleRefId();  // reference actor FormID (Lydia) — her spacing is the scale-1 standard
@@ -2293,10 +3544,8 @@ namespace ObjectHold {
     float    ApiRangeU();               // roster range
     float    ApiFistTipPalmU();         // fist-detection tip-to-palm distance
     bool     ApiEventsEnabled();        // mod-event emission
-    bool     ApiLogEnabled();           // debug START/END logging
-    // Contact logging can be turned on from the USER-facing ini (PPB_Skeletons_Added_Race.ini,
-    // key `contactLog = 1`) as well as from the dev tuning file's apiLog. Either enables it, so
-    // a user chasing a bug never has to find the tuning file.
+    bool     ApiLogEnabled();
+
     void     SetContactLogIni(bool on);
     float    ApiDwellS();               // dwell filter: default class
     float    ApiDwellHeadS();           // dwell filter: head slot
@@ -2353,21 +3602,35 @@ namespace ObjectHold {
     bool     LmButtFitEnabled();        // cheeks placed from the UV butt landmark (own switch)
     float    LmButtOutU();              // outward push applied to the landmark (measure->skin bias)
     float    LmButtPosGain();           // proportional damp on the cheek displacement
-    void     LmButtNeutral(float out[3]);  // the anchor: Lydia's landmark, already pushed
+    void     LmButtNeutral(float out[3]);
+    void     LmButtNeutralLegacy(float out[3]);
     float    LmNoseUV(int axis);           // head nose landmark UV (0=u 1=v)
     float    LmChinUV(int axis);           // head chin landmark UV (0=u 1=v)
     // NEUTRAL SHAPE: Lydia's landmark idx (same order as LmUV / kUvLandmarks), bone-local.
     void     LmNeutralPos(int idx, float out[3]);
+    void     LmNeutralPosLegacy(int idx, float out[3]);
+    void     LmDecoyPos(int idx, float out[3]);
     bool     LmReShapeEnabled();          // THE shape master switch (replaces bodyScale/meshShape)
+    bool     LmMeshSkinFirst();
+    bool     LmKeepLastGood();
     float    LmRegionGain(int region);    // per-ring trim; 1.0 = follow the flesh exactly
+    float    LmRegionStrength(int region);
+    float    LmRegionStrengthLegacy(int region);
     float    LmRegionGainM(int region);   // MALE family (sex-routed; the Carmella lesson)
-    float    LmNeutLimbChord(int region); // leg/arm neutral chord (0 = not a limb region)
-    // MALE neutrals (2026-08-21, lmNeutM*): same index/region conventions as the female pair
-    // above. Breast indices (0..2) intentionally return 0 — no male breast channel exists.
+    float    LmNeutLimbChord(int region);
+    float    LmNeutLimbChordLegacy(int region);
+
     void     LmNeutralPosM(int idx, float out[3]);
     float    LmNeutLimbChordM(int region);
-    float    LmNeutNoseChin();            // Lydia nose->chin (head channel neutral)
-    // ReTouch ghost/mouth accessors
+    float    LmNeutNoseChin();
+
+    int      LmHeadMethod();
+    float    LmNeutEyeSpacing();
+    float    LmGainHeadEye();
+    float    LmNeutHeadBoundR();
+    float    LmGainHeadSkull();
+    bool     LmHeadNodeScaleOn();
+
     bool     GhostZonesEnabled();
     bool     DgEnabled();        // dismember guard master (dgEnable)
     float    DgGraceDeadS();     // corpse PLANCK-ignore grace window, seconds
@@ -2397,6 +3660,7 @@ namespace ObjectHold {
     float    HandBoxTrack();      // per-frame error-closure fraction (handBoxTrack)
     bool     HandBoxWarpOn();     // player-space locomotion warp (handBoxWarp)
     bool     PlayerWandOn();      // player genital wand master enable
+    bool     PlayerShaftChosen();
     float    PlayerWandR();       // wand lateral half-extent (game units, floored 0.3)
     unsigned PlayerWandPart();    // sanitized: forbidden parts remap to 9
     bool     PlayerWandLogOn();
@@ -2429,14 +3693,10 @@ namespace ObjectHold {
     // original mode-2 behaviour) is what left baked males' joints off their XP32 nodes. ONLY
     // ReShape is female-specific (kUvLandmarks = the CBBE female UV atlas).
     int      MaleGeometryMode();
-    // handBoxNullUserData (2026-08-18) — the PLANCK-hit / IWP-stab fix. Nulls the hkpRigidBody
-    // userData back-pointer on our player boxes + wand so PLANCK early-returns before turning a
-    // finger touch on a HELD NPC into a real weapon hit (which IWP then dramatises into a stab +
-    // ragdoll). SELF-VERIFYING: only writes when the field still holds OUR OWN wrapper pointer, so
-    // a wrong offset can never corrupt anything. Default 0 (OFF at game start, per the user) —
-    // hot, so set 1 live once in-game and it persists across reloads.
+
     int      HandBoxNullUserDataMode();   // 0 off / 1 always-on / 2 auto (off at boot, on after a load)
     int      SceneSuspendHandsMode(); // 0 off / 1 whole scene / 2 third-person only
+    bool     GenBendPlayerOwnOn();
     float    SceneFirstDistU();       // mode-2 HMD-to-head threshold (game units)
     bool     ApiWeaponDrawnOnly();    // weapon probe only while drawn (apiWeaponDrawnOnly)
     bool     WeaponSheathedColOff();  // disable HIGGS weapon collision while sheathed
@@ -2490,14 +3750,415 @@ namespace ObjectHold {
     bool     PushStepLiftZoneRule();  float PushStepLiftThighSplit();  bool PushStepLiftRiseFromContact();   // v28
     bool     PushStepLiftEngineAttr();  float PushStepLiftThighMask();  float PushStepLiftOneLegU();  bool PushStepLiftWalkVerdict();   // v29
     float    PushStepLiftWalkFrames();  float PushStepLiftGroundU();  float PushStepLiftGroundS();  bool PushStepLiftSitGuard();  bool PushStepFurnSitState();  bool PushStepFurnLean();  bool PushStepFurnLeanPush();  float PushStepLiftComU();  float PushStepLiftGroundMaxS();   // v29 (+ v29b pelvis bar, v29e floor deadline)
+    float    PushStepLiftTeleportU();  float PushStepLiftTeleportS();  bool PushStepLiftRunGate();  float PushStepLiftRunOnN();  float PushStepLiftRunOffN();
     float    PushStepCombatGate();  float PushStepKillMoveGate();
     float    PushStepTravelRagdollU();  float PushStepOriginHoldS();  float PushStepSoftExclude();  float PushStepSelfMoveGate();  float PushStepVoteN();
     bool     PushStepWeapon();    // weapon contacts count (pushStepWeapon)
     bool     BraceEnabled();      // Brace master (brace)
     float    BraceNearU();        // arm when a trunk contact's distU <= this (braceNearU)
     float    BraceHoldS();        // release hysteresis seconds (braceHoldS)
+    bool     UprightGuardOn();
+    float    UprightGraceS();
+    float    UprightRateRad();
+    float    UprightMinRad();
+    bool     FollowRagGuardOn();
+    float    FollowRagGraceS();
+
+    bool     PoseSmoothOn();
+    float    PoseSpikeDeg();
+    float    PoseSpikeU();
+    float    PoseSmoothMs();
+    bool     PoseSpikeLogOn();
+    float    PoseSpikeKinkU();
+    float    PoseSpikeRangeU();
+    bool     HopLogOn();
+    float    HopLogU();
+    float    HopSnapU();
+
+    bool     LegSetOn();
+    float    LegSetThighMult();
+    float    LegSetCalfMult();
+    float    LegSetThighBaseU();
+    float    LegSetCalfBaseU();
+    float    LegSetThighReach();
+    bool     LegSetCalfToSoleOn();
+    float    LegSetAnkleU();
+    bool     LegSetShapeOn();
+    int      LegSetBuildsPerFrame();
+    bool     LegSetLogOn();
+
+    bool     WcBodyOn();
+    int      WcBodyBuildsPerFrame();
+    bool     WcBodyLogOn();
+    float    WcBodyScale();
+    bool     WcBodyKeepOffsetOn();
+    bool     WcBuildingEarlyOn();
+    bool     WcHeadThirdOn();
+    float    WcChestProudU();
+    bool     WcChestRideOn();
+    bool     WcNeckOn();
+    int      WcWornLevel();
+
+    float    WcWornReachU();
+
+    bool     RigWorldOn();
+    bool     RigWorldAsked();
+    bool     RigWorldLogOn();
+    int      RigWorldBuildsPerFrame();
+    bool     RigWorldFloorOn();
+    bool     RigWorldPlayerSetOn();
+    bool     RigWorldArmsOn();
+    bool     RigWorldHeadOn();
+    bool     RigWorldLegsOn();
+    int      RigWorldLimbPoseMode();
+    float    RigWorldOffsetBlendS();
+    bool     RigWorldBreastOn();
+    bool     RigWorldPlaceAtRestOn();
+    float    RigWorldJumpU();
+    float    RigWorldJumpPlayerU();
+    bool     RigWorldFloorDownOn();
+    bool     RigWorldFloorDeepOn();
+    bool     RigWorldFloorUnderHerOn();
+    bool     RigWorldFloorFromLimbsOn();
+    bool     PcwSplitLogOn();
+    bool     RigWorldLimbsFromPassOn();
+    int      RigWorldRoomShareLevel();
+    int      EquipZoneRuleLevel();
+    float    EquipVerifyEarlyS();
+    float    HandoverDelayS();
+    int      WcHipFitLevel();
+    float    WcHipFitOutU();
+    bool     WcButtFitWorkerOn();
+    bool     WcWornRigUnderOn();
+    bool     WcWornBeltBandOn();
+    float    WcWornBeltBandU();
+    int      RwTagBLevel();
+    bool     RwHugVoteOn();
+    bool     RwHugRowsOn();
+    int      RwHugRowsFitLevel();
+    int      RwHugFitStyle();
+    bool     ApiChokeEnabled();
+    int      RwHugRowsDevPreset();
+    bool     WpnTagSplitOn();
+    float    WpnTagHookFrac();
+    bool     HandoverWhileHeldOn();
+    int      RipDeferFrames();
+    int      EquipMeshClassLevel();
+    float    EquipMeshPlugMaxR();
+    float    SbNipRodS();
+    int      SbNipRodJoint();
+    float    SbNipRodCone();
+    float    SbNipRodTau();
+    float    SbNipRodSoft();
+    bool     LmDiskPreReadAllOn();
+    bool     SbFitGridOn();
+    bool     WcHipTopRuleOn();
+    float    WcHipBuryScale();
+    bool     SbFitWorkerOn();
+    float    SbFitWorkerPing();
+    bool     HbModelOn();
+    float    HbBlockerPullU();
+    float    HbBlockerPullNow();
+    int      RigWorldTestMode();
+    bool     RigWorldTestHandsOn();
+    int      RigWorldTestStrands();
+    int      RigWorldTestLinks();
+    float    RigWorldTestMassKg();
+    int      RigWorldTestFreezeMode();
+    int      RigWorldTestBodyMode();
+    float    RigWorldTestFloorLiftU();
+
+    bool     PcwOverlapLogOn();
+    bool     PcwDealByCostOn();
+    float    RigWorldRoomFloorRecastU();
+    bool     PcwWorkerCcdOn();
+    bool     PcwWorkDriveOn();
+    bool     RigWorldRoomWorkerOn();
+    bool     RwPreStepLiveOn();
+    bool     RwPostStepLiveOn();
+    int      RigWorldTestPostMode();
+    bool     PcwLeanOn();
+    int      PcwLeanMask();
+    bool     RigWorldRoomStuckPerWorldOn();
+    int      PcwSeatLog();
+    int      PcwSeatSpinUs();
+    bool     PcwSeatRoomOn();
+    bool     RigWorldIdleDryOn();
+    bool     RigWorldLogSpreadOn();
+    int      SbOwnSkinLevel();
+    bool     SbOwnSkinFollowOn();
+    bool     SbOwnSkinButtOn();
+    bool     HeelFixPairedOn();
+    bool     EyeShutOn();
+    bool     ApiWordOn();
+    float    ApiWordBarU(int a_group);
+    float    ApiWordFirmX();
+    float    ApiWordGentleS();
+    float    ApiWordJumpU();
+
+    float    ApiWordFirmU(int a_group);
+    float    ApiWordEyeU();
+    bool     ApiWordRunCarryOn();
+    bool     ApiWordTapGentleOn();
+    bool     ApiWordSwingOn();
+    float    ApiWordSwingU();
+    float    ApiWordSwingFirmU();
+    float    ApiWordDentFirmU();
+    bool     ApiWordPushFirmOn();
+    bool     ApiWordFurnitureOn();
+    bool     ApiMouthByStageOn();
+    bool     ApiRawGraceOn();
+    bool     ApiGrabHeldNodeOn();
+    bool     EquipUndressMarkOn();
+
+    bool     HpGenRestFromFileOn();
+    float    HtWaterFloatAlive();
+    float    HtWaterLift();
+    bool     HeelFixDownOn();
+    bool     SbLayoutOn();
+    int      SbOwnSkinAllLevel();
+    bool     SbOwnSkinFollowPlayerOn();
+    int      SbOwnLipsLevel();
+    float    LipRiseMs();
+    float    LipFallMs();
+    float    LipMorphShare();
+    float    LipMorphDepthU();
+    bool     LipCapsV2On();
+    bool     LipPushV2On();
+    float    LipFwdShare();
+    float    LipNeighbourK();
+    bool     LipApproachOn();
+    float    LipApproachOpen();
+    float    LipApproachFarU();
+    float    LipApproachNearU();
+    bool     LipCapsFollowMorphOn();
+    bool     LipTalkYieldOn();
+    bool     LipCapsV3On();
+    bool     LipPushV3On();
+    float    LipUpShare();
+    float    LipDownShare();
+    float    LipMorphHold();
+    bool     LipCapsV4On();
+    bool     LipDirV4On();
+    bool     LipShareV4On();
+    float    LipShareK();
+    bool     LipMouthSensorOn();
+    float    LipPartStartU();
+    float    LipPartFullU();
+    float    MouthTeethAah();
+    float    LipSensorNearU();
+    bool     LipTouchFollowOn();
+    bool     LipTeethFirstOn();
+    bool     LipSlideDirOn();
+    bool     LipCornerMapOn();
+    bool     LipCornerRideOn();
+    float    LipCornerDirDeg();
+    float    LipCornerShare();
+    bool     LipCornerPairOn();
+    bool     LipCornerLogOn();
+    bool     LipCornerAlongSkinOn();
+    bool     LipCornerFadePastOn();
+    bool     LipOpenGradedOn();
+    float    LipOpenHalfU();
+    float    LipOpenFullU();
+    bool     LipCornerOShapeOn();
+    float    LipOUpNextU();
+    float    LipOUpEdgeU();
+    float    LipODnNextU();
+    float    LipODnEdgeU();
+    float    LipCornerFadePastU();
+    int      LipCornerFadeWide();
+    float    LipOSideInU();
+    bool     LipTalkEngineOn();
+    int      MouthReassertMode();
+    bool     EyeTouchOn();
+    int      EyeProbeMode();
+    float    EyeTouchU();
+    float    EyeExitU();
+    float    EyeCloseRate();
+    float    EyeOpenRate();
+    float    EyeOutU();
+    float    EyeSensorR();
+    float    EyeHalfW();
+    float    EyeDx();
+    float    EyeDy();
+    float    EyeDz();
+    bool     EyeSwapLROn();
+    bool     EyeLogOn();
+    bool     WcHipRideOn();
+    float    WcHipRideTopW();
+    float    WcHipRideLowW();
+    bool     WcHipTopByNameOn();
+    float    MouthEnterCornerU();
+    bool     WcFitKeepLastOn();
+
+    bool     GenBendPlayerFrameOn();
+    bool     GenBendPlayerLiveLvlOn();
+    bool     TuneFramePollOn();
+    bool     PlanckPassengerLogOn();
+    bool     HeelNodeLogOn();
+    bool     PlanckPickupOn();
+    bool     FloorDrivenOnlyOn();
+    bool     PassengerHandsOffOn();
+    int      PassengerHandsOffLevel();
+    int      PlanckSpinResetLevel();
+    bool     PcwTenantDriftLogOn();
+    int      ScanStepsCount();
+    bool     ApiChokeNotifyOn();
+    bool     EyeMfgInstantOn();
+    bool     LipOwnTouchOn();
+    bool     LipRecOn();
+    bool     MouthGateOn();
+    float    MouthGateSizeU();
+    float    PelvisFollowKnob();
+    bool     WcBreastFitOn();
+    float    WcBreastFitOutU();
+
+    bool     WcButtFitCostOn();
+    float    WcButtTopSpine();
+    bool     WcHipFitCoverOn();
+    bool     WcSkinRowCoverOn();
+    bool     WcBreastFitAsyncOn();
+
+    bool     WcEpFitOn();
+    float    WcEpAvgU();
+    float    WcEpTopU();
+    bool     WcEpRingGuardOn();
+
+    float    BodyFollowThighTopKnob();
+    float    BodyFollowWaistKnob();
+    float    BodyFollowShoulderKnob();
+
+    bool     PushFaceGuardOn();
+    float    PushFaceAngleDeg();
+    bool     PushFaceHeldInOn();
+    float    PushFaceFrontU();
+    bool     WcBreastFitMirrorOn();
+    int      LipCornerWallMode();
+    bool     PcwWithMtpOn();
+    bool     PivCacheOwnerOn();
+
+    bool     SbLayoutShellsOn();
+    float    SbLayoutSkinOut(int a_ring);
+    bool     SbLayoutDepthDialsOn();
+    bool     SbMassLayBOn();
+    bool     SbFirmNipSoftOn();
+
+    bool     RigWorldRoomBodyWinsOn();
+    float    RigWorldRoomBodyWinsK();
+    bool     SbOwnSkinCensusOn();
+    bool     RigWorldRoomFloorRayProbeOn();
+    std::uint32_t WcHipTagBBits();
+
+    bool     PcwOneOn();
+    int      PcwOneLevel();
+    int      PcwOneLevelAsked();
+    int      PcwOthersLevel();
+    int      PcwOthersSoftLevel();
+
+    int      RigWorldRoomProbeLevel();
+    float    RigWorldRoomProbeRangeU();
+
+    int      RigWorldRoomFactsLevel();
+    int      RigWorldRoomPinLevel();
+
+    int      RigWorldRoomSelfTestRounds();
+    bool     RigWorldRoomQualityFixed();
+
+    int      RigWorldRoomLevel();
+    bool     RigWorldRoomFloorOn();
+    float    RigWorldRoomReachU();
+    bool     RigWorldRoomDoorHoldOn();
+    bool     RigWorldRoomPlainProbeOn();
+    bool     RigWorldRoomFloorGroundOn();
+    bool     RigWorldRoomOneWayOn();
+    bool     RigWorldRoomStuckOn();
+    float    RigWorldRoomStuckU();
+    bool     RigWorldRoomSphereOn();
+    bool     RigWorldRoomStuckBornOn();
+    int      RigWorldRoomStuckBornLevel();
+    bool     RigWorldRoomStuckSideOn();
+    int      RigWorldRoomSoftHoldMode();
+    float    RigWorldRoomSoftHoldU();
+    float    RigWorldRoomSoftHoldK();
+    int      RigWorldRoomSoftHoldToi();
+    int      RigWorldRoomEntry();
+    bool     RigWorldLandProbeOn();
+    bool     RigWorldLandPinOn();
+    bool     RigWorldFreeOwnOn();
+    bool     RigWorldTenantUnpinOn();
+    int      RigWorldLandLevel();
+    bool     RigWorldLandUnderOn();
+    bool     RigWorldRoomMoveProbeOn();
+    int      RigWorldRoomMoveLevel();
+    int      RigWorldPlayerBodyLevel();
+    int      PcwCreaturesLevel();
+    bool     RigWorldFarParkOn();
+    bool     PcwBreastGameOn();
+    bool     PushStepLiftProbeOn();
+    int      SheathFitLevel();
+    int      WpnPhysLevel();
+    int      WpnBackLevel();
+    int      WpnHeldLevel();
+    bool     WcWornAsyncOn();
+    bool     WcWornReuseOn();
+    bool     WcNeckPartOn();
+    bool     WcWornSkinOn();
+    float    WcWornSinkW();
+    float    HiggsMinPhysFps();
+    int      PhysStepsMode();
+    float    PhysStepsOneAboveFps();
+    bool     PhysStepsCountFramesOn();
+    float    PhysStepsThreeBelowFps();
+    int      SpineWatchMode();
+    float    SpineWatchHz();
+    float    SpineWatchS();
+    float    SpineWatchRangeU();
+    bool     CalibFurnSitStateOn();
+    bool     PushIdleBreakOn();
+    bool     PushIdleBreakDrawnOn();
+    int      PivLatchCheckMode();
+    float    PivLatchTolFrac();
+    bool     PivLatchCleanOn();
+    float    PivLatchCleanTol();
+    int      WcWornF6();
+    float    WcWornGrooveU();
+
+    bool     DressGateOn();
+    float    DressGateDropU();
+    float    DressGateDropLegacyU();
+    bool     DressGateTouchOn();
+    int      PrivateShapesLevel();
+    bool     CloneScaleFixOn();
+    bool     ShapeCensusOn();
+    int      PjAirLevel();
+    bool     PjAirLogOn();
+    int      WcWornPlate();
+    float    WpnHz();
+    float    WpnDamping();
+    float    WpnConeRad();
+    float    WpnTwistRad();
+    float    WpnMassKg(int cls);
+    float    WpnMassScbKg();
+    float    WpnHiltRU();
+    bool     WpnOwnLegsOn();
+    int      WpnOwnLegsLevel();
+
+    bool     WpnSleepCbpcOn();
+    float    WpnSleepU();
+    float    WpnWakeU();
+    float    WpnBoundRU(int cls);
+    bool     HoldGuardOn();
+    bool     HiggsTagFixOn();
+    float    HiggsTagRestS();
+    float    HiggsTagRestU();
+    bool     HiggsTagWhileHeldOn();
+    float    HoldGuardMode();
     bool     ReDriveEnabled();    // ReDrive master (reDrive)
-    float    ReDriveFor(const char* nodeName);   // per-bone multiplier by XP32 node name
+    float    ReDriveFor(const char* nodeName);
+
+    constexpr int kReDriveBoneCount = 18;
+    int      ReDriveIndexOf(const char* nodeName);
     bool     DivProbeEnabled();   // divergence probe master (divProbe)
     float    DivProbeEveryN();
     float    DivProbeGapU();
@@ -2513,6 +4174,7 @@ namespace ObjectHold {
     float    PlanckGainHier();       // -1 leave alone / >=0 force (Havok default 0.17, PLANCK 0.6)
     float    PlanckGainVel();        // -1 leave alone / >=0 force (PLANCK 0.6)
     float    PlanckGainPos();        // -1 leave alone / >=0 force (PLANCK 0.05)
+    float    PlanckSelfCollideNpc();
     float    ArmProbe();
     float    LegProbe();
     float    DriveDamping();
@@ -2564,7 +4226,8 @@ namespace ObjectHold {
     float    LmClampHi();
     // breast model: fills c[13] = AYc AYm BYc BYm AZc AZm BZc BZm Rc Rm AX latK latX (+latY0)
     void     LmBreastModel(float out[14]);
-    void     LmBreastModelEx(float out[5]);   // hK, midZ0, cupSat, sagLo, sagHi
+    void     LmBreastModelEx(float out[5]);
+    float    LmBrCupSatLegacy();
     float    TipProbe(int axis);        // 0=X 1=Y 2=Z live probe offset (mesh space)
     float    NipUV(int axis);           // 0=u 1=v target UV landmark (0 = off)
     bool     MeshMarkersEnabled();      // visible girth-vertex ghost markers
@@ -2608,7 +4271,19 @@ namespace ObjectHold {
                            const float a[3], const float b[3], float r);
     bool NpcCapOverride(std::uint32_t formId, int slot, int child,
                         float a[3], float b[3], float* r);
-    int  NpcCapOverrideCount();         // for the load-time receipt log
+    int  NpcCapOverrideCount();
+
+    void AddNpcCapRoleOverride(std::uint32_t formId, int slot, std::uint16_t role,
+                               const float a[3], const float b[3], float r);
+    bool NpcCapRoleOverride(std::uint32_t formId, std::uint16_t role, float a[3], float b[3], float* r);
+    int  NpcCapIndexCount(std::uint32_t formId, int slot);
+    int  NpcCapRoleCount(std::uint32_t formId, int slot);
+    int  NpcCapRoleOverrideCount();
+
+    void ClearNpcSkipMesh();
+    void AddNpcSkipMesh(std::uint32_t baseFormId, const char* prefix);
+    bool NpcSkipMesh(std::uint32_t baseFormId, const char* shapeName);
+    int  NpcSkipMeshCount();
     float    NpcFingerCurlGain();       // contact-curl integrator gain (/u/s); <= 0.01 = curl OFF
     float    NpcFingerCurlDecay();      // contact-curl relax rate (/s)
     float    NpcFingerCurlMax();        // curl ceiling 0..1 (clamped)
@@ -2644,6 +4319,10 @@ namespace ObjectHold {
     unsigned HandBoxSubLayer();         // sanitized: 2/3/5/6 (HIGGS's own parts) remap to 4
     float    HandBoxMaxVel();
     float    HandBoxLeashU();
+    int      HandBoxAwayGate();
+    float    HandBoxAwayU();
+    float    HandBoxHiggsWandU();
+    int      HangWatch();
     float    HandBoxRebuildFrac();
     bool     HandBoxBeast();
     float    HandBoxDump();             // raw value; HandBox edge-detects the 0 -> 1 transition
@@ -2665,5 +4344,25 @@ namespace ObjectHold {
     bool HeelFixEnabled();
     bool SetHeelFix(bool on);
     bool ToggleHeelFix();
-    void InitHeelFixDefault();   // read the tuning file's heelFix ONCE at DataLoaded (startup default)
+    void InitHeelFixDefault();
+
+    bool HeelFixBlendInOn();
+    bool HeelRetLogOn();
+
+    bool HeelFixSignedOn();
+    bool HeelFixScaledOn();
+    bool TurnMirrorLogOn();
+
+    bool TurnMirrorKnobOn();
+
+    bool TurnMirrorPivotsKnobOn();
+    bool TurnMirrorChopKnobOn();
+    bool TurnMirrorLiftKnobOn();
+    bool TurnMirrorPelvisWcKnobOn();
+
+    bool LmDiskReuseOn();
+    bool HangWatchDrawnOn();
+    bool LmCheckLightOn();
+
+    bool HeadLeFileOn();
 }

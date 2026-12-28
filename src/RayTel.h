@@ -1,3 +1,4 @@
+// RayTel.h - counts ray casts that meet PPB's bodies (declarations)
 #pragma once
 #include <cstdint>
 

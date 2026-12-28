@@ -1,3 +1,4 @@
+// OutfitGuard.cpp - answers the game's "re-dress her" question for those NPCs
 #include "PCH.h"
 #include "OutfitGuard.h"
 #include "HoldPool.h"
@@ -24,15 +25,16 @@ namespace OutfitGuard
 
         bool Thunk(RE::Actor* a, RE::BGSOutfit* outfit)
         {
-            // Runs on whichever thread loads her 3D / evaluates her AI. HoldPool::IsHeldByUs reads
-            // 4-byte slot IDs and the quest's own locked alias lookup — safe off the main thread.
-            if (a && ObjectHold::OutfitGuardOn() && HoldPool::IsHeldByUs(a)) {
+
+            bool undressed = false;
+            if (a && ObjectHold::OutfitGuardOn() && HoldPool::IsHeldByUs(a, &undressed)) {
                 // ★ THE ANSWER THAT KEEPS HER AS SHE IS: "yes, her outfit is present" — the engine
                 // then neither rebuilds it from the record nor re-equips anything. Receipt on the
                 // first few and then every 64th (this runs on every 3D load / AI evaluation).
                 if (g_answers < 4 || (g_answers & 63) == 0)
-                    logger::info("OUTFITGUARD {:08X} '{}': HasOutfitItems answered TRUE (held in the pool) — no outfit re-issue",
-                                 a->GetFormID(), a->GetDisplayFullName() ? a->GetDisplayFullName() : "?");
+                    logger::info("OUTFITGUARD {:08X} '{}': HasOutfitItems answered TRUE ({}) — no outfit re-issue",
+                                 a->GetFormID(), a->GetDisplayFullName() ? a->GetDisplayFullName() : "?",
+                                 undressed ? "undressed by PPB, still bare" : "held in the pool");
                 ++g_answers;
                 return true;
             }
@@ -69,6 +71,18 @@ namespace OutfitGuard
             }
             return 0;
         }
+    }
+
+    bool IsActive() { return g_orig != nullptr && ObjectHold::OutfitGuardOn(); }
+
+    int OwnsOutfitItems(RE::Actor* a)
+    {
+
+        if (!a || !g_orig) return -1;
+        auto* npc    = a->GetActorBase();
+        auto* outfit = npc ? npc->defaultOutfit : nullptr;
+        if (!outfit) return -1;
+        return g_orig(a, outfit) ? 1 : 0;
     }
 
     void Install()
@@ -130,6 +144,7 @@ namespace OutfitGuard
         std::memcpy(patch + 1, &rel32, 4);
         for (int k = 5; k < steal; ++k) patch[k] = 0x90;
         REL::safe_write(src, patch, static_cast<std::size_t>(steal));
-        logger::info("OUTFITGUARD: installed — {} prologue bytes stolen; a hold-pool actor's outfit is never re-issued", steal);
+        logger::info("OUTFITGUARD: installed — {} prologue bytes stolen; a hold-pool actor's outfit is never re-issued "
+                     "(incl. any NPC PPB stripped bare, until she wears something new)", steal);
     }
 }

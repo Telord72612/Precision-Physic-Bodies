@@ -37,3 +37,6 @@ those modifications inside other mods. PPB is not, and must not be used as, an
 XPMSSE replacement -- it REQUIRES XP32 to be installed.
 
 Credit for the underlying skeleton belongs to Groovtama (XPMSSE) and xp32.
+
+The Bullet headers in extern/bullet324 are covered by the zlib licence that stands in
+each of them, and src/fsmp by the licence in src/fsmp/FSMP_LICENSE.txt.

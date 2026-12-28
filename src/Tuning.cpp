@@ -1,7 +1,18 @@
+// Tuning.cpp - reads PPB_tuning.txt, checked once a second
 #include "PCH.h"
 #include "Tuning.h"
 #include "Ini.h"    // [Features] bPushShove — the FOMOD ship switch ANDed into the push master
+#include "Restraint.h"
+#include "breast/BreastTuning.h"
+#include "SoftToiRule.h"
+#include "EntryRule.h"
+#include "TestSeq.h"
+#include "PcwCheck.h"
+#include "UserSettings.h"
+#include "PcwRule.h"
+#include "TouchWordRule.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -9,31 +20,17 @@
 #include <cstring>
 #include <filesystem>   // mtime precheck (2026-07-13 perf: parse only on real file change)
 #include <fstream>      // live-tunable config (hot-reload)
+#include <mutex>
 #include <sstream>      // live-tunable config (hot-reload)
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include <spdlog/spdlog.h>   // logVerbose: live spdlog-level flip (2026-07-13 log demotion)
+#include <Windows.h>
 
 namespace logger = SKSE::log;
 
-// ============================================================================
-//  Tuning.cpp — the PPB half of AIHands' GrabTune parser (PalmCollider.cpp),
-//  ported verbatim: same key names, same 1 Hz CapFixPollFile generation
-//  mechanism. Only the file name/path pair changed (PPB_tuning.txt) plus the
-//  per-joint world-Z lift knobs (piv*UpU) and the finger tracking knobs.
-//
-//  2026-07-08 — TABLE-DRIVEN PARSER. The original was 8 independent else-if
-//  chains, hand-split to dodge MSVC C1061 (~128 nested-block limit). The wave-2
-//  torso bake adds 400 child keys, which NO chain form can carry. The table
-//  below is semantically identical to the chains it replaces:
-//     * every key name is unique (the chains already relied on this)
-//     * unknown keys are ignored
-//     * duplicate keys are last-wins (the file loop overwrites)
-//     * unparsable lines are skipped by `if (!(ss >> key >> val)) continue;`
-//  ...and it is O(1) per line instead of ~277 string compares.
-// ============================================================================
 namespace ObjectHold {
 
     GrabTune g_tune;                  // mutable — overwritten by the hot-reload
@@ -61,6 +58,7 @@ namespace ObjectHold {
                 TuneIndex x;
                 const TuneKey kScalars[] = {
                     PK_NOSNAP(heelFix),                                   // console `hf` owns it — never bumps the gen
+                    PK_NOSNAP(heelFixBlendIn), PK_NOSNAP(heelRetLog),
                     PK8(capHand), PK8(capFore), PK8(capUpper), PK8(capHead),
                     PK8(capHandC1), PK8(capHandC2), PK8(capHandC3), PK8(capHandC4), PK8(capHandC5),
                     PK8(capSpine0), PK8(capSpine1), PK8(capSpine2), PK8(capNeck),
@@ -75,7 +73,7 @@ namespace ObjectHold {
                     PK8(capThighC1), PK8(capThighC2), PK8(capThighC3), PK8(capThighC4), PK8(capThighC5), PK8(capThighC6),
                     PK8(capCalfC1), PK8(capCalfC2), PK8(capCalfC3), PK8(capCalfC4),
                     PK8(capFootC1), PK8(capFootC2), PK8(capFootC3),
-                    PK(capMirrorL), PK(pivGrabGate),
+                    PK(capMirrorL), PK(capMirrorComputedTol), PK(pivGrabGate),
                     PK4(pivWrist), PK4(pivElbow), PK4(pivShoulder),
                     PK4(pivSpine0), PK4(pivSpine1), PK4(pivSpine2), PK4(pivNeck), PK4(pivHead),
                     PK4(pivHip), PK4(pivKnee), PK4(pivAnkle),
@@ -110,6 +108,447 @@ namespace ObjectHold {
                     // 2026-07-10 XP32 POSE-CONFORM (PPBHook.cpp) — read live per frame / edge-
                     // detected; excluded from the capsule change-watch.
                     PK_NOSNAP(poseConform), PK_NOSNAP(poseConformDump), PK_NOSNAP(poseConformRoot), PK_NOSNAP(poseConformEveryN),
+                    PK_NOSNAP(poseConformRagdollOffset),
+                    PK_NOSNAP(poseConformKids),
+                    PK_NOSNAP(pivClavFollowMode), PK_NOSNAP(pivClavFollowGrabHold), PK_NOSNAP(planckSelfCollideNpc),
+                    PK_NOSNAP(comReShape), PK_NOSNAP(comReShapeSides), PK_NOSNAP(wcWornData),
+                    PK_NOSNAP(pcwOthersNeck), PK_NOSNAP(wcPoseMapper),
+                    PK_NOSNAP(lmKeepFullRead), PK_NOSNAP(comReShapeMen),
+                    PK_NOSNAP(wcGhostViz),
+                    PK_NOSNAP(wcLimbs), PK_NOSNAP(wcWornLimbs),
+                    PK_NOSNAP(wcWornRebuiltAsync),
+                    PK_NOSNAP(wcBreastPcw),
+                    PK_NOSNAP(pcwKids),
+                    PK_NOSNAP(wcBreastRows), PK_NOSNAP(comReShapeSpine), PK_NOSNAP(wcWornHipRows),
+                    PK_NOSNAP(lmDiskRead), PK_NOSNAP(lmDiskReadKeys), PK_NOSNAP(lmDiskReadMen),
+                    PK_NOSNAP(spineReShapeSides), PK_NOSNAP(spineReShapeBack), PK_NOSNAP(pivReScaleBase),
+                    PK_NOSNAP(wcWornForward), PK_NOSNAP(sdmRagdollClear), PK_NOSNAP(corpsePinGuard),
+                    PK_NOSNAP(pivRagdollBase),
+                    PK_NOSNAP(wcWornMixShare), PK_NOSNAP(wcWornShapeXf), PK_NOSNAP(wcWornChainTopDropU),
+                    PK_NOSNAP(wcWornDropReAsk),
+                    PK_NOSNAP(sbHoldSize), PK_NOSNAP(sbHoldRefU), PK_NOSNAP(sbCoreHoldS),
+                    PK_NOSNAP(neckReShape), PK_NOSNAP(neckReShapeMen), PK_NOSNAP(neckReShapeGain), PK_NOSNAP(neckReShapeEstimate),
+
+                    PK_NOSNAP(htEnabled), PK_NOSNAP(htSpecies), PK_NOSNAP(htSeat), PK_NOSNAP(htProof), PK_NOSNAP(htProofDeg), PK_NOSNAP(htWrite),
+                    PK_NOSNAP(htRangeU), PK_NOSNAP(htCollideHands), PK_NOSNAP(htCollideWand), PK_NOSNAP(htCollideWorld), PK_NOSNAP(htCollideOwn),
+                    PK_NOSNAP(htCollideActors), PK_NOSNAP(htRootWorld), PK_NOSNAP(htOwnRoot), PK_NOSNAP(htLimp), PK_NOSNAP(htLimpDamp), PK_NOSNAP(htRecoverS),
+                    PK_NOSNAP(htAlphaMax), PK_NOSNAP(htMaxLin), PK_NOSNAP(htMaxAng), PK_NOSNAP(htInertiaMult), PK_NOSNAP(htWcRoute), PK_NOSNAP(htLog),
+                    PK_NOSNAP(htStatsEveryFrames), PK_NOSNAP(htCrbFeel),
+                    PK_NOSNAP(htArgHz), PK_NOSNAP(htKhaHz), PK_NOSNAP(htArgDamp), PK_NOSNAP(htKhaDamp), PK_NOSNAP(htArgTipSoft), PK_NOSNAP(htKhaTipSoft),
+                    PK_NOSNAP(htArgHoldUp), PK_NOSNAP(htKhaHoldUp), PK_NOSNAP(htArgCone), PK_NOSNAP(htKhaCone), PK_NOSNAP(htArgTwist), PK_NOSNAP(htKhaTwist),
+                    PK_NOSNAP(htArgMass), PK_NOSNAP(htKhaMass), PK_NOSNAP(htArgAngDamp), PK_NOSNAP(htKhaAngDamp), PK_NOSNAP(htArgLinDamp), PK_NOSNAP(htKhaLinDamp),
+                    PK_NOSNAP(htArgFriction), PK_NOSNAP(htKhaFriction),
+                    PK_NOSNAP(htHoldOnce), PK_NOSNAP(htJointCentre),
+
+                    PK_NOSNAP(sbCoreSlipS), PK_NOSNAP(sbCoreSlipEndS), PK_NOSNAP(sbRoll), PK_NOSNAP(sbRollPivotS), PK_NOSNAP(sbRollCapS), PK_NOSNAP(sbRollBandS),
+
+                    PK_NOSNAP(sbSoftUnder), PK_NOSNAP(sbSoftGapS), PK_NOSNAP(sbSoftLinkMult), PK_NOSNAP(sbSoftTip), PK_NOSNAP(sbFitTouchU),
+                    PK_NOSNAP(sbHoldJiggle), PK_NOSNAP(breastBigR), PK_NOSNAP(wcBreastRowsBareSkin), PK_NOSNAP(wcWornShapeXfTrunk),
+
+                    PK_NOSNAP(sbSoftCarry), PK_NOSNAP(sbNipFlipGuard), PK_NOSNAP(sbSlipSize),
+
+                    PK_NOSNAP(sbRollCapSlipS), PK_NOSNAP(wcWornShapeXfVote),
+
+                    PK_NOSNAP(htDrive), PK_NOSNAP(htArgSwingHz), PK_NOSNAP(htKhaSwingHz), PK_NOSNAP(htArgSwingFall), PK_NOSNAP(htKhaSwingFall),
+                    PK_NOSNAP(htArgSwingDamp), PK_NOSNAP(htKhaSwingDamp), PK_NOSNAP(htArgSwingCarry), PK_NOSNAP(htKhaSwingCarry), PK_NOSNAP(htArgDroopHz),
+                    PK_NOSNAP(htKhaDroopHz), PK_NOSNAP(htArgDroopTip), PK_NOSNAP(htKhaDroopTip), PK_NOSNAP(htArgWeight), PK_NOSNAP(htKhaWeight),
+                    PK_NOSNAP(htArgRootDroop), PK_NOSNAP(htKhaRootDroop), PK_NOSNAP(htArgCurl), PK_NOSNAP(htKhaCurl), PK_NOSNAP(htArgAnimBias),
+                    PK_NOSNAP(htKhaAnimBias), PK_NOSNAP(htTurnCarryDps),
+
+                    PK_NOSNAP(pjAirWind), PK_NOSNAP(pjAirTail), PK_NOSNAP(pjAirMissileU), PK_NOSNAP(pjAirArrowU), PK_NOSNAP(pjAirFlameU), PK_NOSNAP(pjAirConeU),
+                    PK_NOSNAP(pjAirBlastU), PK_NOSNAP(pjAirHitU), PK_NOSNAP(pjAirFire), PK_NOSNAP(pjAirFrost), PK_NOSNAP(pjAirDragon), PK_NOSNAP(pjAirSizeBig),
+                    PK_NOSNAP(pjAirSizeSmall), PK_NOSNAP(pjAirBlastSize), PK_NOSNAP(pjAirSizeFrom), PK_NOSNAP(pjAirFlameR0), PK_NOSNAP(pjAirFlameSpreadDeg),
+                    PK_NOSNAP(pjAirBlastSpeedU), PK_NOSNAP(pjAirCatchS), PK_NOSNAP(pjAirRadial), PK_NOSNAP(pjAirHitS),
+
+                    PK_NOSNAP(pcwOthersTail),
+
+                    PK_NOSNAP(htRestMode), PK_NOSNAP(htRestAvgS),
+
+                    PK_NOSNAP(pjAirPush), PK_NOSNAP(pjAirVoice), PK_NOSNAP(pjAirOther), PK_NOSNAP(pjAirNoHarm), PK_NOSNAP(pjAirHair), PK_NOSNAP(pjAirCape),
+                    PK_NOSNAP(rigWorldTestAir),
+
+                    PK_NOSNAP(rigWorldRoomStuckSide),
+
+                    PK_NOSNAP(wcWornStepRule),
+
+                    PK_NOSNAP(wcWornCapOwn),
+
+                    PK_NOSNAP(sbStaleSkinDisk),
+
+                    PK_NOSNAP(heelFixSigned), PK_NOSNAP(heelFixScaled), PK_NOSNAP(turnMirrorLog),
+
+                    PK_NOSNAP(turnMirror),
+
+                    PK_NOSNAP(wcWornGrowShare),
+
+                    PK_NOSNAP(turnMirrorPivots), PK_NOSNAP(turnMirrorChop), PK_NOSNAP(turnMirrorLift), PK_NOSNAP(turnMirrorPelvisWc),
+
+                    PK_NOSNAP(sbCentreFollow), PK_NOSNAP(sbCentreReachS), PK_NOSNAP(sbCentreSkinU),
+
+                    PK_NOSNAP(wcButtFit), PK_NOSNAP(wcButtFitOutU),
+
+                    PK_NOSNAP(sbCentreProjS), PK_NOSNAP(sbCentreProjGain),
+
+                    PK_NOSNAP(rigWorldRoomSoftHold), PK_NOSNAP(rigWorldRoomSoftHoldU), PK_NOSNAP(rigWorldRoomSoftHoldK),
+
+                    PK_NOSNAP(wcButtDress), PK_NOSNAP(wcButtDressOutU),
+
+                    PK_NOSNAP(rigWorldRoomSoftHoldToi),
+
+                    PK_NOSNAP(rigWorldRoomEntry),
+
+                    PK_NOSNAP(htKhaRestMode),
+
+                    PK_NOSNAP(sbMassModel), PK_NOSNAP(sbMassShare), PK_NOSNAP(sbMassInertiaMult), PK_NOSNAP(sbShellBall), PK_NOSNAP(sbTieStrength),
+                    PK_NOSNAP(sbTieNipple), PK_NOSNAP(sbLeashOutS), PK_NOSNAP(sbLeashInS), PK_NOSNAP(sbLeashTanS), PK_NOSNAP(sbLeashNipS),
+                    PK_NOSNAP(sbBoxSideS), PK_NOSNAP(sbBoxUpS), PK_NOSNAP(sbBoxDownS), PK_NOSNAP(sbBoxOutS), PK_NOSNAP(sbBoxInS),
+                    PK_NOSNAP(sbBoxLight), PK_NOSNAP(sbBoxClothing), PK_NOSNAP(sbJiggleInMult), PK_NOSNAP(sbMassTurnHz), PK_NOSNAP(sbMassTurnDamping),
+                    PK_NOSNAP(sbMassTouchZeta), PK_NOSNAP(sbRealWeight), PK_NOSNAP(sbCapPinch), PK_NOSNAP(sbCapFingerN), PK_NOSNAP(sbShellFriction),
+                    PK_NOSNAP(sbWcOnMass), PK_NOSNAP(sbMassLog), PK_NOSNAP(sbMassKick), PK_NOSNAP(sbMassForceFail),
+
+                    PK_NOSNAP(sbTieBase), PK_NOSNAP(sbTieMid), PK_NOSNAP(sbTieTip), PK_NOSNAP(sbRootBuild), PK_NOSNAP(sbRootTie), PK_NOSNAP(sbRootMid), PK_NOSNAP(sbRootTouchOff), PK_NOSNAP(sbMassHzMult),
+
+                    PK_NOSNAP(sbClassic), PK_NOSNAP(sbClassicTie), PK_NOSNAP(sbClassicTieFree), PK_NOSNAP(sbClassicCoreZeta), PK_NOSNAP(sbClassicBox), PK_NOSNAP(sbClassicCaps),
+                    PK_NOSNAP(sbTieTouchSet), PK_NOSNAP(sbMassBallRScale), PK_NOSNAP(sbMassBallScale),
+
+                    PK_NOSNAP(pcwSplitLog), PK_NOSNAP(rigWorldLimbsFromPass), PK_NOSNAP(rigWorldRoomShare),
+
+                    PK_NOSNAP(equipZoneRule), PK_NOSNAP(equipVerifyEarlyS), PK_NOSNAP(handoverDelayS),
+
+                    PK_NOSNAP(wcHipFit), PK_NOSNAP(wcHipFitOutU), PK_NOSNAP(wcButtFitWorker), PK_NOSNAP(wcWornRigUnder), PK_NOSNAP(wcWornBeltBand), PK_NOSNAP(wcWornBeltBandU),
+
+                    PK_NOSNAP(rwTagB), PK_NOSNAP(rwHugVote), PK_NOSNAP(wpnTagSplit), PK_NOSNAP(wpnTagHookFrac),
+
+                    PK_NOSNAP(handoverWhileHeld), PK_NOSNAP(ripDeferFrames), PK_NOSNAP(equipMeshClass), PK_NOSNAP(equipMeshPlugMaxR),
+
+                    PK_NOSNAP(sbNipRod), PK_NOSNAP(sbNipRodJoint), PK_NOSNAP(sbNipRodCone), PK_NOSNAP(sbNipRodTau), PK_NOSNAP(sbNipRodSoft),
+
+                    PK_NOSNAP(lmDiskPreReadAll), PK_NOSNAP(sbFitGrid),
+
+                    PK_NOSNAP(sbFitWorker), PK_NOSNAP(sbFitWorkerPing),
+
+                    PK_NOSNAP(hbModel), PK_NOSNAP(hbMassKg), PK_NOSNAP(hbCoreShare), PK_NOSNAP(hbHzUp), PK_NOSNAP(hbHzDn), PK_NOSNAP(hbHzSide),
+                    PK_NOSNAP(hbHzOut), PK_NOSNAP(hbHzIn), PK_NOSNAP(hbZeta), PK_NOSNAP(hbZeta45), PK_NOSNAP(hbHzRot), PK_NOSNAP(hbZetaRot),
+                    PK_NOSNAP(hbCone), PK_NOSNAP(hbTwist), PK_NOSNAP(hbTau), PK_NOSNAP(hbRing), PK_NOSNAP(hbShapeHz), PK_NOSNAP(hbShapeZeta),
+                    PK_NOSNAP(hbShellGrav), PK_NOSNAP(hbFriction), PK_NOSNAP(hbSeat), PK_NOSNAP(hbSquash), PK_NOSNAP(hbReseatU), PK_NOSNAP(hbOwnArms),
+                    PK_NOSNAP(hbPing),
+
+                    PK_NOSNAP(hbHomeRigs),
+
+                    PK_NOSNAP(wcHipTopRule), PK_NOSNAP(wcHipBuryScale), PK_NOSNAP(hbBoneGain), PK_NOSNAP(hbPads), PK_NOSNAP(hbPadOutU), PK_NOSNAP(hbRearThigh),
+
+                    PK_NOSNAP(pcwWorkDrive), PK_NOSNAP(rigWorldRoomFloorRecastU), PK_NOSNAP(pcwWorkerCcd),
+
+                    PK_NOSNAP(rigWorldRoomWorker), PK_NOSNAP(rwPreStepLive),
+
+                    PK_NOSNAP(wcHipTagB),
+
+                    PK_NOSNAP(rigWorldRoomFloorRayProbe),
+
+                    PK_NOSNAP(pcwLean), PK_NOSNAP(pcwLeanMask),
+
+                    PK_NOSNAP(rigWorldRoomStuckPerWorld),
+
+                    PK_NOSNAP(pcwSeatLog), PK_NOSNAP(pcwSeatSpinUs), PK_NOSNAP(pcwSeatRoom),
+
+                    PK_NOSNAP(hbSpringByE), PK_NOSNAP(hbTiltGain), PK_NOSNAP(hbCarry), PK_NOSNAP(hbHzLat), PK_NOSNAP(hbHzMed), PK_NOSNAP(hbIdleCarry),
+                    PK_NOSNAP(hbBlockerPullU),
+
+                    PK_NOSNAP(hbFoldGain), PK_NOSNAP(hbGainLat), PK_NOSNAP(hbPadRule), PK_NOSNAP(hbStumbleCarry), PK_NOSNAP(hbBlockerFit), PK_NOSNAP(hbBlockerRoomU),
+
+                    PK_NOSNAP(rigWorldIdleDry), PK_NOSNAP(rigWorldLogSpread),
+
+                    PK_NOSNAP(sbOwnSkinCensus),
+
+                    PK_NOSNAP(hbUnderButtInU),
+
+                    PK_NOSNAP(sbOwnSkin), PK_NOSNAP(sbOwnSkinFollow),
+
+                    PK_NOSNAP(sbOwnSkinButt), PK_NOSNAP(hbOwnPads), PK_NOSNAP(hbOwnSoft), PK_NOSNAP(hbOwnTieSoft), PK_NOSNAP(hbOwnTieMed), PK_NOSNAP(hbOwnTieFirm),
+                    PK_NOSNAP(hbOwnRoomSoftU), PK_NOSNAP(hbOwnRoomMedU), PK_NOSNAP(hbOwnRoomFirmU), PK_NOSNAP(hbOwnShapeHzSoft), PK_NOSNAP(hbOwnShapeHzMed),
+                    PK_NOSNAP(hbOwnShapeHzFirm), PK_NOSNAP(hbOwnGain), PK_NOSNAP(hbOwnGainLat), PK_NOSNAP(hbOwnTilt), PK_NOSNAP(hbOwnHipHold), PK_NOSNAP(hbOwnTopHold),
+                    PK_NOSNAP(hbBlockerDeep), PK_NOSNAP(hbBlockerDeepMidU), PK_NOSNAP(hbBlockerDeepLowU),
+
+                    PK_NOSNAP(heelFixPaired),
+
+                    PK_NOSNAP(sbLayout),
+
+                    PK_NOSNAP(sbLayoutShells), PK_NOSNAP(sbLayoutSkinOutBase), PK_NOSNAP(sbLayoutSkinOutMid), PK_NOSNAP(sbLayoutSkinOutTip), PK_NOSNAP(sbLayoutSkinOutNip),
+                    PK_NOSNAP(sbLayoutDepthDials),
+
+                    PK_NOSNAP(rigWorldRoomBodyWins), PK_NOSNAP(rigWorldRoomBodyWinsK), PK_NOSNAP(hbRagdollCarry), PK_NOSNAP(hbOwnPadFit), PK_NOSNAP(hbOwnTurn),
+
+                    PK_NOSNAP(hbOwnNetK), PK_NOSNAP(hbOwnNetEdgeK),
+
+                    PK_NOSNAP(hbSlip), PK_NOSNAP(hbSlipPivotS), PK_NOSNAP(hbSlipCapS), PK_NOSNAP(hbSlipBandS), PK_NOSNAP(hbFirmU), PK_NOSNAP(hbOwnCore),
+                    PK_NOSNAP(hbOwnCoreGapU), PK_NOSNAP(sbButtMapV),
+
+                    PK_NOSNAP(sbOwnSkinAll), PK_NOSNAP(sbOwnSkinFollowPlayer),
+
+                    PK_NOSNAP(hbCoreCapFingerN), PK_NOSNAP(hbCoreCapPinch), PK_NOSNAP(hbCoreTouchZeta), PK_NOSNAP(hbCoreRoot), PK_NOSNAP(hbCoreRootTie), PK_NOSNAP(hbCoreBox),
+
+                    PK_NOSNAP(hbLayoutV2), PK_NOSNAP(hbOwnPlace), PK_NOSNAP(hbInner), PK_NOSNAP(hbOwnAxial), PK_NOSNAP(hbOwnLeashTanU), PK_NOSNAP(hbOwnLockRad), PK_NOSNAP(hbOwnRimHold), PK_NOSNAP(hbInnerMassShare), PK_NOSNAP(hbInnerShare), PK_NOSNAP(hbInnerTieSoft), PK_NOSNAP(hbInnerTieMed), PK_NOSNAP(hbInnerTieFirm), PK_NOSNAP(hbInnerRoomSoftU), PK_NOSNAP(hbInnerRoomMedU), PK_NOSNAP(hbInnerRoomFirmU), PK_NOSNAP(hbInnerTanU), PK_NOSNAP(hbInnerHzSoft), PK_NOSNAP(hbInnerHzMed), PK_NOSNAP(hbInnerHzFirm), PK_NOSNAP(hbInnerZeta), PK_NOSNAP(hbInnerRingK), PK_NOSNAP(hbInnerGapMul), PK_NOSNAP(hbInnerCaps), PK_NOSNAP(hbBlockerEdge), PK_NOSNAP(hbGradient), PK_NOSNAP(hbDentMaxU), PK_NOSNAP(hbDentMaxHiU), PK_NOSNAP(hbDentTopS), PK_NOSNAP(hbDentOuterS), PK_NOSNAP(hbWcFit),
+
+                    PK_NOSNAP(hbTether), PK_NOSNAP(hbTetherU), PK_NOSNAP(hbTetherLoS), PK_NOSNAP(hbTetherCheekU), PK_NOSNAP(hbWcFitTurn), PK_NOSNAP(hbWcFitTrustU),
+
+                    PK_NOSNAP(sbOwnLips), PK_NOSNAP(lipRiseMs), PK_NOSNAP(lipFallMs), PK_NOSNAP(lipMorphShare), PK_NOSNAP(lipMorphDepthU),
+
+                    PK_NOSNAP(lipCapsV2), PK_NOSNAP(lipPushV2), PK_NOSNAP(lipFwdShare), PK_NOSNAP(lipNeighbourK), PK_NOSNAP(lipApproach), PK_NOSNAP(lipApproachOpen),
+                    PK_NOSNAP(lipApproachFarU), PK_NOSNAP(lipApproachNearU), PK_NOSNAP(lipCapsFollowMorph), PK_NOSNAP(lipTalkYield), PK_NOSNAP(hbPlaceSkinU),
+
+                    PK_NOSNAP(lipCapsV3), PK_NOSNAP(lipPushV3), PK_NOSNAP(lipUpShare), PK_NOSNAP(lipDownShare), PK_NOSNAP(lipMorphHold), PK_NOSNAP(hbNeighbourShare),
+
+                    PK_NOSNAP(lipCapsV4), PK_NOSNAP(lipDirV4), PK_NOSNAP(lipShareV4), PK_NOSNAP(lipShareK), PK_NOSNAP(lipMouthSensor), PK_NOSNAP(lipPartStartU),
+                    PK_NOSNAP(lipPartFullU), PK_NOSNAP(mouthTeethAah), PK_NOSNAP(lipSensorNearU), PK_NOSNAP(hbSkinComposed), PK_NOSNAP(hbOwnRebuild),
+
+                    PK_NOSNAP(lipTouchFollow), PK_NOSNAP(lipTeethFirst), PK_NOSNAP(lipSlideDir), PK_NOSNAP(lipCornerMap),
+
+                    PK_NOSNAP(hbDeepSolve), PK_NOSNAP(hbShareSigned), PK_NOSNAP(hbRestTrace), PK_NOSNAP(hbShareTouchOnly),
+
+                    PK_NOSNAP(hsModel), PK_NOSNAP(hsNpc), PK_NOSNAP(hsPlayer), PK_NOSNAP(hsFuta), PK_NOSNAP(hsWorld), PK_NOSNAP(hsRangeU),
+                    PK_NOSNAP(hsBaseCone), PK_NOSNAP(hsBasePlaneHard), PK_NOSNAP(hsSegConeSoft), PK_NOSNAP(hsSegConeHard), PK_NOSNAP(hsTwistSoft), PK_NOSNAP(hsTwistHard),
+                    PK_NOSNAP(hsTwistTipMult), PK_NOSNAP(hsTauSoft), PK_NOSNAP(hsTauHard), PK_NOSNAP(hsHzSoft), PK_NOSNAP(hsHzHard), PK_NOSNAP(hsZetaSoft),
+                    PK_NOSNAP(hsZetaHard), PK_NOSNAP(hsGravSoft), PK_NOSNAP(hsGravHard), PK_NOSNAP(hsLinkKg), PK_NOSNAP(hsInertiaMult), PK_NOSNAP(hsScrotKg),
+                    PK_NOSNAP(hsScrotCone), PK_NOSNAP(hsScrotTwist), PK_NOSNAP(hsScrotHz), PK_NOSNAP(hsScrotGrav), PK_NOSNAP(hsTipExtU), PK_NOSNAP(hsQuality),
+                    PK_NOSNAP(hsGapU), PK_NOSNAP(hsSmpSwap), PK_NOSNAP(hsCbpcStop), PK_NOSNAP(hsTestBend), PK_NOSNAP(hsLog), PK_NOSNAP(genBendPlayerOwn),
+
+                    PK_NOSNAP(pcwWithMtp),
+
+                    PK_NOSNAP(pivCacheOwner),
+
+                    PK_NOSNAP(hsScenePerActor), PK_NOSNAP(hsOwnProof), PK_NOSNAP(hsRestMode), PK_NOSNAP(hsRestAvgS), PK_NOSNAP(hsHoldWindows), PK_NOSNAP(hsTouchYield),
+                    PK_NOSNAP(hsGapMode), PK_NOSNAP(hsPlayerGrabShield),
+
+                    PK_NOSNAP(lipCornerRide), PK_NOSNAP(lipCornerDirDeg), PK_NOSNAP(lipCornerShare), PK_NOSNAP(lipCornerPair), PK_NOSNAP(lipCornerLog),
+
+                    PK_NOSNAP(hbCleftTrace), PK_NOSNAP(hbOwnCleftHold), PK_NOSNAP(hbCleftPair),
+
+                    PK_NOSNAP(hsHardRigid), PK_NOSNAP(hsRigidAtS),
+
+                    PK_NOSNAP(hsRigidByLevel), PK_NOSNAP(hsRigidOnLvl), PK_NOSNAP(hsRigidOffLvl), PK_NOSNAP(hsRigidBaseVel), PK_NOSNAP(hsTouchReal), PK_NOSNAP(hsSoftBrake),
+                    PK_NOSNAP(hsScrotFsmp), PK_NOSNAP(hsRestBase),
+
+                    PK_NOSNAP(lipCornerAlongSkin), PK_NOSNAP(lipCornerFadePast),
+
+                    PK_NOSNAP(hbCleftOpen),
+
+                    PK_NOSNAP(rwHugRows), PK_NOSNAP(rwHugRowsFit), PK_NOSNAP(rwHugRowsDev),
+
+                    PK_NOSNAP(apiChoke),
+
+                    PK_NOSNAP(hsFsmpBlind), PK_NOSNAP(hsFsmpReswap), PK_NOSNAP(hsStateHud),
+
+                    PK_NOSNAP(lipOpenGraded), PK_NOSNAP(lipOpenHalfU), PK_NOSNAP(lipOpenFullU), PK_NOSNAP(lipCornerOShape), PK_NOSNAP(lipOUpNextU), PK_NOSNAP(lipOUpEdgeU),
+                    PK_NOSNAP(lipODnNextU), PK_NOSNAP(lipODnEdgeU), PK_NOSNAP(lipCornerFadePastU),
+
+                    PK_NOSNAP(hbSpinTrace), PK_NOSNAP(hbShellSpinDamp), PK_NOSNAP(hbSpinDampHz),
+
+                    PK_NOSNAP(apiChokePalm), PK_NOSNAP(apiChokeHud),
+
+                    PK_NOSNAP(hsTipFit), PK_NOSNAP(hsTipFitInsetU), PK_NOSNAP(hsSegHzHard), PK_NOSNAP(hsSegZetaHard), PK_NOSNAP(hsYieldBaseOnly), PK_NOSNAP(hsChainLockAim),
+                    PK_NOSNAP(hsGrab), PK_NOSNAP(hsGrabCurlDeg), PK_NOSNAP(hsGrabHz), PK_NOSNAP(hsGrabZeta), PK_NOSNAP(hsGrabStrokeU),
+
+                    PK_NOSNAP(lipOSideInU), PK_NOSNAP(lipTalkEngine), PK_NOSNAP(mouthReassert),
+
+                    PK_NOSNAP(eyeTouch), PK_NOSNAP(eyeProbe), PK_NOSNAP(eyeTouchU), PK_NOSNAP(eyeExitU), PK_NOSNAP(eyeCloseRate), PK_NOSNAP(eyeOpenRate),
+                    PK_NOSNAP(eyeOutU), PK_NOSNAP(eyeSensorR), PK_NOSNAP(eyeHalfW), PK_NOSNAP(eyeDx), PK_NOSNAP(eyeDy), PK_NOSNAP(eyeDz), PK_NOSNAP(eyeSwapLR),
+                    PK_NOSNAP(eyeLog),
+
+                    PK_NOSNAP(wcHipRide), PK_NOSNAP(wcHipRideTopW), PK_NOSNAP(wcHipRideLowW), PK_NOSNAP(wcHipTopByName),
+
+                    PK_NOSNAP(rwHugFitStyle),
+
+                    PK_NOSNAP(apiChokeOrder),
+
+                    PK_NOSNAP(mouthEnterCornerU),
+
+                    PK_NOSNAP(wcFitKeepLast),
+
+                    PK_NOSNAP(genBendPlayerFrame), PK_NOSNAP(genBendPlayerLiveLvl), PK_NOSNAP(hsTwistHold), PK_NOSNAP(hsHiggsHeldIgnore), PK_NOSNAP(hsGrabNpc), PK_NOSNAP(tuneFramePoll),
+
+                    PK_NOSNAP(planckPassengerLog), PK_NOSNAP(heelNodeLog), PK_NOSNAP(planckPickup), PK_NOSNAP(floorDrivenOnly), PK_NOSNAP(passengerHandsOff),
+
+                    PK_NOSNAP(planckSpinReset),
+
+                    PK_NOSNAP(pcwTenantDriftLog),
+
+                    PK_NOSNAP(apiChokeNotify), PK_NOSNAP(eyeMfgInstant), PK_NOSNAP(lipCornerWall),
+
+                    PK_NOSNAP(hsGrabPalmU), PK_NOSNAP(hsGrabSeatU),
+
+                    PK_NOSNAP(hsGrabFingers), PK_NOSNAP(hsGrabNode), PK_NOSNAP(hsGrabPassEarly),
+
+                    PK_NOSNAP(hsGrabNpcPull), PK_NOSNAP(hsGrabWrist), PK_NOSNAP(hsGrabSeatHiggs), PK_NOSNAP(hsGrabFingHz), PK_NOSNAP(hsGrabFingSnap), PK_NOSNAP(hsGrabSide),
+
+                    PK_NOSNAP(scanSteps),
+
+                    PK_NOSNAP(lipOwnTouch),
+
+                    PK_NOSNAP(hsGrabThumbPose), PK_NOSNAP(hsGrabThumbCurve), PK_NOSNAP(hsGrabWristTiltDeg),
+
+                    PK_NOSNAP(hsGrabWristLine), PK_NOSNAP(hsGrabPassEarlyOwn), PK_NOSNAP(hsGrabPullRamp), PK_NOSNAP(lipRec), PK_NOSNAP(mouthGate), PK_NOSNAP(mouthGateSizeU),
+
+                    PK_NOSNAP(pelvisFollow),
+
+                    PK_NOSNAP(wcBreastFit), PK_NOSNAP(wcBreastFitOutU),
+
+                    PK_NOSNAP(lipHavok), PK_NOSNAP(lipHavokWinU), PK_NOSNAP(lipHavokUpS), PK_NOSNAP(lipHavokCap), PK_NOSNAP(lipHavokHz),
+
+                    PK_NOSNAP(hsGrabFeedVel), PK_NOSNAP(hsTipFitAlong), PK_NOSNAP(hsTipFitThin), PK_NOSNAP(hsPpbSkelOnly), PK_NOSNAP(hsTipFitAsync),
+
+                    PK_NOSNAP(wcButtFitCost), PK_NOSNAP(wcButtTopSpine), PK_NOSNAP(wcHipFitCover), PK_NOSNAP(wcSkinRowCover), PK_NOSNAP(wcBreastFitAsync),
+
+                    PK_NOSNAP(wcEpFit), PK_NOSNAP(wcEpAvgU), PK_NOSNAP(wcEpTopU), PK_NOSNAP(wcEpRingGuard), PK_NOSNAP(wcBreastFitMirror),
+
+                    PK_NOSNAP(lipHavokUpU), PK_NOSNAP(lipHavokBackU), PK_NOSNAP(lipHavokBackSideU), PK_NOSNAP(lipHavokCornerInU), PK_NOSNAP(lipHavokCornerSkin),
+                    PK_NOSNAP(lipHavokCheekAvg), PK_NOSNAP(lipHavokRing), PK_NOSNAP(lipHavokInnerOnly),
+
+                    PK_NOSNAP(hsGrabGateDeg), PK_NOSNAP(hsGrabGateSlantMid), PK_NOSNAP(hsGrabGateTiltMid), PK_NOSNAP(hsGrabGateReachU), PK_NOSNAP(hsShowingCheck), PK_NOSNAP(hsTestFuta),
+
+                    PK_NOSNAP(bodyFollowThighTop), PK_NOSNAP(bodyFollowWaist),
+
+                    PK_NOSNAP(lipHavokHeldShare),
+
+                    PK_NOSNAP(hsGrabNeedOpen), PK_NOSNAP(hsTipFitFlat),
+
+                    PK_NOSNAP(hsHold), PK_NOSNAP(hsHoldButton), PK_NOSNAP(hsHoldBendDeg), PK_NOSNAP(hsHoldGameBlock), PK_NOSNAP(hsHoldHiggsOff),
+
+                    PK_NOSNAP(hsOCum), PK_NOSNAP(hsOCumLegFrac), PK_NOSNAP(hsOCumPairs), PK_NOSNAP(hsOCumWindowS), PK_NOSNAP(hsOCumTipU), PK_NOSNAP(hsOCumTrack),
+
+                    PK_NOSNAP(lipHavokShaft),
+
+                    PK_NOSNAP(hsOCumHit), PK_NOSNAP(hsOCumBumperU), PK_NOSNAP(hsOCumStop), PK_NOSNAP(hsOCumHair), PK_NOSNAP(hsOCumEyeS), PK_NOSNAP(hsOCumEyeU),
+                    PK_NOSNAP(hsOCumMouthS), PK_NOSNAP(hsOCumMouthU), PK_NOSNAP(hsOCumMouthOpen), PK_NOSNAP(hsOCumOrificeU), PK_NOSNAP(hsOCumSoft), PK_NOSNAP(hsOCumArousal),
+                    PK_NOSNAP(hsOCumEvents), PK_NOSNAP(hsOCumMarks), PK_NOSNAP(hsOCumSplash),
+
+                    PK_NOSNAP(hsHoldTravelU),
+
+                    PK_NOSNAP(hsPalmGuard),
+
+                    PK_NOSNAP(hsHoldStick), PK_NOSNAP(hsHoldStickHand), PK_NOSNAP(hsHoldStickU), PK_NOSNAP(hsHoldStickMean), PK_NOSNAP(hsHoldActGuard),
+                    PK_NOSNAP(hsOCumMouthCloseS), PK_NOSNAP(hsOCumMouthJaw), PK_NOSNAP(handRealGate), PK_NOSNAP(lipHavokRideAll),
+                    PK_NOSNAP(hsHoldSeated),
+
+                    PK_NOSNAP(pushFaceGuard), PK_NOSNAP(pushFaceAngle), PK_NOSNAP(pushFaceHeldIn), PK_NOSNAP(pushFaceFrontU),
+
+                    PK_NOSNAP(bodyFollowShoulder),
+
+                    PK_NOSNAP(pelvHavok), PK_NOSNAP(pelvHavokSet), PK_NOSNAP(pelvHavokLipOutU), PK_NOSNAP(pelvHavokEntOutU), PK_NOSNAP(pelvHavokRimOutU),
+                    PK_NOSNAP(pelvHavokAentOutU), PK_NOSNAP(pelvHavokClitU), PK_NOSNAP(pelvHavokInU), PK_NOSNAP(pelvHavokSideU), PK_NOSNAP(pelvHavokAlongU),
+                    PK_NOSNAP(pelvHavokTie), PK_NOSNAP(pelvHavokClitHz), PK_NOSNAP(pelvHavokClitZeta), PK_NOSNAP(pelvHavokHz), PK_NOSNAP(pelvHavokCap),
+                    PK_NOSNAP(pelvHavokMass), PK_NOSNAP(pelvHavokQuality), PK_NOSNAP(pelvHavokShaft), PK_NOSNAP(pelvHavokSilence), PK_NOSNAP(pelvHavokHerHands),
+                    PK_NOSNAP(pelvHavokGtRing),
+
+                    PK_NOSNAP(hsRodDrawnShape), PK_NOSNAP(hsOCumMouthFace), PK_NOSNAP(hsHoldStickAim),
+
+                    PK_NOSNAP(pcwKeepTenants), PK_NOSNAP(sbWornRefit), PK_NOSNAP(pelvHavokBindBySkin),
+
+                    PK_NOSNAP(pelvHavokHoldAtStop),
+
+                    PK_NOSNAP(ownSkinTube), PK_NOSNAP(pelvHavokNoOpeningMesh),
+
+                    PK_NOSNAP(pelvHavokHoldScope), PK_NOSNAP(hsFriction),
+
+                    PK_NOSNAP(pelvHavokHoleRide),
+
+                    PK_NOSNAP(hsGuide), PK_NOSNAP(hsGuideReachU), PK_NOSNAP(hsGuideConeDeg),
+
+                    PK_NOSNAP(pelvHavokInner), PK_NOSNAP(pelvHavokHoleFirst), PK_NOSNAP(pelvHavokInnerFit), PK_NOSNAP(pelvHavokGenitalFollow), PK_NOSNAP(pelvHavokFrontAlongSkin),
+
+                    PK_NOSNAP(pelvHavokNodesBack), PK_NOSNAP(pelvHavokFrontPush),
+
+                    PK_NOSNAP(ostrLink), PK_NOSNAP(ostrKeepU), PK_NOSNAP(sqfxLink),
+
+                    PK_NOSNAP(pelvHavokOwnSide), PK_NOSNAP(pelvHavokHoldFit), PK_NOSNAP(pelvHavokHoodOff), PK_NOSNAP(rmTagPin), PK_NOSNAP(sqfxSwipes), PK_NOSNAP(sqfxDeepHits),
+
+                    PK_NOSNAP(pelvHavokSideHeld), PK_NOSNAP(pelvHavokSideRoom),
+
+                    PK_NOSNAP(sbMassLayB),
+
+                    PK_NOSNAP(hsGuideHeld),
+
+                    PK_NOSNAP(heldOwnShape),
+
+                    PK_NOSNAP(sbFirmNipSoft),
+
+                    PK_NOSNAP(lmDiskReuse), PK_NOSNAP(hangWatchDrawn),
+
+                    PK_NOSNAP(hsGrabBaseLine), PK_NOSNAP(hsSoftPush),
+
+                    PK_NOSNAP(pelvHavokMen),
+
+                    PK_NOSNAP(lmCheckLight),
+
+                    PK_NOSNAP(scenePerActor), PK_NOSNAP(scenePlayerOwn), PK_NOSNAP(hbScene), PK_NOSNAP(genBendScene), PK_NOSNAP(sdmSceneLet),
+
+                    PK_NOSNAP(hsGuideMid), PK_NOSNAP(hsGuideInHole), PK_NOSNAP(hsGuideLine),
+
+                    PK_NOSNAP(lipHeldOwnFull), PK_NOSNAP(heldHullSize), PK_NOSNAP(heldHullLine), PK_NOSNAP(heldHullPlaneFit),
+
+                    PK_NOSNAP(hsSoftPushReach), PK_NOSNAP(hsCanalEndVeto),
+
+                    PK_NOSNAP(lipFitHer), PK_NOSNAP(lipHeldBoxHalf), PK_NOSNAP(hairRigSkipTenant),
+
+                    PK_NOSNAP(hbTouchOnce), PK_NOSNAP(bwOnWorker), PK_NOSNAP(labelMemo), PK_NOSNAP(nodeMemo), PK_NOSNAP(perfSmall), PK_NOSNAP(roomAskOnce),
+
+                    PK_NOSNAP(perfSmall2), PK_NOSNAP(crNearFirst), PK_NOSNAP(wcOnDemand), PK_NOSNAP(pcwSeatMove), PK_NOSNAP(bodyFarStop),
+
+                    PK_NOSNAP(hsWallFirm), PK_NOSNAP(hsGuideByLine),
+
+                    PK_NOSNAP(lipFingerRound), PK_NOSNAP(lipNoKick), PK_NOSNAP(lipRealPartner), PK_NOSNAP(mouthFitHer),
+
+                    PK_NOSNAP(orfSkinTol), PK_NOSNAP(sbSideByUv), PK_NOSNAP(lipHeadPad), PK_NOSNAP(lipHeadUv), PK_NOSNAP(skinStoreFix),
+
+                    PK_NOSNAP(diskReadWorker), PK_NOSNAP(diskHeadWorker), PK_NOSNAP(diskMeasureWorker),
+
+                    PK_NOSNAP(apiPlainNames), PK_NOSNAP(apiLiveSurface), PK_NOSNAP(apiHisShaft), PK_NOSNAP(apiNippleU), PK_NOSNAP(apiOpenSize), PK_NOSNAP(apiPartNow), PK_NOSNAP(genBendMastHold),
+                    PK_NOSNAP(apiEyeEvent), PK_NOSNAP(apiDepthNames), PK_NOSNAP(apiSayHud),
+
+                    PK_NOSNAP(apiShaftEvents), PK_NOSNAP(hsOCumBook),
+
+                    PK_NOSNAP(hsPassFive), PK_NOSNAP(hsPassDeep), PK_NOSNAP(hsRodKg),
+
+                    PK_NOSNAP(lipHeadLe), PK_NOSNAP(headLeFile),
+
+                    PK_NOSNAP(pcwCheck), PK_NOSNAP(pcwCheckBreak),
+
+                    PK_NOSNAP(rwPostStepLive), PK_NOSNAP(rigWorldTestPost),
+
+                    PK_NOSNAP(hsFurnSolid),
+
+                    PK_NOSNAP(heelFixDown),
+
+                    PK_NOSNAP(eyeShut),
+
+                    PK_NOSNAP(apiFluidSource),
+
+                    PK_NOSNAP(ppbCheck), PK_NOSNAP(ppbCheckBreak),
+
+                    PK_NOSNAP(apiWord), PK_NOSNAP(apiWordFirmX), PK_NOSNAP(apiWordGentleS), PK_NOSNAP(apiWordHeadU), PK_NOSNAP(apiWordChestU), PK_NOSNAP(apiWordTrunkU),
+                    PK_NOSNAP(apiWordOpeningU), PK_NOSNAP(apiWordBreastU), PK_NOSNAP(apiWordButtU), PK_NOSNAP(apiWordThighU), PK_NOSNAP(apiWordUpperArmU), PK_NOSNAP(apiWordCalfU),
+                    PK_NOSNAP(apiWordForearmU), PK_NOSNAP(apiWordFootU), PK_NOSNAP(apiWordHandU), PK_NOSNAP(apiWordJumpU),
+
+                    PK_NOSNAP(hsRigidOffS),
+
+                    PK_NOSNAP(htWeatherWind), PK_NOSNAP(htWindLeanDeg), PK_NOSNAP(htWindScale), PK_NOSNAP(htWindSeat), PK_NOSNAP(htWindSmoothS), PK_NOSNAP(htWindTurnDeg),
+                    PK_NOSNAP(htWater), PK_NOSNAP(htWaterFloat), PK_NOSNAP(htWaterDrag), PK_NOSNAP(htWaterDrag2), PK_NOSNAP(htWaterBandU), PK_NOSNAP(htWaterCurrent),
+                    PK_NOSNAP(htWaterGate), PK_NOSNAP(htWaterHold), PK_NOSNAP(htWaterAirCut),
+
+                    PK_NOSNAP(mouthGateMany), PK_NOSNAP(mouthGateRadiusU),
+
+                    PK_NOSNAP(apiWordHeadFirmU), PK_NOSNAP(apiWordChestFirmU), PK_NOSNAP(apiWordTrunkFirmU), PK_NOSNAP(apiWordOpeningFirmU), PK_NOSNAP(apiWordBreastFirmU),
+                    PK_NOSNAP(apiWordButtFirmU), PK_NOSNAP(apiWordThighFirmU), PK_NOSNAP(apiWordUpperArmFirmU), PK_NOSNAP(apiWordCalfFirmU), PK_NOSNAP(apiWordForearmFirmU),
+                    PK_NOSNAP(apiWordFootFirmU), PK_NOSNAP(apiWordHandFirmU), PK_NOSNAP(apiWordEyeU), PK_NOSNAP(apiWordRunCarry), PK_NOSNAP(apiWordTapGentle), PK_NOSNAP(apiWordSwing),
+                    PK_NOSNAP(apiWordSwingU), PK_NOSNAP(apiWordSwingFirmU), PK_NOSNAP(apiWordDentFirmU), PK_NOSNAP(apiWordPushFirm), PK_NOSNAP(apiWordFurniture),
+                    PK_NOSNAP(apiMouthByStage), PK_NOSNAP(apiRawGrace), PK_NOSNAP(apiGrabHeldNode), PK_NOSNAP(equipUndressMark),
+
+                    PK_NOSNAP(apiStrokes), PK_NOSNAP(apiStrokeSliceS),
+
+                    PK_NOSNAP(gtPieces),
+
+                    PK_NOSNAP(hpGenRestFromFile), PK_NOSNAP(htWaterFloatAlive),
+
+                    PK_NOSNAP(htWaterLift), PK_NOSNAP(sqfxWindowS),
                     // 2026-07-09 NPC FINGER TEST v2 (NpcFingerTest.cpp) — read live per frame,
                     // excluded from the capsule change-watch.
                     PK_NOSNAP(npcFingerEnable), PK_NOSNAP(npcFingerCount), PK_NOSNAP(npcFingerR), PK_NOSNAP(npcFingerOwnBody), PK_NOSNAP(npcFingerFollow),
@@ -173,7 +612,8 @@ namespace ObjectHold {
                     PK_NOSNAP(lmNoseU), PK_NOSNAP(lmNoseV), PK_NOSNAP(lmChinU), PK_NOSNAP(lmChinV),
                     PK(lmButtFit), PK_NOSNAP(lmButtOutU), PK_NOSNAP(lmButtPosGain),
                     PK_NOSNAP(lmButtNeutX), PK_NOSNAP(lmButtNeutY), PK_NOSNAP(lmButtNeutZ),
-                    // NEUTRAL SHAPE (Lydia) — 21 floats, live so it can be re-captured
+                    PK_NOSNAP(lmLegacyButtNeutX), PK_NOSNAP(lmLegacyButtNeutY), PK_NOSNAP(lmLegacyButtNeutZ),
+
                     PK_NOSNAP(lmNeutNipX),   PK_NOSNAP(lmNeutNipY),   PK_NOSNAP(lmNeutNipZ),
                     PK_NOSNAP(lmNeutBrUpX),  PK_NOSNAP(lmNeutBrUpY),  PK_NOSNAP(lmNeutBrUpZ),
                     PK_NOSNAP(lmNeutBrDnX),  PK_NOSNAP(lmNeutBrDnY),  PK_NOSNAP(lmNeutBrDnZ),
@@ -181,14 +621,31 @@ namespace ObjectHold {
                     PK_NOSNAP(lmNeutBellyX), PK_NOSNAP(lmNeutBellyY), PK_NOSNAP(lmNeutBellyZ),
                     PK_NOSNAP(lmNeutWaistX), PK_NOSNAP(lmNeutWaistY), PK_NOSNAP(lmNeutWaistZ),
                     PK_NOSNAP(lmNeutButtX),  PK_NOSNAP(lmNeutButtY),  PK_NOSNAP(lmNeutButtZ),
+
+                    PK_NOSNAP(lmLegacyNeutNipX),   PK_NOSNAP(lmLegacyNeutNipY),   PK_NOSNAP(lmLegacyNeutNipZ),
+                    PK_NOSNAP(lmLegacyNeutBrUpX),  PK_NOSNAP(lmLegacyNeutBrUpY),  PK_NOSNAP(lmLegacyNeutBrUpZ),
+                    PK_NOSNAP(lmLegacyNeutBrDnX),  PK_NOSNAP(lmLegacyNeutBrDnY),  PK_NOSNAP(lmLegacyNeutBrDnZ),
+                    PK_NOSNAP(lmLegacyNeutChestX), PK_NOSNAP(lmLegacyNeutChestY), PK_NOSNAP(lmLegacyNeutChestZ),
+                    PK_NOSNAP(lmLegacyNeutBellyX), PK_NOSNAP(lmLegacyNeutBellyY), PK_NOSNAP(lmLegacyNeutBellyZ),
+                    PK_NOSNAP(lmLegacyNeutWaistX), PK_NOSNAP(lmLegacyNeutWaistY), PK_NOSNAP(lmLegacyNeutWaistZ),
+                    PK_NOSNAP(lmLegacyNeutButtX),  PK_NOSNAP(lmLegacyNeutButtY),  PK_NOSNAP(lmLegacyNeutButtZ),
+                    PK_NOSNAP(lmDecoyNipX),   PK_NOSNAP(lmDecoyNipY),   PK_NOSNAP(lmDecoyNipZ),
+                    PK_NOSNAP(lmDecoyChestX), PK_NOSNAP(lmDecoyChestY), PK_NOSNAP(lmDecoyChestZ),
+                    PK_NOSNAP(lmDecoyButtX),  PK_NOSNAP(lmDecoyButtY),  PK_NOSNAP(lmDecoyButtZ),
                     // UV ReShape — master switch, ring gains, breast model
-                    PK(lmReShape),
+                    PK(lmReShape), PK_NOSNAP(lmMeshSkinFirst), PK_NOSNAP(lmKeepLastGood),
                     PK(lmGainMChest), PK(lmGainMBelly), PK(lmGainMWaist),
                     PK(lmGainMButt), PK(lmGainMThigh), PK(lmGainMArm),
                     PK_NOSNAP(lmGainChest), PK_NOSNAP(lmGainBelly), PK_NOSNAP(lmGainWaist),
                     PK_NOSNAP(lmGainButt),  PK_NOSNAP(lmClampLo),   PK_NOSNAP(lmClampHi),
                     PK_NOSNAP(lmGainThigh), PK_NOSNAP(lmGainArm),
+                    PK(lmStrengthChest), PK(lmStrengthBelly), PK(lmStrengthWaist),
+                    PK(lmStrengthButt),  PK(lmStrengthThigh), PK(lmStrengthArm),
                     PK_NOSNAP(lmNeutLegChord), PK_NOSNAP(lmNeutArmChord),
+
+                    PK(lmLegacyStrengthChest), PK(lmLegacyStrengthBelly), PK(lmLegacyStrengthWaist),
+                    PK(lmLegacyStrengthButt),  PK(lmLegacyStrengthThigh), PK(lmLegacyStrengthArm),
+                    PK_NOSNAP(lmLegacyNeutLegChord), PK_NOSNAP(lmLegacyNeutArmChord),
                     // MALE NEUTRAL SHAPE (2026-08-21) — 14 floats, live like the female set
                     PK_NOSNAP(lmNeutMChestX), PK_NOSNAP(lmNeutMChestY), PK_NOSNAP(lmNeutMChestZ),
                     PK_NOSNAP(lmNeutMBellyX), PK_NOSNAP(lmNeutMBellyY), PK_NOSNAP(lmNeutMBellyZ),
@@ -196,6 +653,9 @@ namespace ObjectHold {
                     PK_NOSNAP(lmNeutMButtX),  PK_NOSNAP(lmNeutMButtY),  PK_NOSNAP(lmNeutMButtZ),
                     PK_NOSNAP(lmNeutMLegChord), PK_NOSNAP(lmNeutMArmChord),
                     PK_NOSNAP(lmNeutNoseChin), PK_NOSNAP(lmGainHead),
+
+                    PK(lmHeadMethod), PK_NOSNAP(lmNeutEyeSpacing), PK_NOSNAP(lmGainHeadEye),
+                    PK_NOSNAP(lmNeutHeadBoundR), PK_NOSNAP(lmGainHeadSkull), PK(lmHeadNodeScale),
                     // ReTouch ghost zones + mouth touch
                     PK_NOSNAP(ghostZones), PK_NOSNAP(ghostViz), PK_NOSNAP(ghostRangeU),
                     PK_NOSNAP(ghostBreastPadU), PK_NOSNAP(ghostButtPadU),
@@ -236,11 +696,27 @@ namespace ObjectHold {
                     PK_NOSNAP(pushStepBarRagSpine1), PK_NOSNAP(pushStepBarRagSpine2),
                     PK_NOSNAP(pushStepBarRagNeck), PK_NOSNAP(pushStepBarRagHead),
                     PK_NOSNAP(pushStepEquipSettleS), PK_NOSNAP(pushStepPressEventU), PK_NOSNAP(pushStepPressEventGapS), PK_NOSNAP(pushStepWalkReCapS), PK_NOSNAP(pushStepOffWalkAdd), PK_NOSNAP(pushStepDirTrack), PK_NOSNAP(pushStepDirTrackDeg), PK_NOSNAP(pushStepDirTrackMinU), PK_NOSNAP(pushStepNoDistCap), PK_NOSNAP(pushStepRagEscalate), PK_NOSNAP(pushStepRagEscalateMinS), PK_NOSNAP(pushStepWalkOffCom), PK_NOSNAP(pushStepWalkOffSpine0), PK_NOSNAP(pushStepWalkOffSpine1), PK_NOSNAP(pushStepWalkOffSpine2), PK_NOSNAP(pushStepWalkOffNeck), PK_NOSNAP(pushStepWalkOffHead), PK_NOSNAP(pushStepStopFrac), PK_NOSNAP(pushStepStopMinU), PK_NOSNAP(pushStepStopMaxA), PK_NOSNAP(pushStepLiftSymU), PK_NOSNAP(pushStepLiftRiseU), PK_NOSNAP(pushStepLiftRestSpreadU), PK_NOSNAP(pushStepLiftZoneRule), PK_NOSNAP(pushStepLiftThighSplit), PK_NOSNAP(pushStepLiftRiseFromContact), PK_NOSNAP(pushStepLiftEngineAttr), PK_NOSNAP(pushStepLiftThighMask), PK_NOSNAP(pushStepLiftOneLegU), PK_NOSNAP(pushStepLiftWalkVerdict), PK_NOSNAP(pushStepLiftWalkFrames), PK_NOSNAP(pushStepLiftGroundU), PK_NOSNAP(pushStepLiftGroundS), PK_NOSNAP(pushStepLiftSitGuard), PK_NOSNAP(pushStepFurnSitState), PK_NOSNAP(pushStepFurnLean), PK_NOSNAP(pushStepLiftComU),
-                    PK_NOSNAP(pushStepLiftGroundMaxS), PK_NOSNAP(pushStepCombatGate), PK_NOSNAP(pushStepKillMoveGate), PK_NOSNAP(mouthProbe), PK_NOSNAP(mouthProbeOffXU), PK_NOSNAP(mouthProbeOffZU), PK_NOSNAP(mouthProbeOutU), PK_NOSNAP(mouthProbeHalfWU), PK_NOSNAP(mouthProbeR), PK_NOSNAP(mouthProbeSource), PK_NOSNAP(mouthProbeLeverU), PK_NOSNAP(mouthKissLips), PK_NOSNAP(mouthKissLipU), PK_NOSNAP(mouthKissExitU), PK_NOSNAP(mouthProbeLog), PK_NOSNAP(furnProbe), PK_NOSNAP(outfitGuard), PK_NOSNAP(brace), PK_NOSNAP(braceNearU), PK_NOSNAP(braceHoldS), PK_NOSNAP(reDrive), PK_NOSNAP(reDriveCom), PK_NOSNAP(reDriveSpine0), PK_NOSNAP(reDriveSpine1), PK_NOSNAP(reDriveSpine2), PK_NOSNAP(reDriveNeck), PK_NOSNAP(reDriveHead), PK_NOSNAP(reDriveUpperArmR), PK_NOSNAP(reDriveForearmR), PK_NOSNAP(reDriveHandR), PK_NOSNAP(reDriveUpperArmL), PK_NOSNAP(reDriveForearmL), PK_NOSNAP(reDriveHandL), PK_NOSNAP(reDriveThighR), PK_NOSNAP(reDriveCalfR), PK_NOSNAP(reDriveFootR), PK_NOSNAP(reDriveThighL), PK_NOSNAP(reDriveCalfL), PK_NOSNAP(reDriveFootL), PK_NOSNAP(divProbe), PK_NOSNAP(divProbeEveryN), PK_NOSNAP(divProbeGapU), PK_NOSNAP(divProbeAlpha), PK_NOSNAP(divProbeHoldN), PK_NOSNAP(divProbePlayerU), PK_NOSNAP(divProbeReportS), PK_NOSNAP(sceneMode), PK_NOSNAP(bumperSceneOff), PK_NOSNAP(bumperSceneExcite), PK_NOSNAP(planckLoosenOurs), PK_NOSNAP(planckLoosenGlobal), PK_NOSNAP(planckGainHier), PK_NOSNAP(planckGainVel), PK_NOSNAP(planckGainPos), PK_NOSNAP(armProbe), PK_NOSNAP(legProbe), PK_NOSNAP(driveDamping), PK_NOSNAP(forceKeyframe), PK_NOSNAP(touchProbeHud), PK_NOSNAP(touchProbeHudU),
+                    PK_NOSNAP(pushStepLiftGroundMaxS), PK_NOSNAP(pushStepLiftTeleportU), PK_NOSNAP(pushStepLiftTeleportS), PK_NOSNAP(pushStepLiftRunGate), PK_NOSNAP(pushStepLiftRunOnN), PK_NOSNAP(pushStepLiftRunOffN), PK_NOSNAP(pushStepCombatGate), PK_NOSNAP(pushStepKillMoveGate), PK_NOSNAP(mouthProbe), PK_NOSNAP(mouthProbeOffXU), PK_NOSNAP(mouthProbeOffZU), PK_NOSNAP(mouthProbeOutU), PK_NOSNAP(mouthProbeHalfWU), PK_NOSNAP(mouthProbeR), PK_NOSNAP(mouthProbeSource), PK_NOSNAP(mouthProbeLeverU), PK_NOSNAP(mouthKissLips), PK_NOSNAP(mouthKissLipU), PK_NOSNAP(mouthKissExitU), PK_NOSNAP(mouthProbeLog), PK_NOSNAP(furnProbe), PK_NOSNAP(outfitGuard), PK_NOSNAP(brace), PK_NOSNAP(braceNearU), PK_NOSNAP(braceHoldS), PK_NOSNAP(uprightGuard), PK_NOSNAP(uprightGraceS), PK_NOSNAP(uprightRateRad), PK_NOSNAP(uprightMinRad), PK_NOSNAP(followRagGuard), PK_NOSNAP(followRagGraceS), PK_NOSNAP(poseSmooth), PK_NOSNAP(poseSpikeDeg), PK_NOSNAP(poseSpikeU), PK_NOSNAP(poseSmoothMs), PK_NOSNAP(poseSpikeLog), PK_NOSNAP(poseSpikeKinkU), PK_NOSNAP(poseSpikeRangeU), PK_NOSNAP(legSet), PK_NOSNAP(legSetThighMult), PK_NOSNAP(legSetCalfMult), PK_NOSNAP(legSetThighBaseU), PK_NOSNAP(legSetCalfBaseU), PK_NOSNAP(legSetThighReach), PK_NOSNAP(legSetCalfToSole), PK_NOSNAP(legSetAnkleU), PK_NOSNAP(legSetShape), PK_NOSNAP(legSetBuildsPerFrame), PK_NOSNAP(legSetLog), PK_NOSNAP(wcBody), PK_NOSNAP(wcBodyBuildsPerFrame), PK_NOSNAP(wcBodyLog), PK_NOSNAP(wcBodyScale), PK_NOSNAP(wcBodyKeepOffset), PK_NOSNAP(wcBuildingEarly), PK_NOSNAP(wcHeadThird), PK_NOSNAP(wcChestProudU), PK_NOSNAP(wcChestRide), PK_NOSNAP(wcNeck), PK_NOSNAP(wcWorn), PK_NOSNAP(wcWornReachU), PK_NOSNAP(rigWorld),PK_NOSNAP(rigWorldLog), PK_NOSNAP(rigWorldBuildsPerFrame), PK_NOSNAP(rigWorldFloor), PK_NOSNAP(rigWorldPlayerSet), PK_NOSNAP(rigWorldArms), PK_NOSNAP(rigWorldHead), PK_NOSNAP(rigWorldLegs), PK_NOSNAP(rigWorldLimbPose), PK_NOSNAP(rigWorldBreast),PK_NOSNAP(rigWorldTest), PK_NOSNAP(rigWorldTestHands), PK_NOSNAP(rigWorldTestStrands), PK_NOSNAP(rigWorldTestLinks), PK_NOSNAP(rigWorldTestMassKg), PK_NOSNAP(rigWorldTestFreeze), PK_NOSNAP(rigWorldTestBody), PK_NOSNAP(rigWorldPlaceAtRest), PK_NOSNAP(rigWorldJumpU), PK_NOSNAP(rigWorldJumpPlayerU), PK_NOSNAP(rigWorldFloorDown), PK_NOSNAP(rigWorldFloorDeep), PK_NOSNAP(rigWorldFloorUnderHer), PK_NOSNAP(rigWorldFloorFromLimbs), PK_NOSNAP(pcwDealByCost), PK_NOSNAP(pcwOthers), PK_NOSNAP(rigWorldRoomProbe), PK_NOSNAP(rigWorldRoomProbeRangeU), PK_NOSNAP(rigWorldRoomFacts), PK_NOSNAP(rigWorldRoomPin), PK_NOSNAP(rigWorldRoomSelfTest), PK_NOSNAP(rigWorldRoomQuality), PK_NOSNAP(rigWorldRoom), PK_NOSNAP(rigWorldRoomFloor), PK_NOSNAP(rigWorldRoomReachU), PK_NOSNAP(rigWorldRoomDoorHold), PK_NOSNAP(rigWorldRoomPlainProbe), PK_NOSNAP(rigWorldRoomFloorGround), PK_NOSNAP(rigWorldRoomOneWay), PK_NOSNAP(rigWorldRoomStuck), PK_NOSNAP(rigWorldRoomStuckU), PK_NOSNAP(rigWorldRoomSphere), PK_NOSNAP(rigWorldRoomStuckBorn), PK_NOSNAP(rigWorldLandProbe), PK_NOSNAP(rigWorldLandPin), PK_NOSNAP(rigWorldFreeOwn), PK_NOSNAP(rigWorldTenantUnpin), PK_NOSNAP(rigWorldLand), PK_NOSNAP(rigWorldLandUnder), PK_NOSNAP(rigWorldRoomMoveProbe), PK_NOSNAP(rigWorldRoomMove), PK_NOSNAP(rigWorldPlayerBody), PK_NOSNAP(pcwCreatures), PK_NOSNAP(sheathFit), PK_NOSNAP(wpnPhys), PK_NOSNAP(wpnHz), PK_NOSNAP(wpnDamping), PK_NOSNAP(wpnConeDeg), PK_NOSNAP(wpnTwistDeg), PK_NOSNAP(wpnMassSword), PK_NOSNAP(wpnMassDagger), PK_NOSNAP(wpnMassAxe), PK_NOSNAP(wpnMassMace), PK_NOSNAP(wpnMassScb), PK_NOSNAP(wpnHiltR), PK_NOSNAP(wpnOwnLegs), PK_NOSNAP(wpnSleepCbpc), PK_NOSNAP(wpnSleepU), PK_NOSNAP(wpnWakeU), PK_NOSNAP(wpnBoundRSword), PK_NOSNAP(wpnBoundRDagger), PK_NOSNAP(wpnBoundRAxe), PK_NOSNAP(wpnBoundRMace), PK_NOSNAP(rigWorldTestFloorLiftU), PK_NOSNAP(pcwOverlapLog), PK_NOSNAP(pcwOne), PK_NOSNAP(holdGuard), PK_NOSNAP(higgsTagFix), PK_NOSNAP(higgsTagRestS), PK_NOSNAP(higgsTagRestU), PK_NOSNAP(higgsTagWhileHeld), PK_NOSNAP(reDrive), PK_NOSNAP(reDriveCom), PK_NOSNAP(reDriveSpine0), PK_NOSNAP(reDriveSpine1), PK_NOSNAP(reDriveSpine2), PK_NOSNAP(reDriveNeck), PK_NOSNAP(reDriveHead), PK_NOSNAP(reDriveUpperArmR), PK_NOSNAP(reDriveForearmR), PK_NOSNAP(reDriveHandR), PK_NOSNAP(reDriveUpperArmL), PK_NOSNAP(reDriveForearmL), PK_NOSNAP(reDriveHandL), PK_NOSNAP(reDriveThighR), PK_NOSNAP(reDriveCalfR), PK_NOSNAP(reDriveFootR), PK_NOSNAP(reDriveThighL), PK_NOSNAP(reDriveCalfL), PK_NOSNAP(reDriveFootL), PK_NOSNAP(divProbe), PK_NOSNAP(divProbeEveryN), PK_NOSNAP(divProbeGapU), PK_NOSNAP(divProbeAlpha), PK_NOSNAP(divProbeHoldN), PK_NOSNAP(divProbePlayerU), PK_NOSNAP(divProbeReportS), PK_NOSNAP(sceneMode), PK_NOSNAP(bumperSceneOff), PK_NOSNAP(bumperSceneExcite), PK_NOSNAP(planckLoosenOurs), PK_NOSNAP(planckLoosenGlobal), PK_NOSNAP(planckGainHier), PK_NOSNAP(planckGainVel), PK_NOSNAP(planckGainPos), PK_NOSNAP(armProbe), PK_NOSNAP(legProbe), PK_NOSNAP(driveDamping), PK_NOSNAP(forceKeyframe), PK_NOSNAP(touchProbeHud), PK_NOSNAP(touchProbeHudU),
+                     PK_NOSNAP(pcwOthersSoft),
+                     PK_NOSNAP(rigWorldOffsetBlendS),
+                     PK_NOSNAP(hopLog), PK_NOSNAP(hopLogU),
+                     PK_NOSNAP(hopSnapU),
+                     PK_NOSNAP(rigWorldFarPark),
+                     PK_NOSNAP(pcwBreastGame), PK_NOSNAP(pushStepLiftProbe),
+                     PK_NOSNAP(wpnBack), PK_NOSNAP(wpnHeld),
+                     PK_NOSNAP(wcWornAsync), PK_NOSNAP(wcWornReuse),
+                     PK_NOSNAP(wcNeckPart),
+                     PK_NOSNAP(wcWornSkin), PK_NOSNAP(wcWornSinkW), PK_NOSNAP(higgsMinPhysFps),
+                     PK_NOSNAP(spineWatch), PK_NOSNAP(spineWatchHz), PK_NOSNAP(spineWatchS), PK_NOSNAP(spineWatchRangeU),
+                     PK_NOSNAP(physSteps), PK_NOSNAP(physStepsOneAboveFps), PK_NOSNAP(physStepsCountFrames),
+                     PK_NOSNAP(calibFurnSitState), PK_NOSNAP(pushIdleBreak), PK_NOSNAP(pushIdleBreakDrawn), PK_NOSNAP(pivLatchCheck), PK_NOSNAP(pivLatchTolPct), PK_NOSNAP(pivLatchClean), PK_NOSNAP(pivLatchCleanTol), PK_NOSNAP(wcWornF6), PK_NOSNAP(wcWornGrooveU), PK_NOSNAP(privateShapes), PK_NOSNAP(cloneScaleFix), PK_NOSNAP(shapeCensus),
+                     PK_NOSNAP(physStepsThreeBelowFps),
+                     PK_NOSNAP(pjAir), PK_NOSNAP(pjAirLog), PK_NOSNAP(wcWornPlate),
+                     PK_NOSNAP(dressGate), PK_NOSNAP(dressGateDropU), PK_NOSNAP(dressGateDropLegacyU), PK_NOSNAP(dressGateTouch),
                     PK_NOSNAP(lmBrAYc), PK_NOSNAP(lmBrAYm), PK_NOSNAP(lmBrBYc), PK_NOSNAP(lmBrBYm),
                     PK_NOSNAP(lmBrAZc), PK_NOSNAP(lmBrAZm), PK_NOSNAP(lmBrBZc), PK_NOSNAP(lmBrBZm),
                     PK_NOSNAP(lmBrRc),  PK_NOSNAP(lmBrRm),  PK_NOSNAP(lmBrAX),
-                    PK_NOSNAP(lmBrHK), PK_NOSNAP(lmBrMidZ0), PK_NOSNAP(lmBrCupSat),
+                    PK_NOSNAP(lmBrHK), PK_NOSNAP(lmBrMidZ0), PK_NOSNAP(lmBrCupSat), PK_NOSNAP(lmLegacyBrCupSat),
                     PK_NOSNAP(lmBrSagLo), PK_NOSNAP(lmBrSagHi),
                     PK_NOSNAP(lmBrLatK), PK_NOSNAP(lmBrLatX), PK_NOSNAP(lmBrLatY0),
                     PK_NOSNAP(tipProbeX), PK_NOSNAP(tipProbeY), PK_NOSNAP(tipProbeZ),
@@ -266,13 +742,16 @@ namespace ObjectHold {
                     PK_NOSNAP(handBoxIdxHalfW), PK_NOSNAP(handBoxIdxHalfT),
                     PK_NOSNAP(handBoxSlabHalfT), PK_NOSNAP(handBoxPad), PK_NOSNAP(handBoxSubLayer),
                     PK_NOSNAP(handBoxMaxVel), PK_NOSNAP(handBoxLeashU), PK_NOSNAP(handBoxRebuildFrac), PK_NOSNAP(handBoxBeast), PK_NOSNAP(handBoxDump),
-                    // 2026-07-10 per-box LIVE DIALS (HandBox.cpp) — read live per frame, PK_NOSNAP.
+
+                    PK_NOSNAP(handBoxAwayGate), PK_NOSNAP(handBoxAwayU), PK_NOSNAP(handBoxHiggsWandU),
+                    PK_NOSNAP(hangWatch),
+
                     PK_NOSNAP(handBoxPlateOffX), PK_NOSNAP(handBoxPlateOffY), PK_NOSNAP(handBoxPlateOffZ),
                     PK_NOSNAP(handBoxPlateHalfW), PK_NOSNAP(handBoxPlateHalfT),
                     PK_NOSNAP(handBoxIdxOffX), PK_NOSNAP(handBoxIdxOffY), PK_NOSNAP(handBoxIdxOffZ),
                     PK_NOSNAP(handBoxIdxTiltDeg), PK_NOSNAP(handBoxIdxTiltAxis), PK_NOSNAP(handBoxDumpNow),
-                };   // 318 base + 5 (2026-07-10: plate-tilt2 x2 + higgsSlabAllowGrow + jtrackNow + handBoxSlabLenFrac)
-                     // + 3 (2026-07-10: poseConform trio) = 326 keys; 276 snapshotted (unchanged set)
+                };
+
                 x.byName.reserve(1024);
                 x.snapFields.reserve(896);   // wave-2b: 276 snapped scalars + 496 child floats = 772
                 for (const auto& k : kScalars) {
@@ -292,10 +771,10 @@ namespace ObjectHold {
                 const ChildArray kArrays[] = {
                     { "capSpine0C", g_tune.spine0C, 12 },   // 2026-08-22: 10 -> 12; C12 = WAISTLINE probe — STRIP BEFORE SHIP
                     { "capSpine1C", g_tune.spine1C, 13 },   // 2026-08-22: 12 -> 13; C13 = BELLY probe — STRIP BEFORE SHIP
-                    { "capSpine2C", g_tune.spine2C, 24 },   // 2026-07-16: 14 -> 16 (+Argonian ridge); 2026-08-22: 20 -> 24; C24 = CHEST probe — STRIP BEFORE SHIP
+                    { "capSpine2C", g_tune.spine2C, 27 },
                     { "capHeadC",   g_tune.headC,   34 },   // 2026-07-19: 16 -> 22 (horn/antler seeds; C15/C16 = Khajiit ears on beast heads); 2026-08-22: 24 -> 34 (spares only, no probe)
-                    { "capNeckC",   g_tune.neckC,    1 },   // 2026-08-22 C1 = "front neck" (choking target)
-                    { "capComC",    g_tune.comC,    37 },   // 2026-08-22: 34 -> 37; C37 = BUTTCHEEK-R probe — STRIP BEFORE SHIP
+                    { "capNeckC",   g_tune.neckC,    4 },
+                    { "capComC",    g_tune.comC,    43 },
                 };
                 static const char* kSuf[8] = { "Enable", "AX", "AY", "AZ", "BX", "BY", "BZ", "R" };
                 char buf[40];
@@ -321,6 +800,171 @@ namespace ObjectHold {
 
     }   // anonymous namespace
 
+    namespace {
+        struct Held { const char* key; float* p; float value; float back; };
+        constexpr int         kMaxHeld = 24;
+        Held                  g_held[kMaxHeld];
+        int                   g_heldN = 0;
+        std::mutex            g_heldMx;
+        std::atomic<bool>     g_heldAny{ false };
+        std::atomic<unsigned> g_parseCount{ 0 };
+        bool HeldKeepsFileValue(float* a_p, float a_val) {
+            std::scoped_lock lk(g_heldMx);
+            for (int i = 0; i < g_heldN; ++i)
+                if (g_held[i].p == a_p) { g_held[i].back = a_val; return true; }
+            return false;
+        }
+
+        std::mutex          g_fileSetMx;
+        std::vector<float*> g_fileSet;
+        void FileSetsPublish(std::vector<float*>& a_set) {
+            std::sort(a_set.begin(), a_set.end());
+            a_set.erase(std::unique(a_set.begin(), a_set.end()), a_set.end());
+            std::scoped_lock lk(g_fileSetMx);
+            g_fileSet.swap(a_set);
+        }
+        bool FileSets(float* a_p) {
+            std::scoped_lock lk(g_fileSetMx);
+            return std::binary_search(g_fileSet.begin(), g_fileSet.end(), a_p);
+        }
+
+        struct UserKey { float* p; const char* key; float under; float compiled; bool line; };
+        std::vector<UserKey>& UserKeys() {
+            static std::vector<UserKey> s_k = [] {
+                std::vector<UserKey>  v;
+                static const GrabTune kDef{};
+                const TuneIndex&      idx = Index();
+                for (int f = 0; f < UserRule::kFlat; ++f) {
+                    const auto& t = UserRule::T(f);
+                    if (!t.key || t.in != UserRule::In::kMain) continue;
+                    const auto it = idx.byName.find(t.key);
+                    if (it == idx.byName.end() || std::find(idx.snapFields.begin(), idx.snapFields.end(), it->second) != idx.snapFields.end()) {
+                        logger::info("PPB SETTINGS: {} does nothing in this build: PPB has no {}key '{}'", UserRule::R(f).name, it == idx.byName.end() ? "" : "live ", t.key);
+                        continue;
+                    }
+                    const float c = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(&kDef) + (reinterpret_cast<const char*>(it->second) - reinterpret_cast<const char*>(&g_tune)));
+                    v.push_back({ it->second, t.key, c, c, false });
+                }
+                return v;
+            }();
+            return s_k;
+        }
+        void UserBegin() {
+            for (auto& k : UserKeys()) { k.under = k.compiled; k.line = false; }
+        }
+        bool UserLine(float* a_p, float a_val) {
+            for (auto& k : UserKeys())
+                if (k.p == a_p) { k.under = a_val; k.line = true; return true; }
+            return false;
+        }
+        void UserApply() {
+            for (const auto& k : UserKeys()) {
+                const float v = UserSettings::Over(UserRule::In::kMain, k.key, k.under, k.line);
+                if (g_heldAny.load(std::memory_order_relaxed) && HeldKeepsFileValue(k.p, v)) continue;
+                *k.p = v;
+            }
+        }
+
+        TuneHold BreastHoldSet(const char* a_key, float a_value, float* a_was) {
+            namespace BT = PpbBreast::Tuning;
+            const float cur  = BT::Get().*BT::FieldOf(a_key);
+            float       back = cur;
+            {
+                std::scoped_lock lk(g_heldMx);
+                int i = 0;
+                while (i < g_heldN && !(g_held[i].p == nullptr && std::strcmp(g_held[i].key, a_key) == 0)) ++i;
+                if (i == g_heldN) {
+                    if (g_heldN >= kMaxHeld) return TuneHold::kFull;
+                    g_held[g_heldN++] = { a_key, nullptr, a_value, cur };
+                    g_heldAny.store(true, std::memory_order_relaxed);
+                } else
+                    g_held[i].value = a_value;
+                back = g_held[i].back;
+            }
+            if (a_was) *a_was = back;
+            BT::Set(a_key, a_value);
+            return TuneHold::kOk;
+        }
+    }
+    TuneHold TuneHoldCheck(const char* a_key) {
+        const TuneIndex& idx = Index();
+        const auto it = idx.byName.find(a_key ? a_key : "");
+        if (it == idx.byName.end()) {
+
+            const int kind = PpbBreast::Tuning::KeyKind(a_key);
+            return kind == 1 ? TuneHold::kOk : (kind == 2 ? TuneHold::kSnapshotted : TuneHold::kUnknownKey);
+        }
+        return std::find(idx.snapFields.begin(), idx.snapFields.end(), it->second) != idx.snapFields.end() ? TuneHold::kSnapshotted
+                                                                                                            : TuneHold::kOk;
+    }
+    TuneHold TuneHoldSet(const char* a_key, float a_value, float* a_was) {
+        if (const TuneHold c = TuneHoldCheck(a_key); c != TuneHold::kOk) return c;
+        const auto pit = Index().byName.find(a_key);
+        if (pit == Index().byName.end()) return BreastHoldSet(a_key, a_value, a_was);
+        float* p = pit->second;
+        std::scoped_lock lk(g_heldMx);
+        for (int i = 0; i < g_heldN; ++i)
+            if (g_held[i].p == p) { g_held[i].value = a_value; *p = a_value; if (a_was) *a_was = g_held[i].back; return TuneHold::kOk; }
+        if (g_heldN >= kMaxHeld) return TuneHold::kFull;
+        g_held[g_heldN++] = { a_key, p, a_value, *p };
+        if (a_was) *a_was = *p;
+        *p = a_value;
+        g_heldAny.store(true, std::memory_order_relaxed);
+        return TuneHold::kOk;
+    }
+
+    bool TunePresetWrite(const char* a_key, float a_value, bool* a_fileKept) {
+        if (a_fileKept) *a_fileKept = false;
+        const TuneIndex& idx = Index();
+        const auto it = idx.byName.find(a_key ? a_key : "");
+        if (it == idx.byName.end()) return false;
+        if (std::find(idx.snapFields.begin(), idx.snapFields.end(), it->second) != idx.snapFields.end()) return false;
+        if (FileSets(it->second)) {
+            if (a_fileKept) *a_fileKept = true;
+            return true;
+        }
+        if (g_heldAny.load(std::memory_order_relaxed) && HeldKeepsFileValue(it->second, a_value)) return true;
+        *it->second = a_value;
+        return true;
+    }
+    int TuneHoldReleaseAll(const char** a_keys, float* a_now, int a_cap) {
+        const char* bKey[kMaxHeld]{};
+        int         bAt[kMaxHeld]{};
+        int         nb = 0;
+        int         n  = 0;
+        {
+            std::scoped_lock lk(g_heldMx);
+            for (int i = 0; i < g_heldN; ++i) {
+                if (g_held[i].p)
+                    *g_held[i].p = g_held[i].back;
+                else {
+                    bKey[nb]  = g_held[i].key;
+                    bAt[nb++] = i;
+                }
+                if (i < a_cap) {
+                    if (a_keys) a_keys[i] = g_held[i].key;
+                    if (a_now)  a_now[i]  = g_held[i].back;
+                }
+            }
+            n       = g_heldN;
+            g_heldN = 0;
+            g_heldAny.store(false, std::memory_order_relaxed);
+        }
+
+        for (int j = 0; j < nb; ++j) {
+            namespace BT = PpbBreast::Tuning;
+            const BT::Values kDef{};
+            const float      v = BT::Set(bKey[j], EarlyReadKnob(bKey[j], kDef.*BT::FieldOf(bKey[j])));
+            if (a_now && bAt[j] < a_cap) a_now[bAt[j]] = v;
+        }
+        return n;
+    }
+    int TuneHoldCount() {
+        std::scoped_lock lk(g_heldMx);
+        return g_heldN;
+    }
+    unsigned TuneParseCount() { return g_parseCount.load(std::memory_order_relaxed); }
+
     // Hot-reload the PPB params from a plain "key value" text file. Lines starting with
     // '#'/';' are comments. Missing/unparseable -> keep current value (safe). DEV path first
     // (the exact staging file we edit live), then the shipped virtual path.
@@ -330,20 +974,12 @@ namespace ObjectHold {
         "Data/SKSE/Plugins/PPB_tuning.txt",                                             // shipped (USVFS)
     };
 
-    // ── EARLY ONE-KEY READ (2026-07-29) ─────────────────────────────────────────────
-    // The full parse (ReloadGrabTune) is driven by CapFixPollFile from the pre-drive hook,
-    // which is installed at kDataLoaded. Anything that must consult a knob EARLIER than
-    // that — notably FsmpLink's SMP handshake, which runs at the engine's kPostPostLoad
-    // MSG_STARTUP — would otherwise read the compiled default and silently ignore the
-    // user's file. (Exactly the class of bug that made handBoxRebuildFrac's "0" mean 2%.)
-    // This reads ONE key straight off disk using the same kTunePaths, mutates no global
-    // state, and does not touch the mtime the poller commits.
     float EarlyReadKnob(const char* key, float fallback)
     {
         if (!key || !*key) return fallback;
         std::ifstream f;
         for (auto* p : kTunePaths) { f.open(p); if (f.is_open()) break; f.clear(); }
-        if (!f.is_open()) return fallback;
+        if (!f.is_open()) return UserSettings::OverEarly(key, fallback);
         std::string line, k; float v;
         float found = fallback;
         while (std::getline(f, line)) {
@@ -352,7 +988,7 @@ namespace ObjectHold {
             if (!(ss >> k >> v)) continue;
             if (k == key) found = v;      // last occurrence wins, matching the full parser
         }
-        return found;
+        return UserSettings::OverEarly(key, found);
     }
 
     // Returns the kTunePaths entry actually opened (nullptr if none could be opened) so
@@ -365,17 +1001,30 @@ namespace ObjectHold {
         if (!f.is_open()) {
             static bool s_warned = false;
             if (!s_warned) { s_warned = true; logger::info("GrabTune: tuning file NOT FOUND (using compiled defaults)"); }
+            UserApply();
             return nullptr;
         }
         const TuneIndex& idx = Index();
         std::string line, key; float val;
+        std::vector<float*> fileSet;
+        fileSet.reserve(1024);
+        UserBegin();
         while (std::getline(f, line)) {
             if (line.empty() || line[0] == '#' || line[0] == ';') continue;
             std::istringstream ss(line);
             if (!(ss >> key >> val)) continue;
             auto it = idx.byName.find(key);
-            if (it != idx.byName.end()) *it->second = val;
+            if (it != idx.byName.end()) {
+                fileSet.push_back(it->second);
+                if (UserLine(it->second, val)) continue;
+
+                if (g_heldAny.load(std::memory_order_relaxed) && HeldKeepsFileValue(it->second, val)) continue;
+                *it->second = val;
+            }
         }
+        UserApply();
+        FileSetsPublish(fileSet);
+        g_parseCount.fetch_add(1, std::memory_order_relaxed);
         static bool s_loggedLoad = false;
         if (!s_loggedLoad) {   // one-time proof the file IS read + the active values
             s_loggedLoad = true;
@@ -406,8 +1055,8 @@ namespace ObjectHold {
     // applies the values to each driven NPC's RIGHT-hand capsule once per generation). ──
     static std::atomic<unsigned> g_capFixGen{ 0 };
     unsigned CapFixGen() { return g_capFixGen.load(std::memory_order_relaxed); }
-    // Console-args path (2026-07-02 rework): store the values + arm a generation WITHOUT touching the
-    // file — the console IS the source of truth now ("no big config files" user rule).
+    void PivReScaleClearAll();
+
     void CapFixSet(const float a[3], const float b[3], float r) {
         g_tune.capHandEnable = 1.f;
         g_tune.capHandAX = a[0]; g_tune.capHandAY = a[1]; g_tune.capHandAZ = a[2];
@@ -416,16 +1065,171 @@ namespace ObjectHold {
         g_capFixGen.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // CLAUDE-DRIVEN loop (2026-07-02): poll the tuning file ~1 Hz even while IDLE (kills the "idle file
-    // edits are silently ignored" trap for every knob) and, when the capHand* values change, bump the
-    // capfix generation so CapFixApply re-applies them to every driven NPC. Workflow: Claude edits the
-    // file → ≤1s → capsules update → user toggles the visualizer to see. NOTE: while this poll runs, the
-    // FILE is authoritative for capHand* (console args get overwritten within a second).
+    static std::atomic<bool> g_pollByDrive{ false };
     void CapFixPollFile() {
+        g_pollByDrive.store(true, std::memory_order_relaxed);
         static std::chrono::steady_clock::time_point s_last{};
         const auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last).count() < 1000) return;
         s_last = now;
+
+        if (UserSettings::Poll()) {
+            UserApply();
+            Ini::SettingsChanged();
+            const auto want = g_tune.logVerbose > 0.5f ? spdlog::level::debug : spdlog::level::info;
+            if (auto log = spdlog::default_logger(); log && log->level() != want) { log->set_level(want); log->flush_on(want); }
+            UserSettings::Say();
+        }
+
+        {
+            static int s_lastCRS = -1, s_lastCRSS = -1;
+            const int  crs = ComReShapeOn() ? 1 : 0, crss = ComReShapeSidesMode();
+            if (s_lastCRS != crs) {
+                if (s_lastCRS != -1) {   // skip the first-load baseline
+                    g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                    logger::info("CapFix comReShape -> {} (gen {}) - re-dressing: a rebuilt woman's COM front / sides {}", crs,
+                                 g_capFixGen.load(std::memory_order_relaxed), crs ? "follow her waist (comReShape 1)" : "stay the anchor (comReShape 0)");
+                }
+                s_lastCRS = crs;
+            }
+            if (s_lastCRSS != crss) {
+                if (s_lastCRSS != -1) {   // skip the first-load baseline
+                    g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                    logger::info("CapFix comReShapeSides -> {} (gen {}) - re-dressing: her two side COM capsules take her {}", crss,
+                                 g_capFixGen.load(std::memory_order_relaxed),
+                                 crss == 2 ? "MEASURED SIDE per end (her disk read's ring profile; at comReShapeSpine 2 - else her waist ratio)"
+                                 : crss == 1 ? "THIGH ratio" : "WAIST ratio");
+                }
+                s_lastCRSS = crss;
+            }
+        }
+
+        {
+            static int s_lastCRSM = -1;
+            const int  crsm = ComReShapeMenOn() ? 1 : 0;
+            if (s_lastCRSM != crsm) {
+                if (s_lastCRSM != -1) {   // skip the first-load baseline
+                    g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                    logger::info("CapFix comReShapeMen -> {} (gen {}) - re-dressing: a rebuilt man's COM front / sides {}", crsm,
+                                 g_capFixGen.load(std::memory_order_relaxed), crsm ? "follow his waist (comReShapeMen 1)" : "stay the anchor (comReShapeMen 0)");
+                }
+                s_lastCRSM = crsm;
+            }
+        }
+
+        {
+            static int s_lastCRSP = -1;
+            const int  crsp = ComReShapeSpineMode();
+            if (s_lastCRSP != crsp) {
+                if (s_lastCRSP != -1) {   // skip the first-load baseline
+                    g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                    logger::info("CapFix comReShapeSpine -> {} (gen {}) - re-dressing: a rebuilt NPC's COM {}", crsp, g_capFixGen.load(std::memory_order_relaxed),
+                                 crsp == 2   ? "moves from her SPINE line (Spn0): front in, back and side faces held (the front-only clamp); 2 groin creases + the hood ride the front"
+                                 : crsp == 1 ? "scales in the HORIZONTAL plane about her Spine0 axis (front, hip sides, WcCom); 2 groin creases + the hood ride the front"
+                                             : "as before B53 (front about Spn0, hip sides about the COM origin, creases + hood untouched)");
+                }
+                s_lastCRSP = crsp;
+            }
+        }
+
+        {
+            static int s_lastSRS = -1, s_lastSRB = -1, s_lastPRB = -1;
+            const int  srs = SpineReShapeSidesMode(), srb = SpineReShapeBackOn() ? 1 : 0, prb = PivReScaleBaseOn() ? 1 : 0;
+            if (s_lastSRS != srs) {
+                if (s_lastSRS != -1) {
+                    g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                    logger::info("CapFix spineReShapeSides -> {} (gen {}) - re-dressing: a rebuilt NPC's Spine0 / 1 / 2 rings {}", srs,
+                                 g_capFixGen.load(std::memory_order_relaxed),
+                                 srs == 2   ? "take her front ratio at the front, HER MEASURED SIDE per capsule end (her disk read's ring profile), one radius"
+                                 : srs == 1 ? "take her front ratio at the front only - sides and back HELD"
+                                            : "scale by one front ratio all round (as before B54)");
+                }
+                s_lastSRS = srs;
+            }
+            if (s_lastSRB != srb) {
+                if (s_lastSRB != -1) {
+                    g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                    logger::info("CapFix spineReShapeBack -> {} (gen {}) - re-dressing: her rings' back faces {} (spineReShapeSides 1 / 2 only)", srb,
+                                 g_capFixGen.load(std::memory_order_relaxed), srb ? "move to HER MEASURED BACK (her disk back line)" : "are HELD");
+                }
+                s_lastSRB = srb;
+            }
+            if (s_lastPRB != prb) {
+                if (s_lastPRB != -1) {
+                    PivReScaleClearAll();
+                    g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                    logger::info("CapFix pivReScaleBase -> {} (gen {}) - every NPC's ReScale state CLEARED (each is measured again at her next arm) + "
+                                 "re-dressing: {}", prb, g_capFixGen.load(std::memory_order_relaxed),
+                                 prb ? "her size = her skeleton file's base x GetScale from first sight; the measure is the CHECK"
+                                     : "her size = the measured node arc / 48.045 (as before B54)");
+                }
+                s_lastPRB = prb;
+            }
+        }
+
+        {
+            static int s_lastPRG = -1;
+            const int  prg = PivRagdollBaseOn() ? 1 : 0;
+            if (s_lastPRG != prg) {
+                if (s_lastPRG != -1) {
+                    PivReScaleClearAll();
+                    g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                    logger::info("CapFix pivRagdollBase -> {} (gen {}) - every NPC's ReScale state CLEARED (each is measured again at her next arm) + "
+                                 "re-dressing: {}", prg, g_capFixGen.load(std::memory_order_relaxed),
+                                 prg ? "a skeleton whose drawn file arc differs from her ragdoll's own (the RS kids) keeps her joints at her ragdoll's "
+                                       "own base x her scale (PIVRAGBASE)"
+                                     : "every joint is driven onto her drawn node arc (as B54)");
+                }
+                s_lastPRG = prg;
+            }
+        }
+
+        {
+            static int   s_lastNRS = -1, s_lastNRM = -1, s_lastNRE = -1;
+            static float s_lastNRG = std::numeric_limits<float>::quiet_NaN();
+            const int    nrs = NeckReShapeMode(), nrm = NeckReShapeMenOn() ? 1 : 0, nre = NeckReShapeEstimateOn() ? 1 : 0;
+            const float  nrg = NeckReShapeGain();
+            const bool   first = s_lastNRS == -1;
+            if (!first && (s_lastNRS != nrs || s_lastNRM != nrm || s_lastNRE != nre || s_lastNRG != nrg)) {
+                g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                logger::info("CapFix neckReShape {} / neckReShapeMen {} / neckReShapeGain {:.3f} / neckReShapeEstimate {} (gen {}) - re-dressing: a rebuilt "
+                             "NPC's neck capsules (+ her World Collider neck row) {}", nrs, nrm, nrg, nre, g_capFixGen.load(std::memory_order_relaxed),
+                             nrs == 3   ? "take her facegen neck's depth ratio front / back, her width ratio at the sides, and slide to her measured centre"
+                             : nrs == 2 ? "take her facegen neck's depth ratio front / back and her width ratio at the sides"
+                             : nrs == 1 ? "take ONE ratio (her throat <-> nape chord) on the radius and the across-the-neck ends"
+                                        : "are as before B55 (no neck ReShape)");
+            }
+            s_lastNRS = nrs;
+            s_lastNRM = nrm;
+            s_lastNRE = nre;
+            s_lastNRG = nrg;
+        }
+
+        {
+            static float s_lastBBR = std::numeric_limits<float>::quiet_NaN();
+            const float  bbr       = BreastBigR();
+            if (!std::isnan(s_lastBBR) && s_lastBBR != bbr) {
+                g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                logger::info("CapFix breastBigR {:.2f} (gen {}) - re-dressing: a breast collider (her blocker) / World Collider breast row whose group factor k "
+                             "is above 1 {}", bbr, g_capFixGen.load(std::memory_order_relaxed),
+                             bbr > 0.f ? "takes radius x k^(1 - breastBigR) (k <= 1 untouched)" : "takes radius x k (as before B56)");
+            }
+            s_lastBBR = bbr;
+        }
+
+        {
+            static float s_lastHBP = std::numeric_limits<float>::quiet_NaN();
+            const float  hbp       = HbBlockerPullNow();
+            if (!std::isnan(s_lastHBP) && s_lastHBP != hbp) {
+                g_capFixGen.fetch_add(1, std::memory_order_relaxed);
+                if (TestSeq::Running())
+                    logger::info("CapFix hbBlockerPullU in force {:.2f} u (was {:.2f}; gen {}) - re-dressing: her Right / Left Upper Butt blocker {} | test-only", hbp,
+                                 s_lastHBP, g_capFixGen.load(std::memory_order_relaxed),
+                                 hbp != 0.f ? "moves that far toward her hip on its source (before her size) - name, role, index, radius unchanged"
+                                            : "stands at his sculpt's place (hbModel 0, or the key 0)");
+            }
+            s_lastHBP = hbp;
+        }
         // PERF fix (2026-07-13 audit 3b): mtime precheck — this poll used to open + parse
         // the whole file every second (100-400µs synchronous on the game thread) even when
         // nothing changed. Parse only when the file actually changed on disk. Behavior
@@ -507,6 +1311,18 @@ namespace ObjectHold {
                          g_tune.capHandC1Enable, g_tune.capHandC2Enable, g_tune.capHandC3Enable,
                          g_tune.pivWristEnable, g_tune.pivElbowEnable, g_tune.pivShoulderEnable);
         }
+    }
+
+    void CapFixPollFileFrame() {
+        const bool byDrive = g_pollByDrive.exchange(false, std::memory_order_relaxed);
+        if (byDrive || !TuneFramePollOn()) return;
+        const unsigned before = g_parseCount.load(std::memory_order_relaxed);
+        CapFixPollFile();
+        g_pollByDrive.store(false, std::memory_order_relaxed);
+        static unsigned s_frameParses = 0;
+        if (g_parseCount.load(std::memory_order_relaxed) != before)
+            logger::info("GrabTune FRAME SEAT: the tuning file parsed from PPB's frame callback (no NPC pre-drive ran the poll this frame) - parse {} of the session, "
+                         "{} from this seat [tuneFramePoll 1]", g_parseCount.load(std::memory_order_relaxed), ++s_frameParses);
     }
 
     // Slot accessor for the full-arm+head sweep: 0=hand, 1=forearm, 2=upper arm, 3=head. Returns enable.
@@ -619,11 +1435,10 @@ namespace ObjectHold {
         case 3:  f = ChildPtr(g_tune.headC,   34, child, &g_tune.capHeadEnable);   break;   // 2026-07-19: 16 -> 22 (horn/antler); 2026-08-22: 24 -> 34
         case 4:  f = ChildPtr(g_tune.spine0C, 12, child, &g_tune.capSpine0Enable); break;   // 2026-08-22: 10 -> 12
         case 5:  f = ChildPtr(g_tune.spine1C, 13, child, &g_tune.capSpine1Enable); break;   // 2026-07-29: 10 -> 12; 2026-08-22: -> 13
-        case 6:  f = ChildPtr(g_tune.spine2C, 24, child, &g_tune.capSpine2Enable); break;   // 2026-07-29: 16 -> 20; 2026-08-22: -> 24
-        // NECK (2026-08-22): 1-element array, so ChildPtr routes child 0 -> the main capNeck
-        // block and child 1 -> capNeckC1, exactly like every torso slot.
-        case 7:  f = ChildPtr(g_tune.neckC,     1, child, &g_tune.capNeckEnable);  break;
-        case 11: f = ChildPtr(g_tune.comC,    37, child, &g_tune.capComEnable);    break;   // 2026-07-29: 20 -> 32; 2026-08-22: 34 -> 37
+        case 6:  f = ChildPtr(g_tune.spine2C, 27, child, &g_tune.capSpine2Enable); break;
+
+        case 7:  f = ChildPtr(g_tune.neckC,     4, child, &g_tune.capNeckEnable);  break;
+        case 11: f = ChildPtr(g_tune.comC,    43, child, &g_tune.capComEnable);    break;
         default: break;
         }
         if (!f) return false;
@@ -644,19 +1459,23 @@ namespace ObjectHold {
         case 3:  return 35;  // head: main + 34          (2026-07-19 horn/antler seeds; 2026-08-22 +C25..C34 spares)
         case 4:  return 13;  // spine0: main + 12        (2026-08-22: +C11 spare, C12 = WAISTLINE probe — STRIP BEFORE SHIP)
         case 5:  return 14;  // spine1: main + 13        (2026-07-29 BACK L/R; 2026-08-22 C13 = BELLY probe — STRIP BEFORE SHIP)
-        case 6:  return 25;  // spine2: main + 24        (2026-07-29 SHOULDER BLADE; 2026-08-22 C24 = CHEST probe — STRIP BEFORE SHIP)
-        case 7:  return 2;   // neck: main + C1 "front neck"  (2026-08-22; beast vehicle only —
-                             // a skeleton whose neck is still a bare capsule simply has 1 child
-                             // live and the C1 knob is skipped, per-race-geometry-by-existence)
+        case 6:  return 28;
+        case 7:  return 5;
+
         case 8:  return 10;  // thigh: main + 9          (2026-08-22: +C7/C8 spares, C9 = LEG CHORD probe)
         case 9:  return 7;   // calf:  main + 6          (2026-08-22: +C5/C6 spares)
         case 10: return 6;   // foot: main + 5           (2026-08-22: +C4/C5 spares)
-        case 11: return 38;  // com: main + 37           (2026-07-29 pelvis sensors; 2026-08-22 C37 = BUTTCHEEK-R probe — STRIP BEFORE SHIP)
+        case 11: return 44;
         default: return 0;
         }
     }
 
     bool CapMirrorLEnabled()  { return g_tune.capMirrorL  > 0.5f; }
+
+    float CapMirrorComputedTol() {
+        const float t = g_tune.capMirrorComputedTol;
+        return (t >= 0.f && t < 100.f) ? t : 0.05f;
+    }
     bool PivGrabGateEnabled() { return g_tune.pivGrabGate > 0.5f; }
 
     // Pivot knob accessor: 0=wrist 1=elbow 2=shoulder 3=spine0 4=spine1 5=spine2 6=neck 7=head
@@ -709,6 +1528,190 @@ namespace ObjectHold {
     float PoseConformDump()    { return g_tune.poseConformDump; }
     bool  PoseConformRoot()     { return g_tune.poseConformRoot > 0.5f; }
     int   PoseConformEveryN()  { const int n = (int)(g_tune.poseConformEveryN + 0.5f); return n < 1 ? 1 : (n > 16 ? 16 : n); }
+
+    bool  PoseConformRagdollOffset() { return g_tune.poseConformRagdollOffset > 0.5f; }
+
+    bool  PoseConformKids() { return g_tune.poseConformKids > 0.5f; }
+
+    int   PivClavFollowMode()       { const float m = g_tune.pivClavFollowMode; return (m > 0.5f && m < 1.5f) ? 1 : ((m >= 1.5f && m < 2.5f) ? 2 : 0); }
+    bool  PivClavFollowGrabHoldOn() { return g_tune.pivClavFollowGrabHold > 0.5f; }
+
+    bool  ComReShapeOn()            { return !(g_tune.comReShape <= 0.5f); }
+    bool  ComReShapeSidesThigh()    { return ComReShapeSidesMode() == 1; }
+    int   ComReShapeSidesMode()     { const float v = g_tune.comReShapeSides; return !(v <= 1.5f) ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  WcWornDataOn()            { return !(g_tune.wcWornData <= 0.5f); }
+
+    bool  PcwOthersNeckOn()         { return !(g_tune.pcwOthersNeck <= 0.5f); }
+    bool  PcwOthersTailOn()         { return !(g_tune.pcwOthersTail <= 0.5f); }
+    bool  WcPoseMapperOn()          { return !(g_tune.wcPoseMapper <= 0.5f); }
+
+    int   LmKeepFullReadLevel()     { const float v = g_tune.lmKeepFullRead; return v > 1.5f ? 2 : (!(v <= 0.5f) ? 1 : 0); }
+    bool  ComReShapeMenOn()         { return !(g_tune.comReShapeMen <= 0.5f); }
+
+    namespace {
+        std::atomic<int> g_trkHeld{ -1 };
+        std::atomic<int> g_trkKnobAt{ -1 };
+    }
+    bool  WcGhostVizOn()
+    {
+        const bool knob = g_tune.wcGhostViz > 0.5f;
+        int        held = g_trkHeld.load();
+        if (held < 0) return knob;
+        if ((knob ? 1 : 0) != g_trkKnobAt.load()) {
+            if (g_trkHeld.compare_exchange_strong(held, -1))
+                logger::info("TRK: the hold (World Collider ghosts {}) ENDED - wcGhostViz itself changed to {} since trk was typed (the tuning file or a "
+                             "test step): the knob rules again", held ? "ON" : "OFF", knob ? 1 : 0);
+            return knob;
+        }
+        return held != 0;
+    }
+    void  WcGhostVizTrk(char* a_msg, std::size_t a_n)
+    {
+        const bool knob = g_tune.wcGhostViz > 0.5f;
+        const bool next = !WcGhostVizOn();
+        if (next == knob) {
+            g_trkHeld.store(-1);
+            logger::info("TRK: the World Collider ghosts {} (console trk) = wcGhostViz {} again - no hold", next ? "ON" : "OFF", knob ? 1 : 0);
+        } else {
+            g_trkKnobAt.store(knob ? 1 : 0);
+            g_trkHeld.store(next ? 1 : 0);
+            logger::info("TRK: the World Collider ghosts {} (console trk) - HELD in memory over wcGhostViz {} (the tuning file is not written); the hold "
+                         "ends when wcGhostViz itself changes (a tuning-file edit or a test step), at trk again, or when the game closes",
+                         next ? "ON" : "OFF", knob ? 1 : 0);
+        }
+        if (a_msg && a_n)
+            std::snprintf(a_msg, a_n, "%s", next ? "PPB: World Collider ghosts ON (trk) - the Collision Visualizer (trd) draws them yellow. trk again = off."
+                                                 : "PPB: World Collider ghosts OFF (trk). trk again = on.");
+    }
+
+    int   WcLimbsLevel()            { const float v = g_tune.wcLimbs; return !(v <= 1.5f) ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  WcWornLimbsOn()           { return !(g_tune.wcWornLimbs <= 0.5f); }
+
+    bool  WcWornRebuiltAsyncOn()    { return !(g_tune.wcWornRebuiltAsync <= 0.5f); }
+
+    bool  WcBreastPcwOn()           { return !(g_tune.wcBreastPcw <= 0.5f); }
+
+    int   PcwKidsLevel()            { const float v = g_tune.pcwKids; return v > 2.5f ? 3 : (!(v <= 1.5f) ? 2 : (v > 0.5f ? 1 : 0)); }
+
+    int   WcBreastRows()            { const float v = g_tune.wcBreastRows; return !(v <= 1.5f) ? 2 : (v > 0.5f ? 1 : 0); }
+    int   ComReShapeSpineMode()     { const float v = g_tune.comReShapeSpine; return !(v <= 1.5f) ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  WcWornHipRowsOn()         { return !(g_tune.wcWornHipRows <= 0.5f); }
+
+    int   WcWornStepRule()          { return !(g_tune.wcWornStepRule <= 0.5f) ? 1 : 0; }
+    int   WcWornCapOwn()            { return !(g_tune.wcWornCapOwn <= 0.5f) ? 1 : 0; }
+    float WcWornGrowShare()         { const float v = g_tune.wcWornGrowShare; return !(v == v) ? 0.5f : (v > 1.f ? 1.f : (v < 0.f ? 0.f : v)); }
+    int   SbStaleSkinDisk()         { return !(g_tune.sbStaleSkinDisk <= 0.5f) ? 1 : 0; }
+
+    int   SbCentreFollow()          { return !(g_tune.sbCentreFollow <= 0.5f) ? 1 : 0; }
+
+    float SbCentreReachS()          { const float v = g_tune.sbCentreReachS; return !(v == v) ? 0.f : (v > 0.95f ? 0.95f : (v < 0.05f ? 0.f : v)); }
+    float SbCentreProjS()           { const float v = g_tune.sbCentreProjS;    return !(v == v) ? 0.70f : (v > 0.f ? v : 0.f); }
+    float SbCentreProjGain()        { const float v = g_tune.sbCentreProjGain; return !(v == v) ? 0.80f : (v > 0.f ? v : 0.f); }
+    float SbCentreSkinU()           { const float v = g_tune.sbCentreSkinU;  return !(v == v) ? 0.f : (v > 3.f ? 3.f : (v < -2.f ? -2.f : v)); }
+
+    bool  WcButtFitOn()             { return !(g_tune.wcButtFit <= 0.5f); }
+    float WcButtFitOutU()           { const float v = g_tune.wcButtFitOutU; return !(v == v) ? 0.3f : (v > 0.f ? v : 0.f); }
+
+    bool  WcButtDressOn()           { return !(g_tune.wcButtDress <= 0.5f); }
+    float WcButtDressOutU()         { const float v = g_tune.wcButtDressOutU; return !(v == v) ? 0.3f : (v > 0.f ? v : 0.f); }
+
+    int   LmDiskReadMode()          { const float v = g_tune.lmDiskRead; return !(v <= 1.5f) ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  LmDiskReadAllKeys()       { return g_tune.lmDiskReadKeys > 0.5f; }
+    bool  LmDiskReadMenOn()         { return !(g_tune.lmDiskReadMen <= 0.5f); }
+    int   SpineReShapeSidesMode()   { const float v = g_tune.spineReShapeSides; return !(v <= 1.5f) ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  SpineReShapeBackOn()      { return !(g_tune.spineReShapeBack <= 0.5f); }
+    bool  PivReScaleBaseOn()        { return !(g_tune.pivReScaleBase <= 0.5f); }
+
+    int   WcWornForward()           { return g_tune.wcWornForward > 0.5f ? 1 : 0; }
+    bool  SdmRagdollClearOn()       { return !(g_tune.sdmRagdollClear <= 0.5f); }
+    bool  CorpsePinGuardOn()        { return !(g_tune.corpsePinGuard <= 0.5f); }
+
+    bool  PivRagdollBaseOn()        { return !(g_tune.pivRagdollBase <= 0.5f); }
+
+    float WcWornMixShare()          { const float v = g_tune.wcWornMixShare; return !(v > 0.f) ? 0.f : (v > 1.f ? 1.f : v); }
+    bool  WcWornShapeXfOn()         { return g_tune.wcWornShapeXf > 0.5f; }
+    float WcWornChainTopDropU()     { const float v = g_tune.wcWornChainTopDropU; return (v > 0.f && std::isfinite(v)) ? v : 0.f; }
+    bool  WcWornDropReAskOn()       { return !(g_tune.wcWornDropReAsk <= 0.5f); }
+    float SbHoldSize()              { const float v = g_tune.sbHoldSize; return !(v > 0.f) ? 0.f : (v > 1.f ? 1.f : v); }
+    float SbHoldRefU()              { const float v = g_tune.sbHoldRefU; return (std::isfinite(v) && v > 0.5f) ? v : 8.7f; }
+    float SbCoreHoldS()             { const float v = g_tune.sbCoreHoldS; return (v > 0.f && std::isfinite(v)) ? v : 0.f; }
+    int   NeckReShapeMode()         { const float v = g_tune.neckReShape; return !(v <= 2.5f) ? 3 : (v > 1.5f ? 2 : (v > 0.5f ? 1 : 0)); }
+    bool  NeckReShapeMenOn()        { return g_tune.neckReShapeMen > 0.5f; }
+    float NeckReShapeGain()         { const float v = g_tune.neckReShapeGain; return std::isfinite(v) ? v : 1.f; }
+    bool  NeckReShapeEstimateOn()   { return !(g_tune.neckReShapeEstimate <= 0.5f); }
+
+    float SbCoreSlipS()             { const float v = g_tune.sbCoreSlipS;    return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 1.f) : 0.f; }
+    float SbCoreSlipEndS()          { const float v = g_tune.sbCoreSlipEndS; return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 2.f) : 0.f; }
+    float SbRoll()                  { const float v = g_tune.sbRoll;         return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 1.f) : 0.f; }
+    float SbRollPivotS()            { const float v = g_tune.sbRollPivotS;   return (v > 0.f && std::isfinite(v)) ? std::clamp(v, 0.1f, 2.f) : 0.f; }
+    float SbRollCapS()              { const float v = g_tune.sbRollCapS;     return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 1.f) : 0.f; }
+    float SbRollBandS()             { const float v = g_tune.sbRollBandS;    return (v > 0.f && std::isfinite(v)) ? std::clamp(v, 0.02f, 1.f) : 0.f; }
+
+    float SbSoftUnder()             { const float v = g_tune.sbSoftUnder;    return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 1.f) : 0.f; }
+    float SbSoftGapS()              { const float v = g_tune.sbSoftGapS;     return std::isfinite(v) ? std::clamp(v, 0.f, 0.3f) : 0.10f; }
+    float SbSoftLinkMult()          { const float v = g_tune.sbSoftLinkMult; return std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.5f; }
+    float SbSoftTip()               { const float v = g_tune.sbSoftTip;      return std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 1.f; }
+    float SbFitTouchU()             { const float v = g_tune.sbFitTouchU;    return (v > 0.f && std::isfinite(v)) ? v : 0.3f; }
+    float SbHoldJiggle()            { const float v = g_tune.sbHoldJiggle;   return std::isfinite(v) ? std::clamp(v, 0.f, 2.f) : 0.5f; }
+    float BreastBigR()              { const float v = g_tune.breastBigR;     return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 1.f) : 0.f; }
+    bool  WcBreastRowsBareSkinOn()  { return g_tune.wcBreastRowsBareSkin > 0.5f; }
+    bool  WcWornShapeXfTrunkOn()    { return g_tune.wcWornShapeXfTrunk > 0.5f; }
+
+    float SbSoftCarry()             { const float v = g_tune.sbSoftCarry;    return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 1.f) : 0.f; }
+    float SbNipFlipGuard()          { const float v = g_tune.sbNipFlipGuard; return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 1.f) : 0.f; }
+    float SbSlipSize()              { const float v = g_tune.sbSlipSize;     return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 2.f) : 0.f; }
+
+    float SbRollCapSlipS()          { const float v = g_tune.sbRollCapSlipS; return (v > 0.f && std::isfinite(v)) ? (std::min)(v, 1.f) : 0.f; }
+    bool  WcWornShapeXfVoteOn()     { return g_tune.wcWornShapeXfVote > 0.5f; }
+
+    namespace { inline float B62Clamp(float a_v, float a_lo, float a_hi, float a_nan) { return a_v == a_v ? (a_v < a_lo ? a_lo : (a_v > a_hi ? a_hi : a_v)) : a_nan; } }
+    int   SbMassModel()             { return g_tune.sbMassModel > 0.5f ? 1 : 0; }
+    float SbMassShare()             { return B62Clamp(g_tune.sbMassShare, 0.1f, 0.95f, 0.9f); }
+    float SbMassInertiaMult()       { return B62Clamp(g_tune.sbMassInertiaMult, 1.f, 1000.f, 1.f); }
+    bool  SbShellBallOn()           { return g_tune.sbShellBall > 0.5f; }
+    float SbTieStrength()           { return B62Clamp(g_tune.sbTieStrength, 0.f, 1.f, 0.f); }
+    float SbTieNipple()             { return B62Clamp(g_tune.sbTieNipple, 0.f, 1.f, 0.f); }
+    float SbLeashS(int a_row) {
+        const float v = a_row == 0 ? g_tune.sbLeashOutS : a_row == 1 ? g_tune.sbLeashInS : a_row == 2 ? g_tune.sbLeashTanS : g_tune.sbLeashNipS;
+        return B62Clamp(v, 0.f, 3.f, 0.f);
+    }
+    float SbBoxS(int a_row) {
+        const float v = a_row == 0 ? g_tune.sbBoxSideS : a_row == 1 ? g_tune.sbBoxUpS : a_row == 2 ? g_tune.sbBoxDownS : a_row == 3 ? g_tune.sbBoxOutS : g_tune.sbBoxInS;
+        return B62Clamp(v, 0.f, 3.f, 0.f);
+    }
+    float SbBoxLight()              { return B62Clamp(g_tune.sbBoxLight, 0.05f, 1.f, 0.4f); }
+    float SbBoxClothing()           { return B62Clamp(g_tune.sbBoxClothing, 0.05f, 1.f, 0.7f); }
+    float SbJiggleInMult()          { const float v = g_tune.sbJiggleInMult; return v > 0.f ? B62Clamp(v, 0.25f, 4.f, 1.f) : 1.f; }
+    float SbMassTurnHz()            { return B62Clamp(g_tune.sbMassTurnHz, 0.f, 60.f, 0.f); }
+    float SbMassTurnDamping()       { return B62Clamp(g_tune.sbMassTurnDamping, 0.f, 5.f, 0.4f); }
+    float SbMassTouchZeta()         { return B62Clamp(g_tune.sbMassTouchZeta, 0.f, 10.f, 0.f); }
+    int   SbRealWeight()            { return g_tune.sbRealWeight > 0.5f ? 1 : 0; }
+    float SbCapPinch()              { return B62Clamp(g_tune.sbCapPinch, 0.f, 4.f, 0.f); }
+    float SbCapFingerN()            { return B62Clamp(g_tune.sbCapFingerN, 0.f, 100.f, 0.f); }
+    float SbShellFriction()         { return B62Clamp(g_tune.sbShellFriction, 0.f, 1.f, 0.f); }
+    bool  SbWcOnMassOn()            { return g_tune.sbWcOnMass > 0.5f; }
+    bool  SbMassLogOn()             { return g_tune.sbMassLog > 0.5f; }
+    float SbMassKick()              { return B62Clamp(g_tune.sbMassKick, 0.f, 5.f, 0.f); }
+    int   SbMassForceFail()         { const float v = g_tune.sbMassForceFail; return v == v ? static_cast<int>(B62Clamp(v, 0.f, 3.f, 0.f) + 0.5f) : 0; }
+
+    float SbTieRing(int a_ring) {
+        const float v = a_ring == 0 ? g_tune.sbTieBase : a_ring == 1 ? g_tune.sbTieMid : g_tune.sbTieTip;
+        return v > 0.f ? B62Clamp(v, 0.f, 1.f, 0.f) : SbTieStrength();
+    }
+    int   SbRootBuild()             { const float v = g_tune.sbRootBuild; return v == v ? static_cast<int>(B62Clamp(v, 0.f, 2.f, 0.f) + 0.5f) : 0; }
+    float SbRootTie(int a_ring)     { return B62Clamp(a_ring == 0 ? g_tune.sbRootTie : g_tune.sbRootMid, 0.f, 1.f, 0.f); }
+    bool  SbRootTouchOffOn()        { return g_tune.sbRootTouchOff > 0.5f; }
+    float SbMassHzMult()            { const float v = g_tune.sbMassHzMult; return v > 0.f ? B62Clamp(v, 0.25f, 4.f, 1.f) : 1.f; }
+
+    bool  SbClassicOn()             { return g_tune.sbClassic > 0.5f; }
+    float SbClassicTie()            { return B62Clamp(g_tune.sbClassicTie, 0.f, 1.f, 0.f); }
+    float SbClassicTieFree()        { return B62Clamp(g_tune.sbClassicTieFree, 0.f, 1.f, 0.f); }
+    float SbClassicCoreZeta()       { return B62Clamp(g_tune.sbClassicCoreZeta, 0.f, 10.f, 0.f); }
+    bool  SbClassicBoxOn()          { return g_tune.sbClassicBox > 0.5f; }
+    bool  SbClassicCapsOn()         { return g_tune.sbClassicCaps > 0.5f; }
+    float SbTieTouchSet()           { return B62Clamp(g_tune.sbTieTouchSet, 0.f, 1.f, 0.f); }
+    float SbMassBallRScale()        { const float v = g_tune.sbMassBallRScale; return v > 0.f ? B62Clamp(v, 0.5f, 1.f, 1.f) : 1.f; }
+    float SbMassBallScale()         { const float v = g_tune.sbMassBallScale; return v > 0.f ? B62Clamp(v, 0.5f, 1.f, 1.f) : 1.f; }
 
     bool CapAutoFitEnabled() { return g_tune.capAutoFit > 0.5f; }
     bool MeasuredScaleEnabled() { return g_tune.measuredScaleEnable > 0.5f; }
@@ -886,7 +1889,12 @@ namespace ObjectHold {
     void  LmButtNeutral(float o[3]) {
         o[0] = g_tune.lmButtNeutX; o[1] = g_tune.lmButtNeutY; o[2] = g_tune.lmButtNeutZ;
     }
+    void  LmButtNeutralLegacy(float o[3]) {
+        o[0] = g_tune.lmLegacyButtNeutX; o[1] = g_tune.lmLegacyButtNeutY; o[2] = g_tune.lmLegacyButtNeutZ;
+    }
     bool  LmReShapeEnabled()    { return g_tune.lmReShape > 0.5f; }
+    bool  LmMeshSkinFirst()     { return g_tune.lmMeshSkinFirst > 0.5f; }
+    bool  LmKeepLastGood()      { return g_tune.lmKeepLastGood > 0.5f; }
     float LmClampLo()           { return g_tune.lmClampLo; }
     float LmClampHi()           { return g_tune.lmClampHi; }
     float LmRegionGain(int r) {
@@ -903,6 +1911,36 @@ namespace ObjectHold {
         default: return 0.f;    // 0 = this region has no UV channel yet (thighs/arms/head)
         }
     }
+    float LmRegionStrength(int r) {
+
+        float v = 1.f;
+        switch (r) {
+        case 0: v = g_tune.lmStrengthChest; break;
+        case 2: v = g_tune.lmStrengthBelly; break;
+        case 3: v = g_tune.lmStrengthWaist; break;
+        case 4: v = g_tune.lmStrengthButt;  break;
+        case 5: v = g_tune.lmStrengthThigh; break;
+        case 6: v = g_tune.lmStrengthArm;   break;
+        default: return 1.f;
+        }
+        if (!(v > 0.5f)) return 0.5f;
+        return v > 3.f ? 3.f : v;
+    }
+    float LmRegionStrengthLegacy(int r) {
+
+        float v = 1.f;
+        switch (r) {
+        case 0: v = g_tune.lmLegacyStrengthChest; break;
+        case 2: v = g_tune.lmLegacyStrengthBelly; break;
+        case 3: v = g_tune.lmLegacyStrengthWaist; break;
+        case 4: v = g_tune.lmLegacyStrengthButt;  break;
+        case 5: v = g_tune.lmLegacyStrengthThigh; break;
+        case 6: v = g_tune.lmLegacyStrengthArm;   break;
+        default: return 1.f;
+        }
+        if (!(v > 0.5f)) return 0.5f;
+        return v > 3.f ? 3.f : v;
+    }
     float LmRegionGainM(int r) {
         switch (r) {
         case 0: return g_tune.lmGainMChest;
@@ -915,6 +1953,17 @@ namespace ObjectHold {
         }
     }
     float LmNeutNoseChin()      { return g_tune.lmNeutNoseChin; }
+
+    int   LmHeadMethod() {
+        const float v = g_tune.lmHeadMethod;
+        if (!(v > 0.5f)) return 0;
+        return v > 1.5f ? 2 : 1;
+    }
+    float LmNeutEyeSpacing()    { const float v = g_tune.lmNeutEyeSpacing; if (!(v > 1.f)) return 1.f; return v > 20.f ? 20.f : v; }
+    float LmGainHeadEye()       { const float v = g_tune.lmGainHeadEye;    if (!(v > 0.f)) return 0.f; return v > 3.f  ? 3.f  : v; }
+    float LmNeutHeadBoundR()    { const float v = g_tune.lmNeutHeadBoundR; if (!(v > 1.f)) return 1.f; return v > 40.f ? 40.f : v; }
+    float LmGainHeadSkull()     { const float v = g_tune.lmGainHeadSkull;  if (!(v > 0.f)) return 0.f; return v > 3.f  ? 3.f  : v; }
+    bool  LmHeadNodeScaleOn()   { return g_tune.lmHeadNodeScale > 0.5f; }
     bool  GhostZonesEnabled()   { return g_tune.ghostZones > 0.5f; }
     bool  DgEnabled()           { return g_tune.dgEnable > 0.5f; }
     float DgGraceDeadS()        { return g_tune.dgGraceDeadS; }
@@ -950,12 +1999,15 @@ namespace ObjectHold {
     float HandBoxTrack()        { return std::clamp(g_tune.handBoxTrack, 0.05f, 1.f); }
     bool  HandBoxWarpOn()       { return g_tune.handBoxWarp > 0.5f; }
     bool  PlayerWandOn()        { return g_tune.playerWand > 0.5f; }
+    bool  PlayerShaftChosen()   {
+        return (!std::isfinite(g_tune.hsModel) || g_tune.hsModel >= 0.5f) && (!std::isfinite(g_tune.hsPlayer) || g_tune.hsPlayer > 0.5f);
+    }
     float PlayerWandR()         { return (std::max)(0.3f, g_tune.playerWandR); }
     unsigned PlayerWandPart()   {
         int v = (int)(g_tune.playerWandPart + 0.5f);
-        // forbidden: 0 (non-part), 2 (PerfSys cross-pelvis), 3/5 (HIGGS hands), 4 (our boxes),
-        // 6 (HIGGS declared), 8/14 (PerfSys self-thigh pair), 29 (markers), 30 (rig signature)
-        if (v < 1 || v > 28 || v == 2 || v == 3 || v == 4 || v == 5 || v == 6 || v == 8 || v == 14)
+
+        if (v < 1 || v > 27 || v == 2 || v == 3 || v == 4 || v == 5 || v == 6 || v == 8 || v == 14 || (v >= 19 && v <= 21) ||
+            (v >= 23 && v <= 26) || (v >= 11 && v <= 13) || v == 18 || v == 27)
             v = 9;
         return (unsigned)v;
     }
@@ -971,11 +2023,9 @@ namespace ObjectHold {
     float HeadBoxOffZU()        { return std::clamp(g_tune.headBoxOffZU, -40.f, 40.f); }
     unsigned HeadBoxPart()      {
         int v = (int)(g_tune.headBoxPart + 0.5f);
-        // forbidden: 0 (non-part), 2 (PerfSys cross-pelvis), 3/5 (HIGGS hands), 4 (our boxes),
-        // 6 (HIGGS declared), 8/14 (PerfSys self-thigh pair), 9 (the wand), 29 (markers),
-        // 30 (rig signature). Every remaining exclusion is an explicit FilterDecision belt.
-        if (v < 1 || v > 28 || v == 2 || v == 3 || v == 4 || v == 5 || v == 6 || v == 8 ||
-            v == 9 || v == 14)
+
+        if (v < 1 || v > 27 || v == 2 || v == 3 || v == 4 || v == 5 || v == 6 || v == 8 ||
+            v == 9 || v == 14 || (v >= 19 && v <= 21) || (v >= 23 && v <= 26) || (v >= 11 && v <= 13) || v == 18 || v == 27)
             v = 10;
         return (unsigned)v;
     }
@@ -1006,7 +2056,18 @@ namespace ObjectHold {
         int v = (int)(g_tune.handBoxNullUserData + 0.5f);
         return (v < 0 || v > 2) ? 0 : v;   // 0 off / 1 always-on / 2 auto (on after first load)
     }
-    int   SceneSuspendHandsMode()  { return (int)(g_tune.sceneSuspendHands + 0.5f); }
+    int   SceneSuspendHandsMode()  { return std::isfinite(g_tune.sceneSuspendHands) ? (int)(g_tune.sceneSuspendHands + 0.5f) : 1; }
+
+    bool  GenBendPlayerOwnOn() {
+        const float v = std::isfinite(g_tune.genBendPlayerOwn) ? g_tune.genBendPlayerOwn : 1.f;
+        if (!(v > 0.5f)) return false;
+        static const bool s_swapper = [] {
+            const bool is = ::GetModuleHandleA("SchlongPhysicsSwapper.dll") != nullptr;
+            if (is) SKSE::log::info("GENBEND player: Schlong Physics Swapper is loaded - it owns the player's level, PPB speaks only above its arousal level (genBendPlayerOwn 1 acts as 0; 2 = PPB owns it even so)");
+            return is;
+        }();
+        return v >= 1.5f || !s_swapper;
+    }
     float SceneFirstDistU()        { return g_tune.sceneFirstDistU; }
     bool  ApiWeaponDrawnOnly()     { return g_tune.apiWeaponDrawnOnly > 0.5f; }
     bool  WeaponSheathedColOff()   { return g_tune.weaponSheathedColOff > 0.5f; }
@@ -1213,7 +2274,13 @@ namespace ObjectHold {
     bool  PushStepFurnSitState()    { return g_tune.pushStepFurnSitState > 0.5f; }   // 2026-09-12 six-state rule (0 = legacy handle rule)
     bool  PushStepFurnLean()        { return g_tune.pushStepFurnLean > 0.5f; }       // v36: 1+ = a lean is recognised (not BUSY; her legs can be swept)
     bool  PushStepFurnLeanPush()    { return g_tune.pushStepFurnLean > 1.5f; }       // v36: 2 = a lean may ALSO be pushed (v35 behaviour)
-    float PushStepLiftGroundMaxS()  { const float v = g_tune.pushStepLiftGroundMaxS; return (v > 0.f) ? (v < 10.f ? v : 10.f) : 0.f; }   // v29e
+    float PushStepLiftGroundMaxS()  { const float v = g_tune.pushStepLiftGroundMaxS; return (v > 0.f) ? (v < 10.f ? v : 10.f) : 0.f; }
+
+    float PushStepLiftTeleportU()   { const float v = g_tune.pushStepLiftTeleportU; return (v > 0.f) ? (v < 100000.f ? v : 100000.f) : 0.f; }
+    float PushStepLiftTeleportS()   { const float v = g_tune.pushStepLiftTeleportS; return (v > 0.f) ? (v < 10.f ? v : 10.f) : 0.f; }
+    bool  PushStepLiftRunGate()     { return g_tune.pushStepLiftRunGate > 0.5f; }
+    float PushStepLiftRunOnN()      { const float v = g_tune.pushStepLiftRunOnN;  return (v > 0.f) ? (v < 10.f ? v : 10.f) : 2.f; }
+    float PushStepLiftRunOffN()     { const float v = g_tune.pushStepLiftRunOffN; return (v > 0.f) ? (v < 10.f ? v : 10.f) : 0.f; }
     float PushStepLiftComU()        { const float v = g_tune.pushStepLiftComU;      return (v > 0.f) ? (v < 100.f ? v : 100.f) : 0.f; }   // v29b
     float PushStepCombatGate()      { return g_tune.pushStepCombatGate; }     // v24
     float PushStepKillMoveGate()    { return g_tune.pushStepKillMoveGate; }   // v24
@@ -1232,15 +2299,572 @@ namespace ObjectHold {
                                    return !(v > lo) ? lo : (v > 12.f ? 12.f : v); }
     bool  MouthProbeLogOn()      { return g_tune.mouthProbeLog > 0.5f; }
     bool  FurnProbeOn()          { return g_tune.furnProbe > 0.5f; }                          // read-only FURNPROBE lines
-    bool  OutfitGuardOn()       { return g_tune.outfitGuard > 0.5f; }
+    bool  OutfitGuardOn()       { return g_tune.outfitGuard > 0.5f && Ini::FeatureOutfitGuard(); }
     bool  PushStepWeapon()      { return g_tune.pushStepWeapon > 0.5f; }
     bool  BraceEnabled()        { return g_tune.brace > 0.5f; }
     float BraceNearU()          { return g_tune.braceNearU; }
     float BraceHoldS()          { return g_tune.braceHoldS; }
+
+    bool  UprightGuardOn()      { return g_tune.uprightGuard > 0.5f; }
+    float UprightGraceS()       { const float v = g_tune.uprightGraceS;
+                                  return !(v > 0.10f) ? 0.10f : (v > 30.f ? 30.f : v); }
+    float UprightRateRad()      { const float v = g_tune.uprightRateRad;
+                                  return !(v > 0.05f) ? 0.05f : (v > 20.f ? 20.f : v); }
+    float UprightMinRad()       { const float v = g_tune.uprightMinRad;
+                                  return !(v > 0.002f) ? 0.002f : (v > 0.5f ? 0.5f : v); }
+    bool  FollowRagGuardOn()    { return g_tune.followRagGuard > 0.5f; }
+
+    float FollowRagGraceS()     { const float v = g_tune.followRagGraceS;
+                                  return !(v > 0.10f) ? 0.10f : (v > 30.f ? 30.f : v); }
+
+    bool  PoseSmoothOn()        { return g_tune.poseSmooth > 0.5f; }
+    float PoseSpikeDeg()        { const float v = g_tune.poseSpikeDeg;
+                                  return !(v > 0.5f) ? 0.5f : (v > 90.f ? 90.f : v); }
+    float PoseSpikeU()          { const float v = g_tune.poseSpikeU;
+                                  return !(v > 0.05f) ? 0.05f : (v > 20.f ? 20.f : v); }
+    float PoseSmoothMs()        { const float v = g_tune.poseSmoothMs;
+                                  return !(v > 0.f) ? 0.f : (v > 200.f ? 200.f : v); }
+    bool  PoseSpikeLogOn()      { return g_tune.poseSpikeLog > 0.5f; }
+    float PoseSpikeKinkU()      { const float v = g_tune.poseSpikeKinkU;
+                                  return !(v > 0.1f) ? 0.1f : (v > 50.f ? 50.f : v); }
+    float PoseSpikeRangeU()     { const float v = g_tune.poseSpikeRangeU;
+                                  return !(v > 100.f) ? 100.f : (v > 10000.f ? 10000.f : v); }
+    bool  HopLogOn()            { return g_tune.hopLog > 0.5f; }
+    float HopLogU()             { const float v = g_tune.hopLogU; return v > 0.f && std::isfinite(v) ? v : 0.5f; }
+    float HopSnapU()            { const float v = g_tune.hopSnapU; return v > 0.f && std::isfinite(v) ? v : 0.f; }
+
+    bool  LegSetOn()            { return g_tune.legSet > 0.5f; }
+    float LegSetThighMult()     { const float v = g_tune.legSetThighMult;  return !(v > 0.25f) ? 0.25f : (v > 5.f ? 5.f : v); }
+    float LegSetCalfMult()      { const float v = g_tune.legSetCalfMult;   return !(v > 0.25f) ? 0.25f : (v > 5.f ? 5.f : v); }
+    float LegSetThighBaseU()    { const float v = g_tune.legSetThighBaseU; return !(v > 0.5f) ? 0.5f : (v > 20.f ? 20.f : v); }
+    float LegSetCalfBaseU()     { const float v = g_tune.legSetCalfBaseU;  return !(v > 0.5f) ? 0.5f : (v > 20.f ? 20.f : v); }
+    float LegSetThighReach()    { const float v = g_tune.legSetThighReach; return !(v > 0.05f) ? 0.05f : (v > 1.6f ? 1.6f : v); }
+    bool  LegSetCalfToSoleOn()  { return g_tune.legSetCalfToSole > 0.5f; }
+    float LegSetAnkleU()        { const float v = g_tune.legSetAnkleU;     return !(v > 0.f) ? 0.f : (v > 20.f ? 20.f : v); }
+    bool  LegSetShapeOn()       { return g_tune.legSetShape > 0.5f; }
+    int   LegSetBuildsPerFrame(){ const float v = g_tune.legSetBuildsPerFrame;
+                                  return !(v > 1.f) ? 1 : (v > 16.f ? 16 : static_cast<int>(v + 0.5f)); }
+    bool  LegSetLogOn()         { return g_tune.legSetLog > 1.5f || (g_tune.legSetLog > 0.5f && g_tune.logVerbose > 0.5f); }
+
+    bool  WcBodyOn()            { return g_tune.wcBody > 0.5f; }
+    int   WcBodyBuildsPerFrame(){ const float v = g_tune.wcBodyBuildsPerFrame;
+                                  return !(v > 1.f) ? 1 : (v > 16.f ? 16 : static_cast<int>(v + 0.5f)); }
+    bool  WcBodyLogOn()         { return g_tune.wcBodyLog > 1.5f || (g_tune.wcBodyLog > 0.5f && g_tune.logVerbose > 0.5f); }
+    float WcBodyScale()         { const float v = g_tune.wcBodyScale;      return !(v == v) ? 1.f : (v < 0.2f ? 0.2f : (v > 2.f ? 2.f : v)); }
+    bool  WcBodyKeepOffsetOn()  { return g_tune.wcBodyKeepOffset > 0.5f; }
+    bool  WcBuildingEarlyOn()   { return g_tune.wcBuildingEarly > 0.5f; }
+    bool  WcHeadThirdOn()       { return g_tune.wcHeadThird > 0.5f; }
+
+    float WcChestProudU()       { const float v = g_tune.wcChestProudU;    return !(v == v) ? 0.f : (v < 0.f ? -1.f : (v > 3.f ? 3.f : v)); }
+    bool  WcChestRideOn()       { return g_tune.wcChestRide > 0.5f; }
+    bool  WcNeckOn()            { return g_tune.wcNeck > 0.5f; }
+    int   WcWornLevel()         { const float v = g_tune.wcWorn;           return !(v > 0.5f) ? 0 : (v > 3.5f ? 4 : (v > 2.5f ? 3 : (v > 1.5f ? 2 : 1))); }
+    float WcWornReachU()        { const float v = g_tune.wcWornReachU;     return !(v == v) ? 4.f : (v < 0.f ? 0.f : (v > 8.f ? 8.f : v)); }
+
+    static bool PcwGateOpen()   { return !UserSettings::PcwOff() && (PcwCheck::g_open.load(std::memory_order_relaxed) || PcwRule::KeyOff(g_tune.pcwCheck)); }
+    bool  RigWorldOn()          { return g_tune.rigWorld > 0.5f && PcwGateOpen(); }
+    bool  RigWorldAsked()       { return g_tune.rigWorld > 0.5f && !UserSettings::PcwOff(); }
+    bool  RigWorldLogOn()       { return g_tune.rigWorldLog > 1.5f || (g_tune.rigWorldLog > 0.5f && g_tune.logVerbose > 0.5f); }
+    int   RigWorldBuildsPerFrame(){ const float v = g_tune.rigWorldBuildsPerFrame;
+                                  return !(v > 1.f) ? 1 : (v > 8.f ? 8 : static_cast<int>(v + 0.5f)); }
+    bool  RigWorldFloorOn()     { return g_tune.rigWorldFloor > 0.5f; }
+    bool  RigWorldPlayerSetOn() { return g_tune.rigWorldPlayerSet > 0.5f; }
+    bool  RigWorldArmsOn()      { return g_tune.rigWorldArms > 0.5f; }
+    bool  RigWorldHeadOn()      { return g_tune.rigWorldHead > 0.5f; }
+    bool  RigWorldLegsOn()      { return g_tune.rigWorldLegs > 0.5f; }
+    int   RigWorldLimbPoseMode(){ const float v = g_tune.rigWorldLimbPose;
+                                  return !(v > 0.5f) ? 0 : (v > 1.5f ? 2 : 1); }
+    float RigWorldOffsetBlendS(){ const float v = g_tune.rigWorldOffsetBlendS; return v > 0.f && std::isfinite(v) ? v : 0.f; }
+    bool  RigWorldBreastOn()    { return g_tune.rigWorldBreast > 0.5f; }
+
+    bool  RigWorldPlaceAtRestOn(){ return g_tune.rigWorldPlaceAtRest > 0.5f; }
+    float RigWorldJumpU()       { const float v = g_tune.rigWorldJumpU;       return v >= 0.f ? v : -1.f; }
+    float RigWorldJumpPlayerU() { const float v = g_tune.rigWorldJumpPlayerU; return v >= 0.f ? v : -1.f; }
+    bool  RigWorldFloorDownOn() { return g_tune.rigWorldFloorDown > 0.5f; }
+    bool  RigWorldFloorDeepOn() { return g_tune.rigWorldFloorDeep > 0.5f; }
+    bool  RigWorldFloorUnderHerOn() { return g_tune.rigWorldFloorUnderHer > 0.5f; }
+    bool  RigWorldFloorFromLimbsOn() { return g_tune.rigWorldFloorFromLimbs > 0.5f; }
+    bool  PcwSplitLogOn()       { return g_tune.pcwSplitLog > 0.5f; }
+    bool  RigWorldLimbsFromPassOn() { return g_tune.rigWorldLimbsFromPass > 0.5f; }
+    int   RigWorldRoomShareLevel() { return g_tune.rigWorldRoomShare > 0.5f ? 1 : 0; }
+    int   EquipZoneRuleLevel()  { const float v = g_tune.equipZoneRule; return !(v == v) ? 1 : (v > 0.5f ? 1 : 0); }
+    float EquipVerifyEarlyS()   { const float v = g_tune.equipVerifyEarlyS; return (v > 0.f && v < 1.2f) ? v : 0.f; }
+    float HandoverDelayS()      { const float v = g_tune.handoverDelayS; return v > 0.f ? v : 0.f; }
+    int   WcHipFitLevel()       { return g_tune.wcHipFit > 1.5f ? 2 : g_tune.wcHipFit > 0.5f ? 1 : 0; }
+    float WcHipFitOutU()        { const float v = g_tune.wcHipFitOutU; return !(v == v) ? 0.3f : (v > 0.f ? v : 0.f); }
+    bool  WcButtFitWorkerOn()   { return g_tune.wcButtFitWorker > 0.5f; }
+    bool  WcWornRigUnderOn()    { return g_tune.wcWornRigUnder > 0.5f; }
+    bool  WcWornBeltBandOn()    { return g_tune.wcWornBeltBand > 0.5f; }
+    float WcWornBeltBandU()     { const float v = g_tune.wcWornBeltBandU; return !(v == v) ? 8.f : (v > 0.f ? v : 0.f); }
+    int   RwTagBLevel()         { const float v = g_tune.rwTagB; return !(v > 0.5f) ? 0 : (v > 1.5f ? 2 : 1); }
+    bool  RwHugVoteOn()         { return g_tune.rwHugVote > 0.5f; }
+    bool  RwHugRowsOn()         { return g_tune.rwHugRows > 0.5f; }
+    int   RwHugRowsFitLevel()   { const float v = g_tune.rwHugRowsFit; return v > 2.5f ? 3 : (v > 1.5f ? 2 : (v > 0.5f ? 1 : 0)); }
+    int   RwHugFitStyle()       { const float v = g_tune.rwHugFitStyle; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  ApiChokeEnabled()     { return !(g_tune.apiChoke <= 0.5f); }
+    int   RwHugRowsDevPreset()  { const float v = g_tune.rwHugRowsDev; return (v > 0.5f && v < 10.5f) ? static_cast<int>(v + 0.5f) : 0; }
+    bool  WpnTagSplitOn()       { return g_tune.wpnTagSplit > 0.5f; }
+    float WpnTagHookFrac()      { const float v = g_tune.wpnTagHookFrac; return !(v == v) ? 0.3f : (v < 0.05f ? 0.05f : (v > 0.9f ? 0.9f : v)); }
+    bool  HandoverWhileHeldOn() { const float v = g_tune.handoverWhileHeld; return !(v == v) || v > 0.5f; }
+    int   RipDeferFrames()      { const float v = g_tune.ripDeferFrames; return !(v >= 1.f) ? 0 : static_cast<int>(v < 1.0e6f ? v : 1.0e6f); }
+    int   EquipMeshClassLevel() { const float v = g_tune.equipMeshClass; return !(v > 0.5f) ? 0 : (v > 1.5f ? 2 : 1); }
+    float EquipMeshPlugMaxR()   { const float v = g_tune.equipMeshPlugMaxR; return !(v == v) ? 8.f : (v > 0.f ? v : 0.f); }
+    float SbNipRodS()           { const float v = g_tune.sbNipRod; return v > 0.f ? (v < 0.05f ? 0.05f : (v > 0.9f ? 0.9f : v)) : 0.f; }
+    int   SbNipRodJoint()       { const float v = g_tune.sbNipRodJoint; return !(v > 0.5f) ? 0 : (v > 1.5f ? 2 : 1); }
+    float SbNipRodCone()        { const float v = g_tune.sbNipRodCone; return !(v == v) ? 0.35f : (v < 0.01f ? 0.01f : (v > 1.5f ? 1.5f : v)); }
+    float SbNipRodTau()         { const float v = g_tune.sbNipRodTau; return !(v == v) ? 1.f : (v < 0.f ? 0.f : (v > 1.f ? 1.f : v)); }
+    float SbNipRodSoft()        { const float v = g_tune.sbNipRodSoft; return !(v == v) ? 1.f : (v < 0.01f ? 0.01f : (v > 1.f ? 1.f : v)); }
+    bool  LmDiskPreReadAllOn()  { return g_tune.lmDiskPreReadAll > 0.5f; }
+    bool  SbFitGridOn()         { return g_tune.sbFitGrid > 0.5f; }
+    bool  WcHipTopRuleOn()      { return g_tune.wcHipTopRule > 0.5f; }
+    float WcHipBuryScale()      { const float v = g_tune.wcHipBuryScale; return !(v > 0.f) ? 0.25f : (v > 1.f ? 1.f : v); }
+    bool  SbFitWorkerOn()       { return g_tune.sbFitWorker > 0.5f; }
+    float SbFitWorkerPing()     { const float v = g_tune.sbFitWorkerPing; return !(v == v) ? 0.f : v; }
+    bool  HbModelOn()           { return g_tune.hbModel > 0.5f; }
+
+    float HbBlockerPullU()      { const float v = g_tune.hbBlockerPullU; return std::isfinite(v) ? v : 0.f; }
+    float HbBlockerPullNow()    { return HbModelOn() ? HbBlockerPullU() : 0.f; }
+    int   RigWorldTestMode()    { const float v = g_tune.rigWorldTest;     return !(v > 0.5f) ? 0 : (v > 1.5f ? 2 : 1); }
+    bool  RigWorldTestHandsOn() { return g_tune.rigWorldTestHands > 0.5f; }
+    int   RigWorldTestStrands() { const float v = g_tune.rigWorldTestStrands;
+                                  return !(v > 1.f) ? 1 : (v > 32.f ? 32 : static_cast<int>(v + 0.5f)); }
+    int   RigWorldTestLinks()   { const float v = g_tune.rigWorldTestLinks;
+                                  return !(v > 2.f) ? 2 : (v > 24.f ? 24 : static_cast<int>(v + 0.5f)); }
+    float RigWorldTestMassKg()  { const float v = g_tune.rigWorldTestMassKg;
+                                  return !(v == v) ? 0.02f : (v < 0.005f ? 0.005f : (v > 1.f ? 1.f : v)); }
+    int   RigWorldTestFreezeMode(){ const float v = g_tune.rigWorldTestFreeze;
+                                  return !(v > 0.5f) ? 0 : (v > 2.5f ? 3 : (v > 1.5f ? 2 : 1)); }
+    int   RigWorldTestBodyMode(){ return g_tune.rigWorldTestBody > 0.5f ? 1 : 0; }
+    float RigWorldTestFloorLiftU(){ const float v = g_tune.rigWorldTestFloorLiftU;
+                                  return !(v > 0.f) ? 0.f : (v > 2000.f ? 2000.f : v); }
+
+    bool  PcwOverlapLogOn()     { return g_tune.pcwOverlapLog > 0.5f; }
+    bool  PcwDealByCostOn()     { return g_tune.pcwDealByCost > 0.5f; }
+    float RigWorldRoomFloorRecastU() { const float v = g_tune.rigWorldRoomFloorRecastU; return v > 0.f ? v : 0.f; }
+    bool  PcwWorkerCcdOn()      { return g_tune.pcwWorkerCcd > 0.5f; }
+    bool  PcwWorkDriveOn()      { return g_tune.pcwWorkDrive > 0.5f; }
+    bool  RigWorldRoomWorkerOn() { return g_tune.rigWorldRoomWorker > 0.5f; }
+    bool  RwPreStepLiveOn()     { return g_tune.rwPreStepLive > 0.5f; }
+    bool  RwPostStepLiveOn()    { return g_tune.rwPostStepLive > 0.5f; }
+    int   RigWorldTestPostMode(){ const float v = g_tune.rigWorldTestPost;
+                                  return !(v > 0.5f) || !TestSeq::Running() ? 0 : (v > 1.5f ? 2 : 1); }
+
+    std::uint32_t WcHipTagBBits() { const float v = g_tune.wcHipTagB; return !(v > 0.f) ? 0u : (v >= 65535.f ? 65535u : static_cast<std::uint32_t>(v + 0.5f)); }
+    bool  RigWorldRoomFloorRayProbeOn() { return g_tune.rigWorldRoomFloorRayProbe > 0.5f; }
+    bool  PcwLeanOn()           { return g_tune.pcwLean > 0.5f; }
+
+    int   PcwLeanMask()         { const float v = g_tune.pcwLeanMask; return std::isnan(v) ? 127 : (!(v > 0.f) ? 0 : (v >= 127.f ? 127 : static_cast<int>(v + 0.5f))); }
+    bool  RigWorldRoomStuckPerWorldOn() { return g_tune.rigWorldRoomStuckPerWorld > 0.5f; }
+
+    int   PcwSeatLog()          { const float v = g_tune.pcwSeatLog; return !(v >= 0.5f) ? 0 : (v >= 1.5f ? 2 : 1); }
+    int   PcwSeatSpinUs()       { const float v = g_tune.pcwSeatSpinUs; return !(v > 0.f) ? 0 : (v >= 20000.f ? 20000 : static_cast<int>(v + 0.5f)); }
+    bool  PcwSeatRoomOn()       { return g_tune.pcwSeatRoom > 0.5f; }
+
+    bool  RigWorldIdleDryOn()   { return g_tune.rigWorldIdleDry > 0.5f; }
+    bool  RigWorldLogSpreadOn() { return g_tune.rigWorldLogSpread > 0.5f; }
+
+    bool  SbOwnSkinCensusOn()   { return g_tune.sbOwnSkinCensus > 0.5f; }
+
+    int   SbOwnSkinLevel()      { const float v = g_tune.sbOwnSkin; return !(v >= 0.5f) ? 0 : (v < 1.5f ? 1 : 2); }
+    bool  SbOwnSkinFollowOn()   { return g_tune.sbOwnSkinFollow > 0.5f; }
+    bool  SbOwnSkinButtOn()     { return g_tune.sbOwnSkinButt > 0.5f; }
+    bool  HeelFixPairedOn()     { return !(g_tune.heelFixPaired <= 0.5f); }
+    bool  EyeShutOn()           { return !(g_tune.eyeShut <= 0.5f); }
+
+    bool  ApiWordOn()           { return !(g_tune.apiWord <= 0.5f); }
+    float ApiWordBarU(int a_group)
+    {
+        float v = 0.f;
+        switch (a_group) {
+        case TouchWordRule::kGHead:     v = g_tune.apiWordHeadU;     break;
+        case TouchWordRule::kGChest:    v = g_tune.apiWordChestU;    break;
+        case TouchWordRule::kGTrunk:    v = g_tune.apiWordTrunkU;    break;
+        case TouchWordRule::kGOpening:  v = g_tune.apiWordOpeningU;  break;
+        case TouchWordRule::kGBreast:   v = g_tune.apiWordBreastU;   break;
+        case TouchWordRule::kGButt:     v = g_tune.apiWordButtU;     break;
+        case TouchWordRule::kGThigh:    v = g_tune.apiWordThighU;    break;
+        case TouchWordRule::kGUpperArm: v = g_tune.apiWordUpperArmU; break;
+        case TouchWordRule::kGCalf:     v = g_tune.apiWordCalfU;     break;
+        case TouchWordRule::kGForearm:  v = g_tune.apiWordForearmU;  break;
+        case TouchWordRule::kGFoot:     v = g_tune.apiWordFootU;     break;
+        case TouchWordRule::kGHand:     v = g_tune.apiWordHandU;     break;
+        case TouchWordRule::kGEye:      return ApiWordEyeU();
+        default:                        return 0.f;
+        }
+        return TouchWordRule::Knob(v, 0.05f, 50.f, TouchWordRule::kGentleU[a_group]);
+    }
+    float ApiWordFirmX()        { return TouchWordRule::Knob(g_tune.apiWordFirmX, 1.f, 20.f, TouchWordRule::kFirmX); }
+    float ApiWordGentleS()      { return TouchWordRule::Knob(g_tune.apiWordGentleS, 0.f, 10.f, TouchWordRule::kGentleS); }
+    float ApiWordJumpU()        { return TouchWordRule::Knob(g_tune.apiWordJumpU, 1.f, 1000.f, TouchWordRule::kJumpU); }
+
+    float ApiWordFirmU(int a_group)
+    {
+        float v = 0.f;
+        switch (a_group) {
+        case TouchWordRule::kGHead:     v = g_tune.apiWordHeadFirmU;     break;
+        case TouchWordRule::kGChest:    v = g_tune.apiWordChestFirmU;    break;
+        case TouchWordRule::kGTrunk:    v = g_tune.apiWordTrunkFirmU;    break;
+        case TouchWordRule::kGOpening:  v = g_tune.apiWordOpeningFirmU;  break;
+        case TouchWordRule::kGBreast:   v = g_tune.apiWordBreastFirmU;   break;
+        case TouchWordRule::kGButt:     v = g_tune.apiWordButtFirmU;     break;
+        case TouchWordRule::kGThigh:    v = g_tune.apiWordThighFirmU;    break;
+        case TouchWordRule::kGUpperArm: v = g_tune.apiWordUpperArmFirmU; break;
+        case TouchWordRule::kGCalf:     v = g_tune.apiWordCalfFirmU;     break;
+        case TouchWordRule::kGForearm:  v = g_tune.apiWordForearmFirmU;  break;
+        case TouchWordRule::kGFoot:     v = g_tune.apiWordFootFirmU;     break;
+        case TouchWordRule::kGHand:     v = g_tune.apiWordHandFirmU;     break;
+        case TouchWordRule::kGEye:      return ApiWordEyeU();
+        default:                        return std::numeric_limits<float>::quiet_NaN();
+        }
+        return TouchWordRule::FirmKnob(v, 0.05f, 200.f);
+    }
+    float ApiWordEyeU()
+    {
+        const float v = g_tune.apiWordEyeU;
+        if (!std::isfinite(v)) return TouchWordRule::kEyeU;
+        if (!(v > 0.f)) return 0.f;
+        return v < 0.05f ? 0.05f : (v > 50.f ? 50.f : v);
+    }
+    bool  ApiWordRunCarryOn()   { return !(g_tune.apiWordRunCarry <= 0.5f); }
+    bool  ApiWordTapGentleOn()  { return !(g_tune.apiWordTapGentle <= 0.5f); }
+    bool  ApiWordSwingOn()      { return !(g_tune.apiWordSwing <= 0.5f); }
+    float ApiWordSwingU()       { return TouchWordRule::Knob(g_tune.apiWordSwingU, 0.05f, 50.f, TouchWordRule::kSwingU); }
+    float ApiWordSwingFirmU()   { return TouchWordRule::Knob(g_tune.apiWordSwingFirmU, 0.05f, 200.f, TouchWordRule::kSwingFirmU); }
+    float ApiWordDentFirmU()
+    {
+        const float v = g_tune.apiWordDentFirmU;
+        if (!std::isfinite(v)) return TouchWordRule::kDentFirmU;
+        if (!(v > 0.f)) return 0.f;
+        return v < 0.05f ? 0.05f : (v > 200.f ? 200.f : v);
+    }
+    bool  ApiWordPushFirmOn()   { return !(g_tune.apiWordPushFirm <= 0.5f); }
+    bool  ApiWordFurnitureOn()  { return !(g_tune.apiWordFurniture <= 0.5f); }
+    bool  ApiMouthByStageOn()   { return !(g_tune.apiMouthByStage <= 0.5f); }
+    bool  ApiRawGraceOn()       { return !(g_tune.apiRawGrace <= 0.5f); }
+    bool  ApiGrabHeldNodeOn()   { return g_tune.apiGrabHeldNode > 0.5f; }
+    bool  EquipUndressMarkOn()  { return !(g_tune.equipUndressMark <= 0.5f); }
+
+    bool  HpGenRestFromFileOn() { return !(g_tune.hpGenRestFromFile <= 0.5f); }
+    float HtWaterFloatAlive()
+    {
+        const float v = g_tune.htWaterFloatAlive;
+        if (!std::isfinite(v)) return 1.f;
+        return v > 0.f ? v : 0.f;
+    }
+
+    float HtWaterLift()
+    {
+        const float v = g_tune.htWaterLift;
+        if (!std::isfinite(v)) return 1.f;
+        return v > 0.f ? (v < 1.f ? v : 1.f) : 0.f;
+    }
+    bool  HeelFixDownOn()       { return !(g_tune.heelFixDown <= 0.5f); }
+    bool  SbLayoutOn()          { return g_tune.sbLayout > 0.5f; }
+
+    int   SbOwnSkinAllLevel()   { const float v = g_tune.sbOwnSkinAll; return !(v >= 0.5f) ? 0 : (v < 1.5f ? 1 : 2); }
+    bool  SbOwnSkinFollowPlayerOn() { return !(g_tune.sbOwnSkinFollowPlayer <= 0.5f); }
+
+    int   SbOwnLipsLevel()      { const float v = g_tune.sbOwnLips; return std::isnan(v) ? 2 : (!(v >= 0.5f) ? 0 : (v < 1.5f ? 1 : 2)); }
+    float LipRiseMs()           { const float v = g_tune.lipRiseMs; return v >= 0.f ? v : 0.f; }
+    float LipFallMs()           { const float v = g_tune.lipFallMs; return v >= 0.f ? v : 0.f; }
+    float LipMorphShare()       { const float v = g_tune.lipMorphShare; return !(v >= 0.f) ? 0.f : (v > 1.f ? 1.f : v); }
+    float LipMorphDepthU()      { const float v = g_tune.lipMorphDepthU; return std::isfinite(v) ? v : 0.3f; }
+
+    bool  LipCapsV2On()         { return !(g_tune.lipCapsV2 <= 0.5f); }
+    bool  LipPushV2On()         { return g_tune.lipPushV2 > 0.5f; }
+    float LipFwdShare()         { const float v = g_tune.lipFwdShare; return v >= 0.f ? v : 0.f; }
+    float LipNeighbourK()       { const float v = g_tune.lipNeighbourK; return !(v >= 0.f) ? 0.f : (v > 1.f ? 1.f : v); }
+    bool  LipApproachOn()       { return g_tune.lipApproach > 0.5f; }
+    float LipApproachOpen()     { const float v = g_tune.lipApproachOpen; return !(v >= 0.f) ? 0.f : (v > 1.f ? 1.f : v); }
+    float LipApproachFarU()     { const float v = g_tune.lipApproachFarU; return std::isfinite(v) ? v : 3.f; }
+    float LipApproachNearU()    { const float v = g_tune.lipApproachNearU; return std::isfinite(v) ? v : 0.6f; }
+    bool  LipCapsFollowMorphOn() { return !(g_tune.lipCapsFollowMorph <= 0.5f); }
+    bool  LipTalkYieldOn()      { return !(g_tune.lipTalkYield <= 0.5f); }
+
+    bool  LipCapsV3On()         { return !(g_tune.lipCapsV3 <= 0.5f); }
+    bool  LipPushV3On()         { return !(g_tune.lipPushV3 <= 0.5f); }
+    float LipUpShare()          { const float v = g_tune.lipUpShare; return v >= 0.f ? v : 0.f; }
+    float LipDownShare()        { const float v = g_tune.lipDownShare; return v >= 0.f ? v : 0.f; }
+    float LipMorphHold()        { const float v = g_tune.lipMorphHold; return !(v >= 0.f) ? 0.f : (v > 1.f ? 1.f : v); }
+
+    bool  LipCapsV4On()         { return !(g_tune.lipCapsV4 <= 0.5f); }
+    bool  LipDirV4On()          { return !(g_tune.lipDirV4 <= 0.5f); }
+    bool  LipShareV4On()        { return !(g_tune.lipShareV4 <= 0.5f); }
+    float LipShareK()           { const float v = g_tune.lipShareK; return !(v >= 0.f) ? 0.f : (v > 1.f ? 1.f : v); }
+    bool  LipMouthSensorOn()    { return !(g_tune.lipMouthSensor <= 0.5f); }
+    float LipPartStartU()       { const float v = g_tune.lipPartStartU; return std::isnan(v) ? 0.15f : (v >= 0.f ? v : 0.f); }
+    float LipPartFullU()        { const float v = g_tune.lipPartFullU; return std::isnan(v) ? 0.6f : (v >= 0.f ? v : 0.f); }
+    float MouthTeethAah()       { const float v = g_tune.mouthTeethAah; return std::isnan(v) ? 1.f : (!(v >= 0.f) ? 0.f : (v > 1.f ? 1.f : v)); }
+    float LipSensorNearU()      { const float v = g_tune.lipSensorNearU; return v >= 0.f ? v : 0.f; }
+
+    bool  LipTouchFollowOn()    { return !(g_tune.lipTouchFollow <= 0.5f); }
+    bool  LipTeethFirstOn()     { return !(g_tune.lipTeethFirst <= 0.5f); }
+    bool  LipSlideDirOn()       { return !(g_tune.lipSlideDir <= 0.5f); }
+    bool  LipCornerMapOn()      { return !(g_tune.lipCornerMap <= 0.5f); }
+
+    bool  LipCornerRideOn()     { return g_tune.lipCornerRide > 0.5f; }
+    float LipCornerDirDeg()     { const float v = g_tune.lipCornerDirDeg; return v > 0.f ? v : 0.f; }
+    float LipCornerShare()      { const float v = g_tune.lipCornerShare; return std::isnan(v) ? 1.f : (v > 0.f ? v : 0.f); }
+    bool  LipCornerPairOn()     { return g_tune.lipCornerPair > 0.5f; }
+    bool  LipCornerLogOn()      { return g_tune.lipCornerLog > 0.5f; }
+    bool  LipCornerAlongSkinOn() { return !(g_tune.lipCornerAlongSkin <= 0.5f); }
+    bool  LipCornerFadePastOn() { return !(g_tune.lipCornerFadePast <= 0.5f); }
+
+    bool  LipOpenGradedOn()     { return !(g_tune.lipOpenGraded <= 0.5f); }
+    float LipOpenHalfU()        { const float v = g_tune.lipOpenHalfU; return !std::isfinite(v) ? 0.15f : (v >= 0.f ? v : 0.f); }
+    float LipOpenFullU()        { const float v = g_tune.lipOpenFullU; return !std::isfinite(v) ? 0.6f : (v >= 0.f ? v : 0.f); }
+    bool  LipCornerOShapeOn()   { return !(g_tune.lipCornerOShape <= 0.5f); }
+    float LipOUpNextU()         { const float v = g_tune.lipOUpNextU; return !std::isfinite(v) ? 0.38f : (v >= 0.f ? v : 0.f); }
+    float LipOUpEdgeU()         { const float v = g_tune.lipOUpEdgeU; return !std::isfinite(v) ? 1.1f : (v >= 0.f ? v : 0.f); }
+    float LipODnNextU()         { const float v = g_tune.lipODnNextU; return !std::isfinite(v) ? 1.17f : (v >= 0.f ? v : 0.f); }
+    float LipODnEdgeU()         { const float v = g_tune.lipODnEdgeU; return !std::isfinite(v) ? 0.6f : (v >= 0.f ? v : 0.f); }
+    float LipCornerFadePastU()  { const float v = g_tune.lipCornerFadePastU; return std::isfinite(v) ? v : 3.f; }
+    int   LipCornerFadeWide()   { const float v = LipCornerFadePastU(); return v >= 2.5f ? 3 : (v >= 1.5f ? 2 : (v >= 0.65f ? 1 : 0)); }
+
+    float LipOSideInU()         { const float v = g_tune.lipOSideInU; return std::isfinite(v) ? v : 0.6f; }
+    bool  LipTalkEngineOn()     { return !(g_tune.lipTalkEngine <= 0.5f); }
+    int   MouthReassertMode()   { const float v = g_tune.mouthReassert; return std::isnan(v) ? 1 : (v >= 1.5f ? 2 : (v > 0.5f ? 1 : 0)); }
+
+    bool  EyeTouchOn()          { return !(g_tune.eyeTouch <= 0.5f); }
+    int   EyeProbeMode()        { return g_tune.eyeProbe >= 1.5f ? 2 : 1; }
+    float EyeTouchU()           { const float v = g_tune.eyeTouchU; return std::isfinite(v) ? v : 0.f; }
+    float EyeExitU()            { const float v = g_tune.eyeExitU; return std::isfinite(v) ? v : 0.5f; }
+    float EyeCloseRate()        { const float v = g_tune.eyeCloseRate; return (std::isfinite(v) && v > 0.f) ? v : 25.f; }
+    float EyeOpenRate()         { const float v = g_tune.eyeOpenRate; return (std::isfinite(v) && v > 0.f) ? v : 3.f; }
+    float EyeOutU()             { const float v = g_tune.eyeOutU; return std::isfinite(v) ? v : 0.3f; }
+    float EyeSensorR()          { const float v = g_tune.eyeSensorR; return !std::isfinite(v) ? 0.8f : (v >= 0.f ? v : 0.f); }
+    float EyeHalfW()            { const float v = g_tune.eyeHalfW; return !std::isfinite(v) ? 0.7f : (v >= 0.f ? v : 0.f); }
+    float EyeDx()               { const float v = g_tune.eyeDx; return std::isfinite(v) ? v : 0.3f; }
+    float EyeDy()               { const float v = g_tune.eyeDy; return std::isfinite(v) ? v : 0.f; }
+    float EyeDz()               { const float v = g_tune.eyeDz; return std::isfinite(v) ? v : 0.f; }
+    bool  EyeSwapLROn()         { return g_tune.eyeSwapLR > 0.5f; }
+    bool  EyeLogOn()            { return g_tune.eyeLog > 0.5f; }
+
+    bool  WcHipRideOn()         { return !(g_tune.wcHipRide <= 0.5f); }
+    float WcHipRideTopW()       { const float v = g_tune.wcHipRideTopW; return std::isfinite(v) ? v : 0.f; }
+    float WcHipRideLowW()       { const float v = g_tune.wcHipRideLowW; return std::isfinite(v) ? v : 1.f; }
+    bool  WcHipTopByNameOn()    { return g_tune.wcHipTopByName > 0.5f; }
+
+    float MouthEnterCornerU()   { const float v = g_tune.mouthEnterCornerU; return std::isfinite(v) ? v : 0.47f; }
+
+    bool  WcFitKeepLastOn()     { return !(g_tune.wcFitKeepLast <= 0.5f); }
+
+    bool  GenBendPlayerFrameOn()   { return !(g_tune.genBendPlayerFrame <= 0.5f); }
+    bool  GenBendPlayerLiveLvlOn() { return !(g_tune.genBendPlayerLiveLvl <= 0.5f); }
+    bool  TuneFramePollOn()        { return !(g_tune.tuneFramePoll <= 0.5f); }
+
+    bool  PlanckPassengerLogOn()   { return !(g_tune.planckPassengerLog <= 0.5f); }
+    bool  HeelNodeLogOn()          { return !(g_tune.heelNodeLog <= 0.5f); }
+    bool  PlanckPickupOn()         { return g_tune.planckPickup > 0.5f; }
+    bool  FloorDrivenOnlyOn()      { return g_tune.floorDrivenOnly > 0.5f; }
+    int   PassengerHandsOffLevel() { const float v = g_tune.passengerHandsOff; return !std::isfinite(v) ? 2 : (v >= 1.5f ? 2 : (v > 0.5f ? 1 : 0)); }
+    bool  PassengerHandsOffOn()    { return PassengerHandsOffLevel() > 0; }
+
+    int   PlanckSpinResetLevel()   { const float v = g_tune.planckSpinReset; return !std::isfinite(v) ? 2 : (v >= 1.5f ? 2 : (v > 0.5f ? 1 : 0)); }
+    bool  PcwTenantDriftLogOn() { return !(g_tune.pcwTenantDriftLog <= 0.5f); }
+
+    int   ScanStepsCount()      { const float v = g_tune.scanSteps; return !(v >= 0.5f) ? 5 : (v >= 60.f ? 60 : static_cast<int>(v + 0.5f)); }
+
+    bool  ApiChokeNotifyOn()    { return !(g_tune.apiChokeNotify <= 0.5f); }
+    bool  EyeMfgInstantOn()     { return !(g_tune.eyeMfgInstant <= 0.5f); }
+
+    int   LipCornerWallMode()   { const float v = g_tune.lipCornerWall; return !std::isfinite(v) ? 3 : (v >= 2.5f ? 3 : (v >= 1.5f ? 2 : (v > 0.5f ? 1 : 0))); }
+
+    bool  LipOwnTouchOn()       { return !(g_tune.lipOwnTouch <= 0.5f); }
+
+    bool  LipRecOn()            { return g_tune.lipRec > 0.5f; }
+    bool  MouthGateOn()         { return !(g_tune.mouthGate <= 0.5f); }
+    float MouthGateSizeU()      { const float v = g_tune.mouthGateSizeU; return std::isfinite(v) ? v : 10.f; }
+
+    float PelvisFollowKnob()    { return g_tune.pelvisFollow; }
+
+    bool  WcBreastFitOn()       { return !(g_tune.wcBreastFit <= 0.5f); }
+    float WcBreastFitOutU()     { const float v = g_tune.wcBreastFitOutU; return !std::isfinite(v) ? 0.3f : (v < 0.f ? 0.f : v); }
+
+    bool  WcButtFitCostOn()     { return !(g_tune.wcButtFitCost <= 0.5f); }
+    float WcButtTopSpine()      { const float v = g_tune.wcButtTopSpine; return !std::isfinite(v) ? 0.45f : (v < 0.f ? 0.f : (v > 1.f ? 1.f : v)); }
+    bool  WcHipFitCoverOn()     { return !(g_tune.wcHipFitCover <= 0.5f); }
+    bool  WcSkinRowCoverOn()    { return !(g_tune.wcSkinRowCover <= 0.5f); }
+    bool  WcBreastFitAsyncOn()  { return !(g_tune.wcBreastFitAsync <= 0.5f); }
+
+    bool  WcEpFitOn()           { return !(g_tune.wcEpFit <= 0.5f); }
+    float WcEpAvgU()            { const float v = g_tune.wcEpAvgU; return std::isfinite(v) ? v : 0.25f; }
+    float WcEpTopU()            { const float v = g_tune.wcEpTopU; return !std::isfinite(v) ? 0.5f : (v < 0.f ? 0.f : v); }
+    bool  WcEpRingGuardOn()     { return !(g_tune.wcEpRingGuard <= 0.5f); }
+    bool  WcBreastFitMirrorOn() { return !(g_tune.wcBreastFitMirror <= 0.5f); }
+
+    float BodyFollowThighTopKnob() { return g_tune.bodyFollowThighTop; }
+    float BodyFollowWaistKnob()    { return g_tune.bodyFollowWaist; }
+    float BodyFollowShoulderKnob() { return g_tune.bodyFollowShoulder; }
+
+    bool  PushFaceGuardOn()   { return !(g_tune.pushFaceGuard <= 0.5f); }
+    float PushFaceAngleDeg()  { const float v = g_tune.pushFaceAngle; return std::isfinite(v) ? v : 45.f; }
+    bool  PushFaceHeldInOn()  { return !(g_tune.pushFaceHeldIn <= 0.5f); }
+    float PushFaceFrontU()    { const float v = g_tune.pushFaceFrontU; return std::isfinite(v) ? v : 10.f; }
+    bool  PcwWithMtpOn()        { return g_tune.pcwWithMtp > 0.5f; }
+    bool  PivCacheOwnerOn()     { return !(g_tune.pivCacheOwner <= 0.5f); }
+
+    bool  SbLayoutShellsOn()    { return !(g_tune.sbLayoutShells <= 0.5f); }
+    bool  SbLayoutDepthDialsOn() { return !(g_tune.sbLayoutDepthDials <= 0.5f); }
+    bool  SbMassLayBOn()         { return !(g_tune.sbMassLayB <= 0.5f); }
+    bool  SbFirmNipSoftOn()      { return !(g_tune.sbFirmNipSoft <= 0.5f); }
+    float SbLayoutSkinOut(int a_ring) {
+        const float v = a_ring == 1 ? g_tune.sbLayoutSkinOutMid : a_ring == 2 ? g_tune.sbLayoutSkinOutTip : a_ring == 3 ? g_tune.sbLayoutSkinOutNip : g_tune.sbLayoutSkinOutBase;
+        return std::isfinite(v) ? v : 0.f;
+    }
+
+    bool  RigWorldRoomBodyWinsOn() { return !(g_tune.rigWorldRoomBodyWins <= 0.5f); }
+    float RigWorldRoomBodyWinsK()  { const float v = g_tune.rigWorldRoomBodyWinsK; return (v > 0.f) ? v : 2.f; }
+
+    bool  PcwOneOn()            { return g_tune.pcwOne > 0.5f && PcwGateOpen(); }
+
+    int   PcwOneLevelAsked()    { const float v = g_tune.pcwOne;           return !(v > 0.5f) || UserSettings::PcwOff() ? 0 : (v > 1.5f ? 2 : 1); }
+    int   PcwOneLevel()         { const int n = PcwOneLevelAsked();         return n && PcwGateOpen() ? n : 0; }
+
+    int   PcwOthersLevel()      { const float v = g_tune.pcwOthers;        return !(v > 0.5f) ? 0 : (v > 2.5f ? 3 : (v > 1.5f ? 2 : 1)); }
+
+    int   PcwOthersSoftLevel()  { const float v = g_tune.pcwOthersSoft;    return !(v > 0.5f) ? 0 : (v > 2.5f ? 3 : (v > 1.5f ? 2 : 1)); }
+
+    int   RigWorldRoomProbeLevel()  { const float v = g_tune.rigWorldRoomProbe; return !(v > 0.5f) ? 0 : (v > 1.5f ? 2 : 1); }
+    float RigWorldRoomProbeRangeU() { const float v = g_tune.rigWorldRoomProbeRangeU; return !(v == v) ? 350.f : (v < 35.f ? 35.f : (v > 1400.f ? 1400.f : v)); }
+
+    int   RigWorldRoomFactsLevel()  { const float v = g_tune.rigWorldRoomFacts; return !(v > 0.5f) ? 0 : 1; }
+
+    int   RigWorldRoomPinLevel()    { const float v = g_tune.rigWorldRoomPin; return !(v > 0.5f) ? 0 : (v > 1.5f ? 2 : 1); }
+
+    int   RigWorldRoomSelfTestRounds() { const float v = g_tune.rigWorldRoomSelfTest; return (v == v && v > -2.0e9f && v < 2.0e9f) ? static_cast<int>(v) : 0; }
+    bool  RigWorldRoomQualityFixed() { return g_tune.rigWorldRoomQuality > 0.5f; }
+
+    int   RigWorldRoomLevel() { const float v = g_tune.rigWorldRoom; return v > 2.5f ? 3 : (v > 1.5f ? 2 : (v > 0.5f ? 1 : 0)); }
+    bool  RigWorldRoomFloorOn() { return g_tune.rigWorldRoomFloor > 0.5f; }
+    float RigWorldRoomReachU() { const float v = g_tune.rigWorldRoomReachU; return !std::isfinite(v) ? 350.f : (v > 0.f ? v : 0.f); }
+    bool  RigWorldRoomDoorHoldOn() { return g_tune.rigWorldRoomDoorHold > 0.5f; }
+    bool  RigWorldRoomPlainProbeOn() { return g_tune.rigWorldRoomPlainProbe > 0.5f; }
+    bool  RigWorldRoomFloorGroundOn() { return g_tune.rigWorldRoomFloorGround > 0.5f; }
+    bool  RigWorldRoomOneWayOn() { return g_tune.rigWorldRoomOneWay > 0.5f; }
+    bool  RigWorldRoomStuckOn() { return g_tune.rigWorldRoomStuck > 0.5f; }
+    float RigWorldRoomStuckU()  { const float v = g_tune.rigWorldRoomStuckU; return (v >= 0.f) ? (v < 1000.f ? v : 1000.f) : 12.f; }
+    bool  RigWorldRoomSphereOn() { return g_tune.rigWorldRoomSphere > 0.5f; }
+    bool  RigWorldRoomStuckBornOn() { return g_tune.rigWorldRoomStuckBorn > 0.5f; }
+    int   RigWorldRoomStuckBornLevel() {
+        const float v = g_tune.rigWorldRoomStuckBorn;
+        return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0);
+    }
+    bool  RigWorldRoomStuckSideOn() { return g_tune.rigWorldRoomStuckSide > 0.5f; }
+
+    int   RigWorldRoomSoftHoldMode() { const float v = g_tune.rigWorldRoomSoftHold; return !(v == v) ? 2 : (v > 1.5f ? 2 : (v > 0.5f ? 1 : 0)); }
+    float RigWorldRoomSoftHoldU()    { const float v = g_tune.rigWorldRoomSoftHoldU; return (v >= 0.f) ? (v < 1000.f ? v : 1000.f) : 1.f; }
+    float RigWorldRoomSoftHoldK()    { const float v = g_tune.rigWorldRoomSoftHoldK; return (v > 0.f) ? v : 2.f; }
+
+    int   RigWorldRoomSoftHoldToi()  { return SoftToiRule::Setting(g_tune.rigWorldRoomSoftHoldToi); }
+
+    int   RigWorldRoomEntry()        { return EntryRule::Setting(g_tune.rigWorldRoomEntry); }
+    bool  RigWorldLandProbeOn() { return g_tune.rigWorldLandProbe > 0.5f; }
+    bool  RigWorldLandPinOn()   { return g_tune.rigWorldLandPin > 0.5f; }
+    bool  RigWorldFreeOwnOn()   { return g_tune.rigWorldFreeOwn > 0.5f; }
+    bool  RigWorldTenantUnpinOn() { return g_tune.rigWorldTenantUnpin > 0.5f; }
+    int   RigWorldLandLevel()   { const float v = g_tune.rigWorldLand; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  RigWorldLandUnderOn() { return g_tune.rigWorldLandUnder > 0.5f; }
+    bool  RigWorldRoomMoveProbeOn() { return g_tune.rigWorldRoomMoveProbe > 0.5f; }
+    int   RigWorldRoomMoveLevel() { const float v = g_tune.rigWorldRoomMove; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    int   RigWorldPlayerBodyLevel() { const float v = g_tune.rigWorldPlayerBody; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    int   PcwCreaturesLevel()   { const float v = g_tune.pcwCreatures; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  RigWorldFarParkOn()   { return g_tune.rigWorldFarPark > 0.5f; }
+    bool  PcwBreastGameOn()     { return g_tune.pcwBreastGame > 0.5f || !PcwGateOpen(); }
+    bool  PushStepLiftProbeOn() { return g_tune.pushStepLiftProbe > 0.5f; }
+    int   SheathFitLevel()      { const float v = g_tune.sheathFit; return v > 2.5f ? 3 : (v > 1.5f ? 2 : (v > 0.5f ? 1 : 0)); }
+    int   WpnPhysLevel()        { const float v = g_tune.wpnPhys; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    int   WpnBackLevel()        { const float v = g_tune.wpnBack; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    int   WpnHeldLevel()        { const float v = g_tune.wpnHeld; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  WcWornAsyncOn()       { return g_tune.wcWornAsync > 0.5f; }
+    bool  WcWornReuseOn()       { return g_tune.wcWornReuse > 0.5f; }
+    bool  WcNeckPartOn()        { return g_tune.wcNeckPart > 0.5f; }
+    bool  WcWornSkinOn()        { return g_tune.wcWornSkin > 0.5f; }
+    float WcWornSinkW()         { const float v = g_tune.wcWornSinkW; return v > 0.f && std::isfinite(v) ? v : 4.f; }
+    float HiggsMinPhysFps()     { const float v = g_tune.higgsMinPhysFps; return v > 0.f && std::isfinite(v) ? v : -1.f; }
+
+    int   PhysStepsMode()       { const float v = g_tune.physSteps; return !(v >= 0.5f) ? 0 : 2; }
+    float PhysStepsOneAboveFps(){ const float v = g_tune.physStepsOneAboveFps; return v > 0.f && std::isfinite(v) ? v : 0.f; }
+    bool  PhysStepsCountFramesOn() { return !(g_tune.physStepsCountFrames < 0.5f); }
+    float PhysStepsThreeBelowFps() { const float v = g_tune.physStepsThreeBelowFps; return std::isnan(v) ? 30.f : (!(v > 0.f) ? 0.f : (std::isfinite(v) ? v : 30.f)); }
+
+    int   SpineWatchMode()      { const float v = g_tune.spineWatch; return !(v > 0.5f) ? 0 : (v > 2.5f ? 3 : (v > 1.5f ? 2 : 1)); }
+    float SpineWatchHz()        { const float v = g_tune.spineWatchHz;     return v > 0.f && std::isfinite(v) ? v : 4.f; }
+    float SpineWatchS()         { const float v = g_tune.spineWatchS;      return v > 0.f && std::isfinite(v) ? v : 20.f; }
+    float SpineWatchRangeU()    { const float v = g_tune.spineWatchRangeU; return v > 0.f && std::isfinite(v) ? v : 700.f; }
+
+    bool  CalibFurnSitStateOn()  { return g_tune.calibFurnSitState > 0.5f; }
+    bool  PushIdleBreakOn()      { return g_tune.pushIdleBreak > 0.5f; }
+    bool  PushIdleBreakDrawnOn() { return g_tune.pushIdleBreakDrawn > 0.5f; }
+    int   PivLatchCheckMode()    { const float v = g_tune.pivLatchCheck; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    float PivLatchTolFrac()      { const float v = g_tune.pivLatchTolPct; return v > 0.f && std::isfinite(v) ? v / 100.f : 0.005f; }
+    bool  PivLatchCleanOn()      { return g_tune.pivLatchClean > 0.5f; }
+    float PivLatchCleanTol()     { const float v = g_tune.pivLatchCleanTol; return v > 0.f && std::isfinite(v) ? v : 0.0005f; }
+    int   WcWornF6()             { return g_tune.wcWornF6 > 0.5f ? 1 : 0; }
+    float WcWornGrooveU()        { const float v = g_tune.wcWornGrooveU; return v > 0.f && std::isfinite(v) ? v : 0.f; }
+
+    bool  DressGateOn()          { return g_tune.dressGate > 0.5f; }
+    float DressGateDropU()       { const float v = g_tune.dressGateDropU;       return (v >= 0.f && v <= 10.f) ? v : (v > 10.f ? 10.f : (v < 0.f ? 0.f : 8.0f)); }
+    float DressGateDropLegacyU() { const float v = g_tune.dressGateDropLegacyU; return (v >= 0.f && v <= 10.f) ? v : (v > 10.f ? 10.f : (v < 0.f ? 0.f : 7.5f)); }
+    bool  DressGateTouchOn()     { return !(g_tune.dressGateTouch < 0.5f); }
+    int   PrivateShapesLevel()   { const float v = g_tune.privateShapes; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  CloneScaleFixOn()      { return g_tune.cloneScaleFix > 0.5f; }
+    bool  ShapeCensusOn()        { return g_tune.shapeCensus > 0.5f; }
+
+    int   PjAirLevel()           { const float v = g_tune.pjAir; return v > 1.5f ? 2 : (v > 0.5f ? 1 : 0); }
+    bool  PjAirLogOn()           { return g_tune.pjAirLog > 0.5f; }
+    int   WcWornPlate()          { const float v = g_tune.wcWornPlate; return v > 1.5f ? 2 : (v > 0.5f ? 1 : (v == v ? 0 : 1)); }
+    float WpnHz()               { const float v = g_tune.wpnHz; return v > 0.f && std::isfinite(v) ? v : 0.5f; }
+    float WpnDamping()          { const float v = g_tune.wpnDamping; return v >= 0.f && std::isfinite(v) ? v : 0.5f; }
+    float WpnConeRad()          { const float v = g_tune.wpnConeDeg; return (v >= 0.f && std::isfinite(v) ? (std::min)(v, 180.f) : 20.f) * 0.0174532925f; }
+    float WpnTwistRad()         { const float v = g_tune.wpnTwistDeg; return (v >= 0.f && std::isfinite(v) ? (std::min)(v, 180.f) : 6.f) * 0.0174532925f; }
+    float WpnMassKg(int cls)    {
+        static constexpr float kDef[4] = { 2.f, 0.5f, 1.5f, 2.f };
+        const int   c = cls < 0 || cls > 3 ? 0 : cls;
+        const float v = c == 0 ? g_tune.wpnMassSword : (c == 1 ? g_tune.wpnMassDagger : (c == 2 ? g_tune.wpnMassAxe : g_tune.wpnMassMace));
+        return v > 0.f && std::isfinite(v) ? v : kDef[c];
+    }
+    float WpnMassScbKg()        { const float v = g_tune.wpnMassScb; return v > 0.f && std::isfinite(v) ? v : 0.5f; }
+    float WpnHiltRU()           { const float v = g_tune.wpnHiltR; return v > 0.f && std::isfinite(v) ? v : 1.4f; }
+    bool  WpnOwnLegsOn()        { return !(g_tune.wpnOwnLegs <= 0.5f); }
+    int   WpnOwnLegsLevel()     { const float v = g_tune.wpnOwnLegs; return !std::isfinite(v) ? 3 : (v >= 2.5f ? 3 : (v >= 1.5f ? 2 : (v >= 0.5f ? 1 : 0))); }
+    bool  WpnSleepCbpcOn()      { return !(g_tune.wpnSleepCbpc <= 0.5f); }
+    float WpnSleepU()           { const float v = g_tune.wpnSleepU; return v > 0.f && std::isfinite(v) ? v : 3500.f; }
+    float WpnWakeU()            { const float v = g_tune.wpnWakeU; return v > 0.f && std::isfinite(v) ? v : 3150.f; }
+    float WpnBoundRU(int cls)   {
+        static constexpr float kDef[4] = { 1.6f, 1.5f, 2.1f, 2.1f };
+        const int   c = cls < 0 || cls > 3 ? 0 : cls;
+        const float v = c == 0 ? g_tune.wpnBoundRSword : (c == 1 ? g_tune.wpnBoundRDagger : (c == 2 ? g_tune.wpnBoundRAxe : g_tune.wpnBoundRMace));
+        return v > 0.f && std::isfinite(v) ? v : kDef[c];
+    }
+
+    bool  HoldGuardOn()         { return g_tune.holdGuard > 0.5f &&
+                                         (Ini::FeatureSetDontMoveGuard() || Restraint::GuardRequired()); }
+
+    bool  HiggsTagFixOn()       { return g_tune.higgsTagFix > 0.5f; }
+    float HiggsTagRestS()       { const float v = g_tune.higgsTagRestS; return !(v > 0.f) ? 0.f : (v > 30.f ? 30.f : v); }
+    float HiggsTagRestU()       { const float v = g_tune.higgsTagRestU; return !(v > 1.f) ? 1.f : (v > 1000.f ? 1000.f : v); }
+    bool  HiggsTagWhileHeldOn() { return g_tune.higgsTagWhileHeld > 0.5f; }
+    float HoldGuardMode()       { const float v = g_tune.holdGuard;
+                                  return (v >= 3.5f) ? 4.f : ((v >= 2.5f) ? 3.f : ((v >= 1.5f) ? 2.f : 1.f)); }
     bool  ReDriveEnabled()      { return g_tune.reDrive > 0.5f; }
-    // Node name -> per-bone multiplier. Table-driven so the 18 knobs and the 18 ragdoll
-    // bones cannot drift apart: a name that is not in this table returns 1.0 (stock),
-    // which is the safe answer for beast tails, seeds, or any future extra body.
+
+    int ReDriveIndexOf(const char* nodeName)
+    {
+        if (!nodeName) return -1;
+        static const char* kNodes[kReDriveBoneCount] = {
+            "NPC COM [COM ]",        "NPC Spine [Spn0]",      "NPC Spine1 [Spn1]",     "NPC Spine2 [Spn2]",
+            "NPC Neck [Neck]",       "NPC Head [Head]",
+            "NPC R UpperArm [RUar]", "NPC R Forearm [RLar]",  "NPC R Hand [RHnd]",
+            "NPC L UpperArm [LUar]", "NPC L Forearm [LLar]",  "NPC L Hand [LHnd]",
+            "NPC R Thigh [RThg]",    "NPC R Calf [RClf]",     "NPC R Foot [Rft ]",
+            "NPC L Thigh [LThg]",    "NPC L Calf [LClf]",     "NPC L Foot [Lft ]",
+        };
+        for (int i = 0; i < kReDriveBoneCount; ++i)
+            if (std::strcmp(kNodes[i], nodeName) == 0) return i;
+        return -1;
+    }
+
     float ReDriveFor(const char* nodeName)
     {
         if (!nodeName) return 1.f;
@@ -1284,6 +2908,7 @@ namespace ObjectHold {
     float PlanckGainHier()      { return g_tune.planckGainHier; }
     float PlanckGainVel()       { return g_tune.planckGainVel; }
     float PlanckGainPos()       { return g_tune.planckGainPos; }
+    float PlanckSelfCollideNpc() { return g_tune.planckSelfCollideNpc; }
     float ArmProbe()            { return g_tune.armProbe; }
     float LegProbe()            { return g_tune.legProbe; }   // v25 the foot probe
     float DriveDamping()        { return g_tune.driveDamping; }
@@ -1364,6 +2989,11 @@ namespace ObjectHold {
         if (r == 6) return g_tune.lmNeutArmChord;   // upperArms
         return 0.f;
     }
+    float LmNeutLimbChordLegacy(int r) {
+        if (r == 5) return g_tune.lmLegacyNeutLegChord;   // thighs
+        if (r == 6) return g_tune.lmLegacyNeutArmChord;   // upperArms
+        return 0.f;
+    }
     float LmNeutLimbChordM(int r) {                 // MALE mirror (2026-08-21)
         if (r == 5) return g_tune.lmNeutMLegChord;  // thighs
         if (r == 6) return g_tune.lmNeutMArmChord;  // upperArms
@@ -1379,6 +3009,7 @@ namespace ObjectHold {
         o[0]=g_tune.lmBrHK; o[1]=g_tune.lmBrMidZ0; o[2]=g_tune.lmBrCupSat;
         o[3]=g_tune.lmBrSagLo; o[4]=g_tune.lmBrSagHi;
     }
+    float LmBrCupSatLegacy()    { return g_tune.lmLegacyBrCupSat; }
     void  LmNeutralPos(int i, float o[3]) {
         // idx order matches kUvLandmarks: nipple, brUp, brDn, chest, belly, waist, butt
         const float* t = nullptr;
@@ -1394,6 +3025,30 @@ namespace ObjectHold {
         if (i < 0 || i > 6) { o[0] = o[1] = o[2] = 0.f; return; }
         t = v[i];
         o[0] = t[0]; o[1] = t[1]; o[2] = t[2];
+    }
+    void  LmNeutralPosLegacy(int i, float o[3]) {
+
+        const float v[7][3] = {
+            { g_tune.lmLegacyNeutNipX,   g_tune.lmLegacyNeutNipY,   g_tune.lmLegacyNeutNipZ   },
+            { g_tune.lmLegacyNeutBrUpX,  g_tune.lmLegacyNeutBrUpY,  g_tune.lmLegacyNeutBrUpZ  },
+            { g_tune.lmLegacyNeutBrDnX,  g_tune.lmLegacyNeutBrDnY,  g_tune.lmLegacyNeutBrDnZ  },
+            { g_tune.lmLegacyNeutChestX, g_tune.lmLegacyNeutChestY, g_tune.lmLegacyNeutChestZ },
+            { g_tune.lmLegacyNeutBellyX, g_tune.lmLegacyNeutBellyY, g_tune.lmLegacyNeutBellyZ },
+            { g_tune.lmLegacyNeutWaistX, g_tune.lmLegacyNeutWaistY, g_tune.lmLegacyNeutWaistZ },
+            { g_tune.lmLegacyNeutButtX,  g_tune.lmLegacyNeutButtY,  g_tune.lmLegacyNeutButtZ  },
+        };
+        if (i < 0 || i > 6) { o[0] = o[1] = o[2] = 0.f; return; }
+        o[0] = v[i][0]; o[1] = v[i][1]; o[2] = v[i][2];
+    }
+    void  LmDecoyPos(int i, float o[3]) {
+
+        o[0] = o[1] = o[2] = 0.f;
+        switch (i) {
+        case 0: o[0]=g_tune.lmDecoyNipX;   o[1]=g_tune.lmDecoyNipY;   o[2]=g_tune.lmDecoyNipZ;   break;
+        case 3: o[0]=g_tune.lmDecoyChestX; o[1]=g_tune.lmDecoyChestY; o[2]=g_tune.lmDecoyChestZ; break;
+        case 6: o[0]=g_tune.lmDecoyButtX;  o[1]=g_tune.lmDecoyButtY;  o[2]=g_tune.lmDecoyButtZ;  break;
+        default: break;
+        }
     }
     void  LmNeutralPosM(int i, float o[3]) {
         // MALE mirror (2026-08-21). Same index order as kUvLandmarks; indices 0..2 (the
@@ -1495,17 +3150,28 @@ namespace ObjectHold {
     // (slot < 16, child < 256; both hold: max slot 11, max child kMaxListChildren 24).
     namespace {
         std::unordered_map<std::uint64_t, std::array<float, 7>> s_npcCap;
+
+        std::unordered_map<std::uint64_t, std::array<float, 7>> s_npcCapRole;
+        std::unordered_map<std::uint64_t, int>                  s_npcCapIdxN, s_npcCapRoleN;
         inline std::uint64_t NpcCapKey(std::uint32_t formId, int slot, int child) {
             return (static_cast<std::uint64_t>(formId) << 12)
                  | (static_cast<std::uint64_t>(slot & 0xF) << 8)
                  | static_cast<std::uint64_t>(child & 0xFF);
         }
+        inline std::uint64_t NpcCapRoleKey(std::uint32_t formId, std::uint16_t role) {
+            return (static_cast<std::uint64_t>(formId) << 16) | static_cast<std::uint64_t>(role);
+        }
+        inline std::uint64_t NpcCapSlotKey(std::uint32_t formId, int slot) {
+            return (static_cast<std::uint64_t>(formId) << 4) | static_cast<std::uint64_t>(slot & 0xF);
+        }
     }
-    void ClearNpcCapOverrides() { s_npcCap.clear(); }
+    void ClearNpcCapOverrides() { s_npcCap.clear(); s_npcCapRole.clear(); s_npcCapIdxN.clear(); s_npcCapRoleN.clear(); }
     void AddNpcCapOverride(std::uint32_t formId, int slot, int child,
                            const float a[3], const float b[3], float r)
     {
-        s_npcCap[NpcCapKey(formId, slot, child)] = { a[0], a[1], a[2], b[0], b[1], b[2], r };
+        const bool fresh = s_npcCap.insert_or_assign(NpcCapKey(formId, slot, child),
+                                                     std::array<float, 7>{ a[0], a[1], a[2], b[0], b[1], b[2], r }).second;
+        if (fresh) ++s_npcCapIdxN[NpcCapSlotKey(formId, slot)];
     }
     bool NpcCapOverride(std::uint32_t formId, int slot, int child,
                         float a[3], float b[3], float* r)
@@ -1520,6 +3186,64 @@ namespace ObjectHold {
         return true;
     }
     int NpcCapOverrideCount() { return static_cast<int>(s_npcCap.size()); }
+    void AddNpcCapRoleOverride(std::uint32_t formId, int slot, std::uint16_t role,
+                               const float a[3], const float b[3], float r)
+    {
+        const bool fresh = s_npcCapRole.insert_or_assign(NpcCapRoleKey(formId, role),
+                                                         std::array<float, 7>{ a[0], a[1], a[2], b[0], b[1], b[2], r }).second;
+        if (fresh) ++s_npcCapRoleN[NpcCapSlotKey(formId, slot)];
+    }
+    bool NpcCapRoleOverride(std::uint32_t formId, std::uint16_t role, float a[3], float b[3], float* r)
+    {
+        if (s_npcCapRole.empty()) return false;              // the everyone-else fast path
+        auto it = s_npcCapRole.find(NpcCapRoleKey(formId, role));
+        if (it == s_npcCapRole.end()) return false;
+        const auto& v = it->second;
+        a[0] = v[0]; a[1] = v[1]; a[2] = v[2];
+        b[0] = v[3]; b[1] = v[4]; b[2] = v[5];
+        if (r) *r = v[6];
+        return true;
+    }
+    int NpcCapIndexCount(std::uint32_t formId, int slot) {
+        if (s_npcCapIdxN.empty()) return 0;
+        auto it = s_npcCapIdxN.find(NpcCapSlotKey(formId, slot));
+        return it == s_npcCapIdxN.end() ? 0 : it->second;
+    }
+    int NpcCapRoleCount(std::uint32_t formId, int slot) {
+        if (s_npcCapRoleN.empty()) return 0;
+        auto it = s_npcCapRoleN.find(NpcCapSlotKey(formId, slot));
+        return it == s_npcCapRoleN.end() ? 0 : it->second;
+    }
+    int NpcCapRoleOverrideCount() { return static_cast<int>(s_npcCapRole.size()); }
+
+    namespace {
+        std::unordered_map<std::uint32_t, std::vector<std::string>> s_npcSkipMesh;
+        inline std::string LowerCopy(std::string s) {
+            for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        }
+    }
+    void ClearNpcSkipMesh() { s_npcSkipMesh.clear(); }
+    void AddNpcSkipMesh(std::uint32_t baseFormId, const char* prefix)
+    {
+        if (!baseFormId || !prefix || !*prefix) return;
+        s_npcSkipMesh[baseFormId].push_back(LowerCopy(prefix));
+    }
+    bool NpcSkipMesh(std::uint32_t baseFormId, const char* shapeName)
+    {
+        if (s_npcSkipMesh.empty() || !shapeName || !*shapeName) return false;   // the everyone-else fast path
+        auto it = s_npcSkipMesh.find(baseFormId);
+        if (it == s_npcSkipMesh.end()) return false;
+        for (const auto& p : it->second) {
+            if (_strnicmp(shapeName, p.c_str(), p.size()) == 0) return true;
+        }
+        return false;
+    }
+    int NpcSkipMeshCount() {
+        int n = 0;
+        for (const auto& kv : s_npcSkipMesh) n += static_cast<int>(kv.second.size());
+        return n;
+    }
     float NpcFingerCurlGain()   { return g_tune.npcFingerCurlGain; }
     float NpcFingerCurlDecay()  { return g_tune.npcFingerCurlDecay < 0.f ? 0.f : g_tune.npcFingerCurlDecay; }
     float NpcFingerCurlMax()    { return g_tune.npcFingerCurlMax < 0.f ? 0.f : (g_tune.npcFingerCurlMax > 1.f ? 1.f : g_tune.npcFingerCurlMax); }
@@ -1576,6 +3300,31 @@ namespace ObjectHold {
         return (unsigned)v;
     }
     float HandBoxLeashU()       { return g_tune.handBoxLeashU; }
+
+    int   HandBoxAwayGate()
+    {
+        const float v = g_tune.handBoxAwayGate;
+        if (!(v >= 0.f)) return 2;
+        return v < 0.5f ? 0 : (v < 1.5f ? 1 : 2);
+    }
+    float HandBoxAwayU()
+    {
+        const float v = g_tune.handBoxAwayU;
+        if (!(v >= 3.f)) return (v == v) ? 3.f : 15.f;
+        return v > 200.f ? 200.f : v;
+    }
+    float HandBoxHiggsWandU()
+    {
+        const float v = g_tune.handBoxHiggsWandU;
+        if (!(v >= 5.f)) return (v == v) ? 5.f : 25.f;
+        return v > 200.f ? 200.f : v;
+    }
+    int   HangWatch()
+    {
+        const float v = g_tune.hangWatch;
+        if (!(v == v)) return 1;
+        return v < 0.5f ? 0 : (v < 1.5f ? 1 : 2);
+    }
     // handBoxRebuildFrac semantics, corrected 2026-07-29:
     //   <= 0  -> DISABLED: never rebuild the rig on a scale change (returns an unreachable
     //            fraction). Previously 0 fell through the floor clamp and became 0.02 = 2%, i.e.
@@ -1619,8 +3368,50 @@ namespace ObjectHold {
     // skipped; late-applying heels are picked up the same frame). The console `hf` stays the live override.
     void InitHeelFixDefault() {
         ReloadGrabTune();
+        UserSettings::Say();
         SetHeelFix(g_tune.heelFix > 0.5f);
         logger::info("HeelFix startup default: {} (tuning file heelFix={:.0f}; toggle live with 'hf')",
                      HeelFixEnabled() ? "ON" : "OFF", g_tune.heelFix);
+    }
+
+    bool HeelFixBlendInOn() { return g_tune.heelFixBlendIn > 0.5f; }
+    bool HeelRetLogOn()     { return g_tune.heelRetLog > 0.5f; }
+
+    bool HeelFixSignedOn()  { return g_tune.heelFixSigned > 0.5f; }
+    bool HeelFixScaledOn()  { return g_tune.heelFixScaled > 0.5f; }
+    bool TurnMirrorLogOn()  { return g_tune.turnMirrorLog > 0.5f; }
+
+    bool TurnMirrorKnobOn() { return g_tune.turnMirror > 0.5f; }
+
+    bool TurnMirrorPivotsKnobOn()   { return g_tune.turnMirrorPivots > 0.5f; }
+    bool TurnMirrorChopKnobOn()     { return g_tune.turnMirrorChop > 0.5f; }
+    bool TurnMirrorLiftKnobOn()     { return g_tune.turnMirrorLift > 0.5f; }
+    bool TurnMirrorPelvisWcKnobOn() { return g_tune.turnMirrorPelvisWc > 0.5f; }
+
+    bool LmDiskReuseOn()    { return !(g_tune.lmDiskReuse <= 0.5f); }
+    bool HangWatchDrawnOn() { return !(g_tune.hangWatchDrawn <= 0.5f); }
+    bool LmCheckLightOn()   { return !(g_tune.lmCheckLight <= 0.5f); }
+    bool HeadLeFileOn()     { static const bool s_on = !(g_tune.headLeFile < 0.5f); return s_on; }
+}
+
+#include "PpbCheckParts.h"
+#include <algorithm>
+#include <cstdio>
+#include <memory>
+namespace ObjectHold {
+    void NotBuiltIn(std::vector<std::string>& a_out) {
+        a_out.clear();
+        const auto  built = std::make_unique<GrabTune>();
+        const char* now   = reinterpret_cast<const char*>(&g_tune);
+        for (const auto& [name, p] : Index().byName) {
+            const auto off = reinterpret_cast<const char*>(p) - now;
+            if (off < 0 || off + static_cast<std::ptrdiff_t>(sizeof(float)) > static_cast<std::ptrdiff_t>(sizeof(GrabTune))) continue;
+            const float is = *p, was = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(built.get()) + off);
+            if (is == was || (is != is && was != was)) continue;
+            char s[160];
+            std::snprintf(s, sizeof s, "%s %g (%g)", name.c_str(), static_cast<double>(is), static_cast<double>(was));
+            a_out.emplace_back(s);
+        }
+        std::sort(a_out.begin(), a_out.end());
     }
 }

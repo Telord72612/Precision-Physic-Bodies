@@ -1,36 +1,7 @@
+// RagFrame.h - logs a ragdoll frame by frame (declarations)
 #pragma once
 #include <cstdint>
 
-// ============================================================================
-//  RagFrame — the RAGDOLL ONSET RECEIPT (2026-09-03).
-//
-//  WHY THIS EXISTS. A PPB push-knockdown throws the NPC instead of collapsing
-//  her, and nothing in any log has ever recorded a body VELOCITY, a motion
-//  type, a layer, a knock state or a drive track at the moment it happens. The
-//  three candidate mechanisms (Report/Ragdoll Research Module/02) are ranked
-//  0.28 / 0.27 / 0.18 — i.e. the model cannot pick a winner, and every fix is a
-//  guess until one instrumented knockdown exists. This module IS that
-//  measurement, and its whole design goal is that ONE knockdown names the
-//  mechanism.
-//
-//  ⚠ IT WRITES NOTHING. Every field is read; no body, track, constraint, knob
-//  or engine state is modified anywhere in this file. It is safe to leave armed.
-//
-//  HOW TO READ THE OUTPUT — Report/Ragdoll Research Module/05 §3 is the table.
-//  In short, at F0 (the frame PPB asks for the ragdoll):
-//    · rbOn=1 with rbFrac DECAYING over ~13 frames, pwMaxForce=500 on those
-//      frames, velocities BUILDING rather than spiking, planckBug flipping 1
-//      exactly once at the first rbOn=0 frame          -> H10, the blend-window drive
-//    · a ONE-FRAME |v| step of hundreds-to-thousands of u/s on a single bone,
-//      neighbours at ~35/25/15% of it, violent spin    -> H3, PLANCK's full-strength hit
-//    · bone |v| TRACKING the hand/weapon body's own |v| frame by frame, present
-//      BEFORE F0, deepest-contact bone leading         -> H2, contact velocity transfer
-//
-//  planckBug is PLANCK's OWN watchdog predicate (isPoweredOnly && allNoForce &&
-//  usingRootBone && !IsInRagdollState), evaluated one call AHEAD of PLANCK on
-//  the same generator output — the only way to time its PushActorAway(0), since
-//  PLANCK's own log line carries no timestamp.
-// ============================================================================
 namespace RagFrame {
 
     // The pre-drive hook (PPBHook::ApplyToPoseTrack) hands over the drive-track

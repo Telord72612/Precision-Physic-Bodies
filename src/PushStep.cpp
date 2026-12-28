@@ -1,4 +1,6 @@
+// PushStep.cpp - push, shove, trip and leg sweep
 #include "PushStep.h"
+#include "SceneGate.h"
 #include "PpbTouchAPI.h"
 #include "PpbApi.h"      // CopyContacts — the trunk-pressure scan
 #include "Tuning.h"      // knobs
@@ -6,9 +8,12 @@
 #include "HandBox.h"
 #include "CapFix.h"      // GrabDiag::GetSlotPushDisplacement — the legacy body-vs-node sensor (v4)
 #include "PPBHook.h"     // ArmIK::GetPushSenseGap — the v5 intent-gap sensor (body vs FK'd drive pose)
+#include "CapsuleDescriptor.h"
 #include "RagFrame.h"    // the ragdoll-onset receipt (read-only)
 #include "Ini.h"         // 2.2.0: PPB.ini [Features] bPushWalk / bPushStumble / bShoveRagdoll — the install choices
+#include "FaceRule.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>   // v27: _strnicmp / _stricmp for the get-up probe
@@ -29,15 +34,20 @@ REL::Relocation<Fn_HeadingFromVec>   GetHeadingFromVector{          REL::Offset(
 // u/s (18..90) into the ~0..1 slot was gait roulette: every sprint/ignored-fade since v1.
 using Fn_NormalizeSpeed = float (*)(void* actorState, float uPerS);
 REL::Relocation<Fn_NormalizeSpeed>   ActorState_NormalizeSpeed{     REL::Offset(0x1120AA0) };
+
+using Fn_DenormalizeSpeed = float (*)(void* actorState, float norm);
+REL::Relocation<Fn_DenormalizeSpeed> ActorState_DenormalizeSpeed{   REL::Offset(0x1120B10) };
+static float DenormSpeedFor(RE::Actor* actor, float norm)
+{
+    void* st = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(actor) + 0xB8);
+    return ActorState_DenormalizeSpeed(st, norm);
+}
 static float NormSpeedFor(RE::Actor* actor, float uPerS)
 {
     void* st = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(actor) + 0xB8);
     return ActorState_NormalizeSpeed(st, uPerS);
 }
 
-// ── PLANCK's movement-controller mirrors (github.com/adamhynek/activeragdoll, RE/misc.h) ──
-// Plain virtual interfaces; the compiler does the dispatch. Declaration ORDER is the vtable
-// contract — copied verbatim from the repo the user pointed at (2026-08-29).
 struct IMoveIface { virtual ~IMoveIface() = default; };
 struct IMotionDrivenCtl : IMoveIface {
     virtual void MoveToHigh() = 0;                                   // 01
@@ -83,6 +93,8 @@ inline bool PlannerActive(void* mc)
 struct WalkState {
     int    fallFrames = 0;   // consecutive frames the char controller reported UNSUPPORTED
                              // while a player contact was recent (the fall-ragdoll trigger)
+    double fallTpAtS  = -1.0;
+
     float  dirX = 0.f, dirY = 0.f;    // push direction; v17 STEERS it toward the live push while driving
     // v17: which way she was told to face at engage, so the steering keeps the SAME rule as it turns.
     // true  = rear sector: face the retreat and walk FORWARD.
@@ -207,30 +219,9 @@ struct EngAnchors { EngAnchor h[2]; };   // [0] = R, [1] = L
 std::unordered_map<std::uint32_t, EngAnchors> g_engAnchor;
 constexpr double kAnchorLapseS = 0.5;
 
-// ══ ★ v12 THE TRAVEL SENSOR (user's design, 2026-09-07 evening) ═══════════════════════════════════════
-// "Player's hand contact, start calculating distance of push. Pass 3u, start walking sequence. Pass 10u,
-//  do stumble. No complicated gate, swing, state, just distance from origin on the XP32."
-// At the first player contact we capture every sensed node's position IN HER FRAME (PPBHook publishes it
-// origin-relative and de-yawed, so her walking and turning cancel). Every frame after, the push IS
-// |now - captured| on the touched bone. Nothing else: no animation reference, no baseline EMA, no lever,
-// no growth rate, no peak latch, no hemisphere test, no press gate, no hand-travel gate.
-// Two re-captures, both mechanical rather than tuned: the contact lapsing (a new push is a new origin),
-// and the walk starting (the walk's own gait moves her bones, and that is not the player pushing).
-// ★★ v13 (user): "We don't just track ONE havok joint, we track all of them, so we know what is going on in
-// all the body ... it doesn't matter where the contact is originating." The six he named decide; the thighs
-// are still measured and printed (a hip press lands there) but do not vote, because a leg swings on its own.
 constexpr int kTravelSlots = 8;
-constexpr int kTravelSlot[kTravelSlots] = { 11, 4, 5, 6, 7, 3, 8, 108 };   // COM, Spine0, Spine1 | Spine2, Neck, Head | thighs
-// ★★ v13a (MEASURED 00:16:49, one slight chest push, all eight joints from the same contact):
-//     s11 COM 1.4 | s4 spine0 2.4 | s5 spine1 5.2 | s6 spine2 8.4 | s7 neck 9.5 | s3 head 9.8
-// The head reads SEVEN TIMES the COM for the same push. That is a LEVER, not a bigger push: a chest press
-// pivots her about her hips, and the joints furthest from the pivot travel furthest. Taking the maximum over
-// all six therefore let the HEAD decide every push, and the head crosses the 10 u stumble bar while her COM
-// has barely moved 1.4 u — "a slight push on the chest and she stumbled".
-// The magnitude that means "she is actually being displaced" is the BASE of the trunk. The user's own two
-// examples both read on the base: "spine0 2u and spine1 4u -> walk" and "spine0 20u but head 3u -> ragdoll".
-// So COM/Spine0/Spine1 vote; Spine2/Neck/Head and the thighs stay measured and printed (they are the gradient
-// that will separate a bend from a sweep) but do not set the number. pushStepVoteN raises it hot.
+constexpr int kTravelSlot[kTravelSlots] = { 11, 4, 5, 6, 7, 3, 8, 108 };
+
 constexpr int kTravelVoteMax = 6;
 inline int TravelIdx(int slot) {
     for (int i = 0; i < kTravelSlots; ++i) if (kTravelSlot[i] == slot) return i;
@@ -250,8 +241,46 @@ struct TravelOrigin {
     // v14a THE CROSSING CLOCK: the last time she was still sitting on her animation point. The lever divides
     // the bar by (now - max(capturedS, riseS)), so gate delay and a resting hand are no longer charged to it.
     double riseS = 0.0;
+
+    double ndFirstS = -1.0;
+    float  ndCrossU = 0.f;
+    double breakS   = -1.0;
 };
 std::unordered_map<std::uint32_t, TravelOrigin> g_travel;
+
+struct TravelSay {
+    double      winS{ -1.0 };
+    int         zeroN{ 0 }, slotN{ 0 }, slotSaid{ -9999 };
+    bool        zeroSaid{ false };
+    std::string zeroWhy;
+    std::vector<int> slots;
+};
+std::unordered_map<std::uint32_t, TravelSay> g_travelSay;
+static void TravelSayFlush(std::uint32_t id, TravelSay& s, double nowS, const char* a_when)
+{
+    std::string on;
+    for (int v : s.slots) on += (on.empty() ? "s" : " / s") + std::to_string(v);
+    if (s.zeroN || s.slotN)
+        logger::info("PUSHTRAVEL {:08X} ({}): {} more origin capture(s) that read 0 of {} joints ({}) + {} more 'contact on {}' - each said once per contact above (B107: the "
+                     "same facts, counted)", id, a_when, s.zeroN, kTravelSlots, s.zeroWhy.empty() ? "-" : s.zeroWhy, s.slotN, on.empty() ? "-" : on);
+    s.zeroN = s.slotN = 0;
+    s.winS  = nowS;
+}
+static bool TravelSaySlot(std::uint32_t id, int slot, double nowS)
+{
+    auto& s = g_travelSay[id];
+    bool known = false;
+    for (int v : s.slots) known = known || v == slot;
+    if (!known) { s.slots.push_back(slot); s.slotSaid = slot; return true; }
+    ++s.slotN;
+    if (s.winS < 0.0) s.winS = nowS;
+    if (nowS - s.winS >= 10.0) TravelSayFlush(id, s, nowS, "10 s of this contact");
+    return false;
+}
+
+std::unordered_map<std::uint32_t, std::uint32_t> g_ibEpoch, g_ibEndEpoch;
+
+std::unordered_map<std::uint32_t, std::uint32_t> g_stEpoch;
 
 // Capture (or re-capture) the origin for every sensed bone. Caller holds g_walkMx.
 // `force` re-captures even when one is already live (the walk-start re-anchor).
@@ -262,6 +291,16 @@ static void CaptureTravelOriginLocked(std::uint32_t id, double nowS, bool force,
     const bool lapsed = (nowS - t.lastContactS) > (double)ObjectHold::PushStepOriginHoldS();
     bool any = false;
     for (int i = 0; i < kTravelSlots; ++i) any |= t.have[i];
+    {
+        if (g_travelSay.size() > 64) g_travelSay.clear();
+        auto& sy = g_travelSay[id];
+        if (lapsed && (sy.zeroSaid || sy.slotSaid != -9999 || sy.zeroN || sy.slotN)) {
+            TravelSayFlush(id, sy, nowS, "the last contact ended");
+            sy.zeroSaid = false;
+            sy.slotSaid = -9999;
+            sy.slots.clear();
+        }
+    }
     if (!force && any && !lapsed) { t.lastContactS = nowS; return; }
     int got = 0;
     for (int i = 0; i < kTravelSlots; ++i) {
@@ -274,10 +313,33 @@ static void CaptureTravelOriginLocked(std::uint32_t id, double nowS, bool force,
     }
     t.capturedS = nowS; t.lastContactS = nowS; t.lastMag = 0.f;
     t.riseS = nowS;   // v14a: displacement is zero by definition at a capture
-    t.lockSlot = -1;   // v12c: the next qualifying contact latches the bone for this episode
-    if (why)           // v13a: a null reason = a silent re-capture (the per-frame self-move follow)
-        logger::info("PUSHTRAVEL {:08X} origin captured ({}) — {} of {} joints read; the push is measured from HERE",
-                     id, why, got, kTravelSlots);
+    t.lockSlot = -1;
+
+    if (t.breakS >= 0.0) {
+        logger::info("PUSHWALK {:08X} IDLE BREAK: this push ended with no walk, {:.2f} s after the break ({})", id, nowS - t.breakS,
+                     why ? why : "her own walk");
+        ++g_ibEndEpoch[id];
+    }
+    t.ndFirstS = -1.0;
+    t.ndCrossU = 0.f;
+    t.breakS   = -1.0;
+    if (why) {         // v13a: a null reason = a silent re-capture (the per-frame self-move follow)
+        auto& sy = g_travelSay[id];
+        if (got == 0 && sy.zeroSaid) {
+            ++sy.zeroN;
+            sy.zeroWhy = why;
+            if (sy.winS < 0.0) sy.winS = nowS;
+            if (nowS - sy.winS >= 10.0) TravelSayFlush(id, sy, nowS, "10 s of this contact");
+        } else {
+            logger::info("PUSHTRAVEL {:08X} origin captured ({}) — {} of {} joints read; the push is measured from HERE{}",
+                         id, why, got, kTravelSlots, got == 0 ? " (B107: a capture reading 0 joints is said once per contact; its repeats are counted)" : "");
+            if (got == 0) {
+                sy.zeroSaid = true;
+                sy.zeroWhy  = why;
+                if (sy.winS < 0.0) sy.winS = nowS;
+            }
+        }
+    }
 }
 
 // How far the touched bone has travelled from its captured origin, and in which WORLD direction.
@@ -317,27 +379,64 @@ static bool EquipSettleActive(std::uint32_t id, double nowS)
     return it != g_equipSettle.end() && (nowS - it->second.stampS) < (double)w;
 }
 
-// ★★ v36 (user ruling 2026-09-12): the FURNITURE half of the gate, and WHY — so a stand-down receipt names its real
-// reason. `feetPath` = the caller is the leg-sweep lift (or the unsupported fall), not a push:
-//   BUSY (sitting / sleeping / working / getting up) blocks BOTH paths.
-//   LEAN blocks the PUSH path only — "someone leaning against something is really stable, but will still fall if their
-//   legs are swept" — unless pushStepFurnLean 2 (fully free, v35's behaviour).
-// A cache read of ArmIK::PushFurnitureVerdict — no 3D, safe in the 0x5E0885 movement hook. Legacy lever: no furniture gate.
-// (Dialogue / conversation is deliberately NOT a gate — user ruling 2026-09-12; report 39 §3's dialogue design is dropped.)
+struct FaceRec {
+    FaceRule::Look look;
+    char           name[40]  = {};
+    char           first[64] = {};
+};
+std::unordered_map<std::uint32_t, FaceRec> g_face;
+std::mutex                                 g_faceMx;
+struct FaceCensus {
+    int looks = 0, in = 0, out = 0, held = 0, heldNow = 0, keptIn = 0;
+    int node[FaceRule::kNodeCount] = {};
+    int refused[2] = {};
+};
+FaceCensus g_faceCensus;
+static constexpr const char* kFaceKind[2] = { "the PUSH (walk / idle break / PushPress / stumble / knockdown)", "the LEG SWEEP / the UNSUPPORTED FALL" };
+
+static __declspec(noinline) bool FaceRefuses(RE::Actor* a, int kind)
+{
+    if (!a || !ObjectHold::PushFaceGuardOn()) return false;
+    const int           k  = kind ? 1 : 0;
+    const std::uint32_t id = a->GetFormID();
+    std::scoped_lock    lk(g_faceMx);
+    auto it = g_face.find(id);
+    if (it == g_face.end() || !FaceRule::Refuses(&it->second.look, true)) return false;
+    FaceRule::Look&    L   = it->second.look;
+    const std::uint8_t bit = static_cast<std::uint8_t>(1u << k);
+    if (!(L.saidRefused & bit)) {
+        L.saidRefused |= bit;
+        ++g_faceCensus.refused[k];
+        logger::info("PUSHFACE {:08X} '{}' REFUSED {} - she was OUT OF VIEW when this contact began ({:.0f} deg from your view's forward, cone {:.0f} each side; her "
+                     "centre {:.1f} u from the view's origin; {:.2f} s ago; first contact: {}) | said once per contact; {:.2f} s off her = a new look",
+                     id, it->second.name, kFaceKind[k], L.angleDeg, ObjectHold::PushFaceAngleDeg(), L.distU, NowS() - L.firstS, it->second.first,
+                     ObjectHold::PushStepOriginHoldS());
+    }
+    return true;
+}
+static __declspec(noinline) const char* FaceBlock(RE::Actor* a, bool feetPath)
+{
+    return FaceRefuses(a, feetPath ? 1 : 0) ? "she was OUT OF VIEW when this contact began (pushFaceGuard - B102: a push reaction only for an NPC in front of you)" : nullptr;
+}
+
 static const char* PushFurnitureBlock(RE::Actor* a, bool feetPath)
 {
-    if (!a || !ObjectHold::PushStepFurnSitState()) return nullptr;
+    if (!a) return nullptr;
+    if (!ObjectHold::PushStepFurnSitState()) return FaceBlock(a, feetPath);
     const std::uint8_t v = ArmIK::PushFurnitureVerdict(a);
     if (v == ArmIK::kFurnBusy) return "she is IN FURNITURE (sitting / sleeping / working)";
     if (v == ArmIK::kFurnLean && !feetPath && !ObjectHold::PushStepFurnLeanPush())
         return "she is LEANING (stable against a push; a leg sweep still takes her)";
-    return nullptr;
+
+    return FaceBlock(a, feetPath);
 }
 
 static bool PushReactionsBlocked(RE::Actor* a, bool feetPath = false)
 {
     if (!a) return false;
-    if (PpbApi::IsExcludedActor(a)) return true;   // ★★★ 2026-09-13: children and mannequins never react to a push
+    if (PpbApi::IsMannequinActor(a)) return true;
+
+    if (GrabDiag::IsWerewolfActor(a)) return true;
     if (ObjectHold::PushStepCombatGate()   != 0.f && a->IsInCombat())   return true;
     if (ObjectHold::PushStepKillMoveGate() != 0.f && a->IsInKillMove()) return true;
     if (EquipSettleActive(a->GetFormID(), NowS())) return true;   // v29d: an equip is not a push
@@ -377,14 +476,7 @@ static float TravelBarOffsetFor(int slot, bool driving)
     }
     return o;
 }
-// ★★ v13 THE WHOLE-BODY READING (user's spec). The decision is the LARGEST movement-from-animation-point
-// across the six voting joints since the hand touched her — the contact location is irrelevant to it, exactly
-// as the user specified ("it doesn't matter where the contact is originating"). Returns false until at least
-// ★ v29c THE THREE RUNGS OF ONE NODE (user 2026-09-11: "the ladder is 10/20/35, let's make it 10/30/40 for head and
-// neck. keep everything else as is"). TravelBarOffsetFor shifts all three rungs together, so it cannot express that.
-// An override is the ABSOLUTE bar for that node's rung; 0 keeps the shared rung + the node's all-rung offset. The
-// driving-only terms are re-added on top of an override (they cancel her own gait, not the player's push), and the
-// ladder is clamped so no knob can invert it.
+
 static void TravelBarsFor(int slot, bool driving, float& walk, float& stumble, float& rag)
 {
     const float off = TravelBarOffsetFor(slot, driving);
@@ -547,8 +639,37 @@ struct LiftState {
     double quietLogS    = 0.0;             // throttle for the not-a-lift-zone watch line
     double comLogS      = 0.0;             // v29b: throttle for the pelvis-bar receipt
     double needSinceS   = 0.0;             // v29e: last frame she was DOWN or SEATED — the floor wait's deadline runs from here
+    std::int8_t getupDriven = -1;
 };
 std::unordered_map<std::uint32_t, LiftState> g_lift;
+
+struct LiftGuard {
+    float  pos[3]      = { 0.f, 0.f, 0.f };
+    double posS        = 0.0;
+    bool   posOk       = false;
+    bool   feetOk      = false;
+    bool   tpOn        = false;
+    bool   tpSaid      = false;
+    double tpAtS       = 0.0;
+    double tpUntilS    = 0.0;
+    float  tpJumpU     = 0.f;
+    bool   tpBody      = false;
+    float  body[3]     = { 0.f, 0.f, 0.f };
+    bool   bodyOk      = false;
+    float  win[2]      = { 0.f, 0.f };
+    double winT0       = 0.0;
+    bool   winOk       = false;
+    float  speedU      = -1.f;
+    float  speedN      = -1.f;
+    bool   runOn       = false;
+    bool   runSaid     = false;
+    double runSinceS   = 0.0;
+    bool   refusedSaid = false;
+    double fallSaidAtS = -1.0;
+};
+std::unordered_map<std::uint32_t, LiftGuard> g_liftGuard;
+std::atomic<bool> s_liftGuardLive{ false };
+constexpr double  kRunWinS = 0.10;
 
 // ── v28 LIFT ZONE geometry (2026-09-10) ──────────────────────────────────────────────────────────────
 // User: "Higher thigh contact is for a push/shove, anything lower than mid thigh is for a leg lift, and if
@@ -604,22 +725,18 @@ static float SegSegClosest(const float p1[3], const float q1[3], const float p2[
     if (s1) *s1 = sN;
     return std::sqrt(V3Dist2(c1, c2));
 }
-// Where along her thigh a slot-8 contact sits: *fracOut = 0 at the hip .. 1 at the knee. Returns how the
-// point was found: 1 = the player's probe (its nearest point on the contacted capsule), 2 = the contacted
-// capsule's centre, 3 = the whole-bone rod's centre (child 0 and no probe), 0 = her thigh did not read.
-// The palm is not in CopyProbes (orifice ruling 2026-09-06), so a HAND contact also tries HIGGS's live
-// palm box.
-// ★ v29 THE COLLISION CAPSULE DECIDES THE THIGH (user 2026-09-10: "thigh split is different capsule ... Use the collision
-// capsule, we own them"). Every ring child counts by its IDENTITY: bit N of pushStepLiftThighMask = child N credits a lift
-// (default 112 = C4 mid thigh, C5 lower thigh, C6 knee; C1 groin, C2 hip-glute fold, C3 upper thigh push). Only the ROD
-// (child 0, the bone core inside the rings) is placed by the hand's position along it.
-// ⚠ v28's "C4 sits ~0.60 hip->knee" was the COMPILED default capsule; the live dial puts C4 at 0.41-0.56 (report 37 §2.1),
-// and clamping the probe to a capsule made v28 a name rule anyway.
+
 static bool ThighChildLifts(int child)
 {
     if (child <= 0 || child > 30) return false;
     const int m = (int)ObjectHold::PushStepLiftThighMask();
     return ((m >> child) & 1) != 0;
+}
+
+static bool ThighRoleLifts(const CapsuleDescriptor::FamilyDesc* nf, bool left, int child)
+{
+    const CapsuleDescriptor::ChildDesc* cd = nf ? CapsuleDescriptor::ChildIn(nf, 8, left, child) : nullptr;
+    return cd && (cd->flags & CapsuleDescriptor::kLiftZone) != 0;
 }
 static int ThighContactFrac(RE::Actor* actor, const PPBAPI::PpbTouchContact& ct,
                             const PpbApi::ProbeView* pv, int np, float* fracOut)
@@ -663,7 +780,8 @@ static int ThighContactFrac(RE::Actor* actor, const PPBAPI::PpbTouchContact& ct,
     }
     if (wantCls == 0) {                                   // the palm: HIGGS's own hand box, read live
         GrabDiag::ObjBoxU ob{};
-        if (GrabDiag::HandSlabBoxU(ct.wand == 1, ob)) {
+
+        if (!HandBox::HiggsAway(ct.wand == 1 ? 1 : 0) && !HandBox::HandLost(ct.wand == 1 ? 1 : 0) && GrabDiag::HandSlabBoxU(ct.wand == 1, ob)) {
             const float s = SegParamOf(ca, cb, ob.c);
             const float pt[3] = { ca[0] + (cb[0] - ca[0]) * s, ca[1] + (cb[1] - ca[1]) * s, ca[2] + (cb[2] - ca[2]) * s };
             const float hMin = (std::min)(ob.h[0], (std::min)(ob.h[1], ob.h[2]));
@@ -706,10 +824,6 @@ double NowS()
                clk::now().time_since_epoch()).count();
 }
 
-// Per-region walk distance: the user's stiffness map — a push on the hips/COM moves the whole
-// body furthest, the upper chest least (the shoulders give before the feet answer).
-// v4: last instant we DROVE this actor, surviving the full-release erase of its WalkState —
-// the settle gate must hold across releases or a fresh touch measures her own locomotion lag.
 static std::unordered_map<std::uint32_t, double> g_lastDriveS;
 // Reaction cooldown that OUTLIVES the WalkState — the ragdoll branch erases the
 // WalkState, which used to reset the in-state cooldown and fire a second reaction
@@ -846,6 +960,27 @@ static PushWho PusherOf(const WalkState& w)
     return p;
 }
 
+struct ReactRec { std::uint32_t id = 0; int wand = -1; std::uint64_t ms = 0; int kind = 0; };
+ReactRec   g_react[16];
+std::mutex g_reactMx;
+static void NoteReaction(std::uint32_t id, int wand, const char* kind)
+{
+    if (!id || !kind || wand < 0 || wand > 1) return;
+    const int k = std::strcmp(kind, "push") == 0 ? 1 : std::strcmp(kind, "shove") == 0 ? 2 : std::strcmp(kind, "dropped") == 0 ? 3 : std::strcmp(kind, "sweeped") == 0 ? 4 : 0;
+    if (!k) return;
+    const std::uint64_t ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    std::scoped_lock lk(g_reactMx);
+    ReactRec* r = nullptr;
+    for (ReactRec& x : g_react)
+        if (x.id == id && x.wand == wand) { r = &x; break; }
+    if (!r) {
+        r = &g_react[0];
+        for (ReactRec& x : g_react)
+            if (x.ms < r->ms) r = &x;
+    }
+    *r = ReactRec{ id, wand, ms, k };
+}
+
 static void SendPushReactionOnMain(RE::Actor* a, const char* kind, const PushWho& who,
                                    const char* eventName = "PPB_PushReaction")
 {
@@ -874,6 +1009,91 @@ static void SendPushReactionOnMain(RE::Actor* a, const char* kind, const PushWho
     ev.sender    = a;
     src->SendEvent(&ev);
     logger::info("PUSHEVENT {:08X} {} \"{}\"", a->GetFormID(), eventName, buf);
+    if (std::strcmp(eventName, "PPB_PushReaction") == 0) NoteReaction(a->GetFormID(), who.wand, kind);
+}
+
+static const char* IdleBreakActorSkip(RE::Actor* a)
+{
+    auto* st = a->AsActorState();
+    if (ArmIK::PushFurnitureVerdict(a) != ArmIK::kFurnFree) return "she is IN FURNITURE / LEANING";
+    if (a->IsInRagdollState() || (st && st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal)) return "knocked down / getting up";
+    if (st && st->IsBleedingOut()) return "she is bleeding out";
+    if (SceneGate::ActorStandsDown(a)) return "a scene is running";
+    if (!ObjectHold::PushIdleBreakDrawnOn() && st && st->IsWeaponDrawn()) return "her weapon is drawn (pushIdleBreakDrawn 0)";
+    return nullptr;
+}
+
+static void QueueIdleBreak(std::uint32_t id, double sinceFirst)
+{
+    auto* task = SKSE::GetTaskInterface();
+    if (!task) {
+        logger::info("PUSHWALK {:08X} NOT DRIVABLE -> IDLE BREAK not sent at the send: no SKSE task interface (this push's one is used)", id);
+        return;
+    }
+    task->AddTask([id, sinceFirst]() {
+        auto* f = RE::TESForm::LookupByID(id);
+        auto* a = f ? f->As<RE::Actor>() : nullptr;
+        if (!a) return;
+        static const RE::BSFixedString kAnimDrivenVar("bAnimationDriven");
+        static const RE::BSFixedString kAllowRotVar("bAllowRotation");
+        static const RE::BSFixedString kIdleBreakEvt("IdleForceDefaultState");
+        if (const char* why = IdleBreakActorSkip(a)) {
+            logger::info("PUSHWALK {:08X} NOT DRIVABLE -> IDLE BREAK not sent at the send: {} (this push's one is used)", id, why);
+            return;
+        }
+        bool animD = false, rotA = false;
+        a->GetGraphVariableBool(kAnimDrivenVar, animD);
+        a->GetGraphVariableBool(kAllowRotVar, rotA);
+        const bool took = a->NotifyAnimationGraph(kIdleBreakEvt);
+        logger::info("PUSHWALK {:08X} NOT DRIVABLE -> IDLE BREAK sent: IdleForceDefaultState to her graph ({}), {:.2f} s after the first crossing; before it "
+                     "bAnimationDriven {} bAllowRotation {} | the walk is re-tried every frame while the push stays past the {:.0f} u bar",
+                     id, took ? "taken" : "NOT taken", sinceFirst, animD ? 1 : 0, rotA ? 1 : 0, ObjectHold::PushStepTravelWalkU());
+        if (took) {
+            std::scoped_lock lk(g_walkMx);
+            ++g_ibEpoch[id];
+        }
+    });
+}
+
+static void QueueNotDrivableState(std::uint32_t id)
+{
+    auto* task = SKSE::GetTaskInterface();
+    if (!task) return;
+    task->AddTask([id]() {
+        auto* f = RE::TESForm::LookupByID(id);
+        auto* a = f ? f->As<RE::Actor>() : nullptr;
+        if (!a) return;
+        static const RE::BSFixedString kAnimDrivenVar("bAnimationDriven");
+        static const RE::BSFixedString kAllowRotVar("bAllowRotation");
+        int sit = -1, knock = -1, stag = -1, drawn = -1;
+        if (auto* st = a->AsActorState()) {
+            sit   = static_cast<int>(st->GetSitSleepState());
+            knock = static_cast<int>(st->GetKnockState());
+            stag  = st->IsStaggered() ? 1 : 0;
+            drawn = st->IsWeaponDrawn() ? 1 : 0;
+        }
+        std::string res = "none";
+        if (const auto fh = a->GetOccupiedFurniture(); fh) {
+            if (const auto fr = fh.get(); fr) {
+                const char* nm = fr->GetName();
+                res = fmt::format("0x{:X} -> {:08X} '{}' {:.0f} u away", fh.native_handle(), fr->GetFormID(), nm ? nm : "",
+                                  a->GetPosition().GetDistance(fr->GetPosition()));
+            } else
+                res = fmt::format("0x{:X} -> (does not resolve)", fh.native_handle());
+        }
+        std::uint32_t pkg = 0;
+        int           pkgType = -1;
+        if (auto* p = a->GetCurrentPackage()) {
+            pkg     = p->GetFormID();
+            pkgType = static_cast<int>(p->packData.packType.underlying());
+        }
+        bool animD = false, rotA = false;
+        a->GetGraphVariableBool(kAnimDrivenVar, animD);
+        a->GetGraphVariableBool(kAllowRotVar, rotA);
+        logger::info("PUSHWALK {:08X} NOT DRIVABLE STATE (main thread, the frame after the receipt): sit {}({}) knock {} staggered {} weapon drawn {} | "
+                     "reservation {} | package {:08X} type {} | lastIdlePlayed {} | graph bAnimationDriven {} bAllowRotation {}",
+                     id, sit, ArmIK::FurnSitStateName(sit), knock, stag, drawn, res, pkg, pkgType, ArmIK::LastIdleText(a), animD ? 1 : 0, rotA ? 1 : 0);
+    });
 }
 
 static void QueueReaction(std::uint32_t id, float relDeg, float mag, bool ragdoll, const char* kind,
@@ -888,28 +1108,9 @@ static void QueueReaction(std::uint32_t id, float relDeg, float mag, bool ragdol
         auto* f = RE::TESForm::LookupByID(id);
         auto* a = f ? f->As<RE::Actor>() : nullptr;
         if (!a) return;
-        if (PpbApi::IsExcludedActor(a)) return;   // 2026-09-13: last line of defence (the unsupported-fall path has no gate)
+        if (PpbApi::IsMannequinActor(a) || GrabDiag::IsWerewolfActor(a)) return;
         if (ragdoll) {
-            // ── THE THREE ONSETS (2026-09-03, Ragdoll Research 04 §1c / 05 §4 / 07 §2.1) ──────
-            // Two of these are the discriminating EXPERIMENTS and two are the candidate FIXES,
-            // which is why they are one knob rather than a code change per test.
-            //   0 baseline  — the graph event. The Master wildcard cross-fades into FullyRagdoll
-            //                 over 0.2 s (bound to `blendDefault`), and PLANCK has NO branch for
-            //                 "fading into ragdoll": for ~13 frames it keeps driving her toward a
-            //                 target that has just jumped and is sweeping to a lying pose, motors
-            //                 at 500, gravity zeroed, and on layer 8 with no floor and no walls.
-            //                 The engine's own knockdown only arrives when PLANCK's watchdog
-            //                 fires PushActorAway(0), measured >= 159 ms later.
-            //   1 engine-first — AIProcess::KnockExplosion(actor, pos, 0). The engine sets its
-            //                 knock state and IsInRagdollState on the EVENT frame, so PLANCK's
-            //                 next drive stamps getUpMaxForce 0 and returns BEFORE zeroing
-            //                 gravity, and its x0.3 ragdolled hit multiplier applies from frame 0
-            //                 instead of ~13 frames late. Force 0 is four other projects'
-            //                 "collapse in place", and it is what PLANCK itself calls for every
-            //                 deliberate ragdoll. Predicted milder under H10 AND H3.
-            //   2 instant   — "RagdollInstant" has NO transition effect at all, so the driven
-            //                 sweep disappears (the one-frame target step remains). Predicted
-            //                 much milder under H10 only — which is exactly what separates it.
+
             const int onset = (int)ObjectHold::PushStepOnset();
             bool ok = false;
             const char* what = "Ragdoll";
@@ -972,20 +1173,10 @@ static void QueueReaction(std::uint32_t id, float relDeg, float mag, bool ragdol
         while (agg < -180.f) agg += 360.f;
         float dir01 = agg / 360.f;
         if (dir01 < 0.f) dir01 += 1.f;
-        // ★ v10.1 STAGGER FACING (user ruling 2026-09-06): "face the player if the shove comes from the
-        // front or side, face away if it comes from behind." The direction was computed against her
-        // facing at the FIRE instant — 55 ms after engage, before the walk's turn had moved her — so a
-        // side shove played a sideways shuffle in place. Now she is turned FIRST (Actor::SetRotationZ —
-        // SE id 36248 → VR 0x5D95A0 in the address library, the engine's own actor yaw setter) and the
-        // stagger is fired from the FRONT (stumble backward) or from BEHIND (stumble forward); the parked
-        // walk's locked facing follows so a resumed walk does not turn her back.
+
         char faced[224] = "";
         if (ObjectHold::PushStepStaggerFace() != 0.f) {
-            // ★ v10.3 (user ruling 2026-09-06 23:00): "the push/shove is from where the push is acting on the
-            // NPC, not where the player is relative to the NPC — I may face her front and push from her left
-            // with my weapon." The aggressor is OPPOSITE the push's retreat direction (retreatHeading = the
-            // validated engage retreat, or the walk's retreat during a walk — never the live mid-walk gap).
-            // pushStepStaggerFaceSrc 1 = v10.2's player-position rule, kept for A/B.
+
             const float before = a->data.angle.z;
             float aggHeading = retreatHeading + 3.14159265f;
             const char* srcName = "push";
@@ -1028,6 +1219,7 @@ static void QueueReaction(std::uint32_t id, float relDeg, float mag, bool ragdol
             if (mode != 2) {
                 std::scoped_lock lk(g_walkMx);
                 if (auto it = g_walk.find(id); it != g_walk.end()) it->second.angleZ = yaw;
+                ++g_stEpoch[id];
             }
         }
         a->SetGraphVariableFloat("staggerDirection", dir01);
@@ -1158,9 +1350,8 @@ void GetUpProbeClear()
 
 void GetUpProbeTick(double nowS)
 {
-    // Scoped to the lift feature: with pushStepLiftRag 0 there is no gate to explain. Drain-and-discard so a
-    // later re-enable never prints stale timings.
-    if (!ObjectHold::PushStepLiftRagOn()) {
+
+    if (!ObjectHold::PushStepLiftRagOn() || !ObjectHold::PushStepLiftProbeOn()) {
         std::scoped_lock lk(g_getupMx);
         g_getupN = 0;
         g_getupDropped = 0;
@@ -1168,13 +1359,13 @@ void GetUpProbeTick(double nowS)
     }
     // 1) the actors the lift gate knows, with their last player contact — copy, then DROP the lock before any
     //    engine call (AddAnimationGraphEventSink takes the event source's spin lock).
-    struct Tgt { std::uint32_t id; double lastTouch; };
+    struct Tgt { std::uint32_t id; double lastTouch; std::int8_t driven; };
     Tgt tg[24];
     int tn = 0;
     {
         std::scoped_lock lk(g_walkMx);
         for (auto& [lid, L] : g_lift) {
-            if (tn < 24) tg[tn++] = Tgt{ lid, L.lastAnyTouchS };   // v28: any contact, exactly as v27 (lastTouchS is lift-zone only now)
+            if (L.getupDriven != 0 && tn < 24) tg[tn++] = Tgt{ lid, L.lastAnyTouchS, L.getupDriven };
         }
     }
     const double grace = (double)ObjectHold::PushStepFallGraceS();
@@ -1184,6 +1375,13 @@ void GetUpProbeTick(double nowS)
         auto* f = RE::TESForm::LookupByID(tg[i].id);
         auto* a = f ? f->As<RE::Actor>() : nullptr;
         if (!a || !a->Get3D()) continue;
+
+        if (tg[i].driven < 0) {
+            const bool drv = PpbApi::IsDrivenActor(a);
+            std::scoped_lock lk(g_walkMx);
+            if (auto it = g_lift.find(tg[i].id); it != g_lift.end()) it->second.getupDriven = drv ? 1 : 0;
+            if (!drv) continue;
+        }
         auto& P = g_getupProbe[tg[i].id];
 
         // 2) attach. Actor::AddAnimationGraphEventSink de-duplicates across the graph manager's graphs and returns
@@ -1271,6 +1469,148 @@ void GetUpProbeTick(double nowS)
 
 namespace PushStep {
 
+static __declspec(noinline) void FaceLookFrame(double nowS, const PPBAPI::PpbTouchContact* c, int n, float nearU)
+{
+    const bool   on     = ObjectHold::PushFaceGuardOn();
+    const float  cone   = ObjectHold::PushFaceAngleDeg();
+    const bool   heldIn = ObjectHold::PushFaceHeldInOn();
+    const float  frontU = ObjectHold::PushFaceFrontU();
+    const double holdS  = (double)ObjectHold::PushStepOriginHoldS();
+    {
+        static int   s_on = -1, s_held = -1;
+        static float s_cone = -1.f, s_front = -1.e9f;
+        if ((on ? 1 : 0) != s_on || (heldIn ? 1 : 0) != s_held || cone != s_cone || frontU != s_front) {
+            s_on = on ? 1 : 0; s_held = heldIn ? 1 : 0; s_cone = cone; s_front = frontU;
+            logger::info("PUSHFACE knob -> guard {} (pushFaceGuard) | in view = her centre within {:.0f} deg of your view's forward each side (pushFaceAngle: a {:.0f} deg "
+                         "cone) | the view's origin {:.1f} u in front of your headset (pushFaceFrontU) | HIGGS-held = {} (pushFaceHeldIn) | a contact after more than {:.2f} s "
+                         "off her (pushStepOriginHoldS) = a new look, kept for that contact | out of view = no walk, idle break, PushPress, stumble, knockdown, leg sweep "
+                         "or fall", on ? "ON" : "OFF (B101: every contact may push)", cone, 2.f * cone, frontU, heldIn ? "in view" : "judged like any NPC", holdS);
+        }
+    }
+    static bool s_dropped = true;
+    if (!on) {
+        if (!s_dropped) {
+            std::scoped_lock lk(g_faceMx);
+            g_face.clear();
+            g_faceCensus = FaceCensus{};
+            s_dropped = true;
+        }
+        return;
+    }
+    s_dropped = false;
+    {
+        static double s_censusS = -1.0;
+        if (s_censusS < 0.0) s_censusS = nowS;
+        if (nowS - s_censusS >= 10.0) {
+            s_censusS = nowS;
+            std::scoped_lock lk(g_faceMx);
+            const FaceCensus& k = g_faceCensus;
+            if (k.looks || k.refused[0] || k.refused[1] || k.heldNow || k.keptIn)
+                logger::info("PUSHFACE CENSUS (10 s): looks {} (in {} / out {} / held {}; node hmd {} upright {} upright-tie {} yaw {}) | refused (contacts): push {} / leg sweep or "
+                             "fall {} | held during a contact {} | kept IN VIEW though you looked away {} | pushFaceGuard on, cone {:.0f} each side, origin {:.1f} u in front",
+                             k.looks, k.in, k.out, k.held, k.node[FaceRule::kHmd], k.node[FaceRule::kUpright], k.node[FaceRule::kUprightTie],
+                             k.node[FaceRule::kYawFlat] + k.node[FaceRule::kYawNone], k.refused[0], k.refused[1], k.heldNow, k.keptIn, cone, frontU);
+            g_faceCensus = FaceCensus{};
+        }
+    }
+
+    struct Hit { std::uint32_t id; char first[64]; };
+    Hit hits[48];
+    int nh = 0;
+    const auto add = [&](std::uint32_t id) -> Hit* {
+        if (!id) return nullptr;
+        for (int k = 0; k < nh; ++k)
+            if (hits[k].id == id) return nullptr;
+        if (nh >= 48) return nullptr;
+        hits[nh].id = id;
+        hits[nh].first[0] = 0;
+        return &hits[nh++];
+    };
+    {
+        PpbApi::EngineTouch et[16];
+        const int nt = PpbApi::EngineTouchList(et, 16);
+        for (int i = 0; i < nt; ++i) {
+            if (nowS - et[i].tS > 0.05) continue;
+            if (Hit* h = add(et[i].actorId))
+                std::snprintf(h->first, sizeof h->first, "%s %s on s%d C%d%s (engine)", et[i].hand ? "L" : "R",
+                              et[i].src == 1 ? "weapon" : et[i].src == 2 ? "finger box" : "HIGGS hand", et[i].slot, et[i].child, et[i].left ? " L" : "");
+        }
+    }
+    static constexpr const char* kSrcName[7] = { "finger", "palm", "fist", "hand", "GRAB", "weapon", "held object" };
+    for (int i = 0; i < n; ++i) {
+        if (c[i].distU > nearU || c[i].sourceKind > PPBAPI::kSourceObject) continue;
+        if (Hit* h = add(c[i].actorFormId))
+            std::snprintf(h->first, sizeof h->first, "%s %s on s%d '%s'", c[i].wand ? "L" : "R", kSrcName[c[i].sourceKind], c[i].slot, c[i].bodyPart);
+    }
+    if (nh == 0) return;
+
+    float     o[3] = { 0.f, 0.f, 0.f }, fwd[2] = { 0.f, 1.f };
+    const int node = HandBox::PlayerViewFlat(o, fwd);
+
+    struct Seen { std::uint32_t id; float ang, distU, headU; bool held; char name[40]; const char* first; };
+    Seen seen[48];
+    int  ns = 0;
+    for (int k = 0; k < nh; ++k) {
+        auto* f = RE::TESForm::LookupByID(hits[k].id);
+        auto* a = f ? f->As<RE::Actor>() : nullptr;
+        if (!a) continue;
+        const RE::NiPoint3 p = a->GetPosition();
+        Seen& s = seen[ns++];
+        s.id    = hits[k].id;
+        s.ang   = FaceRule::ViewAngleDeg(o[0], o[1], fwd[0], fwd[1], frontU, p.x, p.y, &s.distU);
+        s.headU = std::sqrt((p.x - o[0]) * (p.x - o[0]) + (p.y - o[1]) * (p.y - o[1]));
+        s.held  = heldIn && Interop::IsActorGrabbedByPlayer(a);
+        const char* nm = a->GetDisplayFullName();
+        std::snprintf(s.name, sizeof s.name, "%s", nm ? nm : "");
+        s.first = hits[k].first;
+    }
+
+    std::uint32_t reset[48];
+    int           nr = 0;
+    {
+        std::scoped_lock lk(g_faceMx);
+        if (g_face.size() > 64) g_face.clear();
+        for (int k = 0; k < ns; ++k) {
+            const Seen& s = seen[k];
+            FaceRec&    R = g_face[s.id];
+            bool        rl = false;
+            const FaceRule::Event ev = FaceRule::Step(R.look, nowS, holdS, s.ang, s.distU, s.headU, node, cone, s.held, heldIn, &rl);
+            if (rl && nr < 48) reset[nr++] = s.id;
+            if (ev == FaceRule::kNewIn || ev == FaceRule::kNewOut || ev == FaceRule::kNewHeld) {
+                std::memcpy(R.name, s.name, sizeof R.name);
+                std::snprintf(R.first, sizeof R.first, "%s", s.first);
+                ++g_faceCensus.looks;
+                ++(ev == FaceRule::kNewHeld ? g_faceCensus.held : ev == FaceRule::kNewIn ? g_faceCensus.in : g_faceCensus.out);
+                if (node >= 0 && node < FaceRule::kNodeCount) ++g_faceCensus.node[node];
+                logger::info("PUSHFACE {:08X} '{}' {} - {:.0f} deg from your view's forward (cone {:.0f} each side, {}), her centre {:.1f} u from the view's origin ({:.1f} u "
+                             "in front of your headset; {:.1f} u from the headset) | first contact: {} | kept for this contact; {:.2f} s off her = a new look{}",
+                             s.id, s.name, ev == FaceRule::kNewHeld ? "IN (you hold her)" : ev == FaceRule::kNewIn ? "IN VIEW" : "OUT OF VIEW", s.ang, cone,
+                             FaceRule::kNodeName[(node >= 0 && node < FaceRule::kNodeCount) ? node : 0], s.distU, frontU, s.headU, s.first, holdS,
+                             rl ? " | her previous look was OUT: her leg-sweep episode starts over" : "");
+            } else if (ev == FaceRule::kHeldNow) {
+                ++g_faceCensus.heldNow;
+                logger::info("PUSHFACE {:08X} '{}' IN (you hold her) - for the rest of this contact (it began OUT OF VIEW, {:.0f} deg); her leg-sweep episode starts over",
+                             s.id, R.name, R.look.angleDeg);
+            } else if (ev == FaceRule::kKeptIn) {
+                ++g_faceCensus.keptIn;
+                logger::info("PUSHFACE {:08X} '{}' kept IN VIEW - you looked away ({:.0f} deg now, {:.0f} deg when this contact began) | said once per contact",
+                             s.id, R.name, s.ang, R.look.angleDeg);
+            }
+        }
+    }
+
+    if (nr) {
+        std::scoped_lock lk(g_walkMx);
+        for (int k = 0; k < nr; ++k) {
+            if (auto il = g_lift.find(reset[k]); il != g_lift.end()) {
+                auto& L = il->second;
+                L.frames = 0; L.epOk = false; L.minOk = false; L.a0Ok[0] = L.a0Ok[1] = false;
+            }
+            if (auto iw = g_walk.find(reset[k]); iw != g_walk.end()) iw->second.fallFrames = 0;
+        }
+    }
+}
+
 void OnFrame()
 {
     // ★ RAGFRAME (2026-09-03, read-only) — ABOVE the pushStep early-return ON PURPOSE. The
@@ -1283,6 +1623,8 @@ void OnFrame()
     // fired. It picks its own subject when push is off (see RagFrame::OnFrame).
     RagFrame::OnFrame();
 
+    if (ArmIK::SpineWatchLive()) ArmIK::SpineWatchFrame();
+
     {   // knob receipt, once per state change
         static int s_last = -1;
         const int en = ObjectHold::PushStepEnabled() ? 1 : 0;
@@ -1292,7 +1634,7 @@ void OnFrame()
         }
         if (!en) return;
     }
-    if (HandBox::IsSceneSuspended()) return;
+    if (SceneGate::ActorStandsDown(RE::PlayerCharacter::GetSingleton())) return;
 
     const double nowS    = NowS();
     const bool   travelModeScan = ObjectHold::PushStepTravelMode() != 0.f;   // v13d
@@ -1302,8 +1644,22 @@ void OnFrame()
 
     // One scan, all actors: newest trunk pressure per actor this frame.
     PPBAPI::PpbTouchContact c[32];
-    const int n = PpbApi::CopyContacts(c, 32);
+    int n = PpbApi::CopyContacts(c, 32);
+
+    if (SceneGate::PerActorOn() && HandBox::IsSceneSuspended()) {
+        int m = 0;
+        for (int i = 0; i < n; ++i) {
+            auto* sf = RE::TESForm::LookupByID(c[i].actorFormId);
+            auto* sa = sf ? sf->As<RE::Actor>() : nullptr;
+            if (!sa || SceneGate::InScene(sa)) continue;
+            if (m != i) c[m] = c[i];
+            ++m;
+        }
+        n = m;
+    }
     const bool weaponOk = ObjectHold::PushStepWeapon();
+
+    FaceLookFrame(nowS, c, n, nearU);
 
     // ★★ v28 THE LIFT ZONE (2026-09-10) — which contacts may ATTRIBUTE a feet lift. Decided HERE, outside
     // g_walkMx (capsule reads are engine reads). The push below reads none of it: every contact still arms
@@ -1329,13 +1685,16 @@ void OnFrame()
             auto* zf = RE::TESForm::LookupByID(c[i].actorFormId);
             auto* za = zf ? zf->As<RE::Actor>() : nullptr;
             if (!za) continue;
+            bool zUnk = false;
+            const CapsuleDescriptor::FamilyDesc* zNf = CapsuleDescriptor::NewFamilyOf(za, &zUnk);
             if (npz < 0) npz = PpbApi::CopyProbes(pvz, 15);
             float fr = -1.f;
             const int how = ThighContactFrac(za, c[i], pvz, npz, &fr);
             liftHow[i]  = (signed char)how;
             liftFrac[i] = fr;
             // ★ v29: a ring child by IDENTITY; the rod by the probe's position (no probe evidence = PUSH).
-            liftZone[i] = (c[i].child > 0) ? ThighChildLifts(c[i].child) : (how == 1 && fr >= split);
+            liftZone[i] = (zNf || zUnk) ? ThighRoleLifts(zNf, c[i].leftTwin != 0, c[i].child)
+                                        : ((c[i].child > 0) ? ThighChildLifts(c[i].child) : (how == 1 && fr >= split));
             // receipt, 1 Hz per actor: the split is a new rule and it is tested by feel
             static std::unordered_map<std::uint32_t, double> s_zoneLogS;
             if (s_zoneLogS.size() > 64) s_zoneLogS.clear();
@@ -1346,7 +1705,8 @@ void OnFrame()
                 logger::info("PUSHLIFT {:08X} zone — '{}' (thigh C{}{}, src {}) sits {:.2f} hip->knee via {} | decided by {} "
                              "→ {}", c[i].actorFormId, c[i].bodyPart, c[i].child, c[i].leftTwin ? " L" : " R",
                              (int)c[i].sourceKind, fr, kHow[how & 3],
-                             c[i].child > 0 ? "capsule identity (pushStepLiftThighMask)" : "rod position vs pushStepLiftThighSplit",
+                             zNf ? "capsule ROLE (descriptor kLiftZone)" : zUnk ? "unknown capsule layout - fail closed"
+                                 : c[i].child > 0 ? "capsule identity (pushStepLiftThighMask)" : "rod position vs pushStepLiftThighSplit",
                              liftZone[i] ? "LIFT zone (may attribute a feet lift)" : "PUSH zone (no lift attribution)");
             }
         }
@@ -1371,6 +1731,13 @@ void OnFrame()
                 const int s = etl[i].slot;
                 if (s == 9 || s == 10 || s == 11) { etlZone[i] = true; continue; }    // calf, foot, pelvis (COM)
                 if (s != 8) continue;                                                  // arms, head, trunk: push only
+                {
+                    auto* rf = RE::TESForm::LookupByID(etl[i].actorId);
+                    auto* ra = rf ? rf->As<RE::Actor>() : nullptr;
+                    bool  rUnk = false;
+                    const CapsuleDescriptor::FamilyDesc* rNf = ra ? CapsuleDescriptor::NewFamilyOf(ra, &rUnk) : nullptr;
+                    if (rNf || rUnk) { etlZone[i] = ThighRoleLifts(rNf, etl[i].left, etl[i].child); continue; }
+                }
                 if (etl[i].child > 0) { etlZone[i] = ThighChildLifts(etl[i].child); continue; }
                 auto* ef = RE::TESForm::LookupByID(etl[i].actorId);
                 auto* ea = ef ? ef->As<RE::Actor>() : nullptr;
@@ -1438,24 +1805,7 @@ void OnFrame()
             // which SHIPS 0 — see Tuning.h: an armed object push walks her away during a 1 s equip dwell.
             const bool object2 = ObjectHold::PushStepObjectPush() != 0.f &&
                                  c[i].sourceKind == PPBAPI::kSourceObject;
-            // ⛔ THE PLAYER'S HEAD IS NOT A PUSH SOURCE (user ruling 2026-09-03, reversing the
-            // same-day "head pressure" addition). "The only reason I'm adding the head as a
-            // collision capsule is to prevent the player's head going INSIDE the NPC." The head
-            // box therefore stays a physical keyframed collider (HandBox.cpp) and a touch SOURCE
-            // for the API (kSourceHead, so VRTE can narrate a face-to-body contact) — but it
-            // never stamps lastPressureS, so it can neither engage a push-walk nor attribute a
-            // fall. Only hands and a drawn weapon do that.
-            // v10.3b LIFT ATTRIBUTION (user spec, verbatim: "if I take a weapon and lift both an NPC's feet
-            // with that weapon, that NPC should fall. Period."): ANY player contact — hand classes, GRAB,
-            // WEAPON, held OBJECT — on her legs OR trunk, stamped BEFORE the push-pressure filter below
-            // (GRAB is class 4 and weapons need weaponOk there; a lift is neither). The five false lifts
-            // of 22:37 were walk-onset transients, and those are gated by the not-while-walking rule in
-            // the sensor itself — not by which slot was touched. (v10.3 briefly excluded WEAPON/OBJECT
-            // by writing `<= kSourceGrab`; the sword sweep on her calves at 22:44:57 fell through it.)
-            // ★ v11 rule 5 (user, verbatim): "Just track the feet lift whenever there is a contact with
-            // the player. Any contact." v10.3b still excluded the head (3) and neck (7); the slot list is
-            // gone entirely. The false-lift defence is the not-while-walking gate in the sensor itself,
-            // never which slot was touched.
+
             if (c[i].distU <= nearU && c[i].sourceKind <= PPBAPI::kSourceObject) {
                 if (g_lift.size() > 64) g_lift.clear();
                 auto& Lz = g_lift[c[i].actorFormId];
@@ -1481,19 +1831,11 @@ void OnFrame()
             }
             if (!hand2 && !weapon2 && !object2) continue;
             if (c[i].distU > nearU) continue;
-            // ⛔ ARMS DO NOT PUSH (user ruling, 2026-08-30, killing the 1-hour-old v8.2
-            // conduit): "if i push an arm, the arm's gonna move away, not the body." Arms
-            // yield; they never transmit. LEGS (calf/foot) wait for upper-body confirmation;
-            // thigh slot 8 stays as the measured HIP-press landing zone, not a leg wire.
-            // v8.3: HEAD (3) and NECK (7) join - "if the head gets pushed back, the NPC needs
-            // to move back too."
+
             const bool trunk2 = c[i].slot == 3 || c[i].slot == 4 || c[i].slot == 5 ||
                                 c[i].slot == 6 || c[i].slot == 7 || c[i].slot == 8 ||
                                 c[i].slot == 11;
-            // ★★ v13d: the 2026-08-30 "ARMS DO NOT PUSH" ruling above was written for the sensor that measured
-            // the TOUCHED bone — an arm touch measured the arm, and an arm yields. v13 measures her trunk JOINTS
-            // no matter where the hand is, so pushing through her arm is a real push exactly when her trunk
-            // actually moves, and nothing at all when it does not. The filter is obsolete in travel mode.
+
             if (!trunk2 && !travelModeScan) continue;
             // ★ v12 (user): "belly and breast got FSMP physic, they MUST be excluded."
             // ⚠ v13 NOTE: this now SHIPS OFF (pushStepSoftExclude 0). The reason it existed was that the
@@ -1514,9 +1856,7 @@ void OnFrame()
             // while the contact holds; a lapse of pushStepOriginHoldS starts a new push).
             if (ObjectHold::PushStepTravelMode() != 0.f)
                 CaptureTravelOriginLocked(c[i].actorFormId, nowS, false, "hand contact");
-            // ★ v11 HAND TRAVEL: a rigid point on the pushing hand (the 3-finger slab centre, else the index tip).
-            // A contact that lapsed for > 0.5 s starts a new episode and re-anchors. Plain distance, on purpose —
-            // "how far has my hand moved since it touched her" is the user's own definition.
+
             {
                 float H[3];
                 const int hand = c[i].wand ? 1 : 0;
@@ -1540,8 +1880,9 @@ void OnFrame()
                 auto& tv = g_travel[c[i].actorFormId];
                 if (tv.lockSlot < 0) {
                     tv.lockSlot = w.slot;   // receipt only — the JOINTS decide, not this
-                    logger::info("PUSHTRAVEL {:08X} contact on s{} — the push is measured on her trunk JOINTS, "
-                                 "wherever the hand is", c[i].actorFormId, w.slot);
+                    if (TravelSaySlot(c[i].actorFormId, w.slot, nowS))
+                        logger::info("PUSHTRAVEL {:08X} contact on s{} — the push is measured on her trunk JOINTS, "
+                                     "wherever the hand is", c[i].actorFormId, w.slot);
                 }
             }
             if (c[i].distU < w.pressDistU) w.pressDistU = c[i].distU;   // v8.4 press gate feed
@@ -1612,10 +1953,13 @@ void OnFrame()
                 if (HandBox::BoxCenterWorldU(et[i].hand, 2, H) || HandBox::TipWorldU(et[i].hand, 1, H)) {
                     a.p0[0] = H[0]; a.p0[1] = H[1]; a.p0[2] = H[2];
                     a.travelU = 0.f; a.valid = true; a.firstS = nowS;
-                    logger::info("PUSHWALK {:08X} engine contact — hand {} ({}) on slot {} child {}: hand-travel clock STARTED here",
+                    float aU = -1.f, hwU = -1.f;
+                    HandBox::AwayNumbers(et[i].hand, &aU, &hwU);
+                    logger::info("PUSHWALK {:08X} engine contact — hand {} ({}) on slot {} child {}: hand-travel clock STARTED here "
+                                 "| awayU {:.1f} higgs-wand {:.1f}",
                                  et[i].actorId, et[i].hand ? "L" : "R",
                                  et[i].src == 1 ? "weapon" : et[i].src == 2 ? "finger box" : "HIGGS hand",
-                                 sslot, et[i].child);
+                                 sslot, et[i].child, aU, hwU);
                 }
                 // no hand box readable this frame: genuinely unset (fail closed) — the API anchor stands in
             }
@@ -1634,11 +1978,7 @@ void OnFrame()
                 const int sslotE = (et[i].slot == 8 && et[i].left) ? 108 : et[i].slot;
                 const bool trunkE = sslotE == 3 || sslotE == 4 || sslotE == 5 || sslotE == 6 ||
                                     sslotE == 7 || sslotE == 8 || sslotE == 108 || sslotE == 11;
-                // ★★ v13d (user, verbatim): "It doesn't matter if i touch her arms or anywhere else, the
-                // displacement is calculated AT THE NODE. If i push thru the arms, the fact my hand push 6u
-                // further is not calculated, simply that contact is there." So ANY capsule arms the push — the
-                // JOINTS decide whether anything happened. v13c had it backwards: it refused an arm contact,
-                // which is the touched-bone thinking this sensor replaced.
+
                 if (trunkOnlyE && !trunkE) continue;    // knob, ships 0 = any capsule
                 CaptureTravelOriginLocked(et[i].actorId, nowS, false, "engine contact");
                 if (g_walk.size() > 64) g_walk.clear();
@@ -1650,9 +1990,10 @@ void OnFrame()
                 auto& tvE = g_travel[et[i].actorId];
                 if (tvE.lockSlot < 0) {
                     tvE.lockSlot = sslotE;   // receipt only — the JOINTS decide, not this
-                    logger::info("PUSHTRAVEL {:08X} contact on s{} (the capsule the ENGINE saw the hand hit) — the push "
-                                 "is now measured on her trunk JOINTS, wherever the hand is",
-                                 et[i].actorId, sslotE);
+                    if (TravelSaySlot(et[i].actorId, sslotE, nowS))
+                        logger::info("PUSHTRAVEL {:08X} contact on s{} (the capsule the ENGINE saw the hand hit) — the push "
+                                     "is now measured on her trunk JOINTS, wherever the hand is",
+                                     et[i].actorId, sslotE);
                 }
             }
         }
@@ -1669,10 +2010,6 @@ void OnFrame()
             }
     }
 
-    // ── GRAB-FOLLOW TELEMETRY (v7.2, 2026-08-30) — the user pulls a HIGGS-held actor and asks
-    // "how much movement did that create?" PLANCK's drag machinery owns the movement; we just
-    // MEASURE it: displacement at 1 Hz while held, total on release. The numbers are the
-    // reference PushWalk's feel gets cloned against.
     {
         struct GrabTrack { RE::NiPoint3 start, last; double lastLogS; };
         static std::unordered_map<std::uint32_t, GrabTrack> s_grabTrack;
@@ -1797,7 +2134,6 @@ void OnFrame()
     }
 }
 
-
 // ═══════════════════════════════════════════════════════════════════════════════════════
 //  OnMotionDrivenCheck — called from the 0x5E0885 chain hook (Hooks.cpp) for EVERY actor the
 //  engine re-evaluates. Returns true when WE drove this actor (the chained original — and
@@ -1827,17 +2163,7 @@ static bool ReadChainGap(std::uint32_t id, int touched, float& mag, float& dx, f
         for (int s : kTrunk) if (s != touched) consider(s);
     return slot >= 0;
 }
-// ★ v11 15:45 (user): the bars are PER CHAIN GROUP, because the same push moves a bone further the higher up
-// the chain it sits — measured 12:09:02, one chest push: waist 14.93 u, chest 20.77 u, head 54.74 u. One flat
-// bar therefore means "the trunk stumbles late and the head stumbles instantly". Three groups:
-//   LOW  = COM 11, Spine0 4, thighs 8/108  — the base knobs (BarU / StaggerU / RagdollU)
-//   MID  = Spine1 5, Spine2 6              — ...MidU
-//   HIGH = Neck 7, Head 3                  — ...HighU
-// A slot we do not sense falls through to LOW.
-// v11 16:20: ONE set of bars for every bone. The three-group split was derived from a gradient measured on
-// an actor who was 4 s into a STAGGER and going down (14:12:19) — bad evidence, and the user never asked for
-// it. `pushStepTierChain 1` still exists if the chain maximum is ever wanted. The Mid/High knobs stay parsed
-// but unread, so an existing tuning file keeps loading.
+
 static void BarsForSlot(int, float& engageU, float& stagU, float& ragU)
 {
     engageU = ObjectHold::PushStepBarU();
@@ -1940,18 +2266,14 @@ static int FireReactionTier(RE::Actor* actor, std::uint32_t id, const WalkState&
     }
     // F0: arm the receipt BEFORE the event so the ring flush lands ahead of the graph notify.
     RagFrame::Arm(id, mmag, w.slot, usedPeak ? "peak" : (v5 ? "raw" : "legacy"), relD, doRag);
-    // v10.3: the facing reads the PUSH's acting direction (user ruling: "where the push is acting on the
-    // NPC, not where the player is"). At engage that is this frame's HemiDot-validated retreat; during a
-    // walk it is the walk's own retreat direction — the live gap's direction mid-walk is a lag artefact
-    // (the 22:13 "+7° chest push"). pushStepStaggerFaceSrc 1 reads the player's position instead (v10.2).
+
     const float faceHeading = (w.driving && (w.dirX * w.dirX + w.dirY * w.dirY) > 0.01f)
                             ? GetHeadingFromVector(RE::NiPoint3{ w.dirX, w.dirY, 0.f })
                             : GetHeadingFromVector(RE::NiPoint3{ mdx / mmag, mdy / mmag, 0.f });
     PushWho who = PusherOf(w);
     who.afterShove = afterShove;
     QueueReaction(id, relD, mag, doRag, doRag ? "dropped" : "shove", who, faceHeading);
-    // ★ v11.1 (user ruling 2026-09-07 evening): the tiers stay on HER displacement; the hand's travel is PRINTED
-    // on every fire so the next session can judge from data whether they should ever wait for it.
+
     float tierHandU = -1.f; const char* tierAnchor = "none";
     {
         std::scoped_lock lk(g_walkMx);
@@ -2016,15 +2338,21 @@ void NoteEquipEvent(std::uint32_t actorFormId)
 // v11.1b (review): FormID-keyed engine anchors must not cross a load. Called from main.cpp's kPreLoadGame block.
 void ClearOnLoad()
 {
+    { std::scoped_lock lk(g_reactMx); for (ReactRec& r : g_react) r = ReactRec{}; }
     {
         std::scoped_lock lk(g_walkMx);
         g_engAnchor.clear();
         g_travel.clear();   // v12
         g_lift.clear();     // v29: FormIDs recycle across a load (floor / trip / leg-touch state is per actor)
+        g_liftGuard.clear();
         g_lastStumbleS.clear();   // 2026-09-13 P2 clocks
         g_lastKnockS.clear();
+        g_ibEpoch.clear();
+        g_ibEndEpoch.clear();
+        g_stEpoch.clear();
     }
     { std::scoped_lock lk(g_equipMx); g_equipSettle.clear(); }   // v29d
+    { std::scoped_lock lk(g_faceMx); g_face.clear(); g_faceCensus = FaceCensus{}; }
     GetUpProbeClear();   // v27: main-thread probe state + the animation-event ring (FormIDs recycle across a load)
 }
 
@@ -2033,6 +2361,55 @@ bool IsDrivingActor(std::uint32_t actorFormId)
     std::scoped_lock lk(g_walkMx);
     auto it = g_walk.find(actorFormId);
     return it != g_walk.end() && it->second.driving;
+}
+
+bool LastReaction(std::uint32_t actorFormId, int wand, std::uint64_t& a_atMs, int& a_kind)
+{
+    std::scoped_lock lk(g_reactMx);
+    for (const ReactRec& r : g_react)
+        if (r.id == actorFormId && r.id && r.wand == wand && r.kind > 0) { a_atMs = r.ms; a_kind = r.kind; return true; }
+    return false;
+}
+
+std::uint32_t IdleBreakEpoch(std::uint32_t actorFormId)
+{
+    std::scoped_lock lk(g_walkMx);
+    auto it = g_ibEpoch.find(actorFormId);
+    return it == g_ibEpoch.end() ? 0u : it->second;
+}
+std::uint32_t IdleBreakEndEpoch(std::uint32_t actorFormId)
+{
+    std::scoped_lock lk(g_walkMx);
+    auto it = g_ibEndEpoch.find(actorFormId);
+    return it == g_ibEndEpoch.end() ? 0u : it->second;
+}
+
+std::uint32_t StumbleEpoch(std::uint32_t actorFormId)
+{
+    std::scoped_lock lk(g_walkMx);
+    auto it = g_stEpoch.find(actorFormId);
+    return it == g_stEpoch.end() ? 0u : it->second;
+}
+
+static const char* IdleBreakSkip(RE::Actor* actor, bool animD, bool travelMode, double nowS, const WalkState& w)
+{
+    if (!ObjectHold::PushIdleBreakOn()) return "off (pushIdleBreak 0)";
+    if (!travelMode) return "the legacy sensor (pushStepTravelMode 0): no push episode";
+    if (!animD) return "allow-rotation only - not an animation-driven clip";
+    if (actor->IsMoving()) return "she is moving on her own";
+    if (ArmIK::PushFurnitureVerdict(actor) != ArmIK::kFurnFree) return "she is IN FURNITURE / LEANING";
+    auto* st = actor->AsActorState();
+    if (actor->IsInRagdollState() || (st && st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal)) return "knocked down / getting up";
+    if (st && st->IsBleedingOut()) return "she is bleeding out";
+    double lastR = w.lastReactS;
+    {
+        std::scoped_lock lk(g_walkMx);
+        if (auto it = g_reactCoolS.find(actor->GetFormID()); it != g_reactCoolS.end() && it->second > lastR) lastR = it->second;
+    }
+    if (nowS - lastR < static_cast<double>(ObjectHold::PushSenseStandDownS())) return "in the stand-down after our own stumble";
+    if (SceneGate::ActorStandsDown(actor)) return "a scene is running";
+    if (!ObjectHold::PushIdleBreakDrawnOn() && st && st->IsWeaponDrawn()) return "her weapon is drawn (pushIdleBreakDrawn 0)";
+    return nullptr;
 }
 
 bool OnMotionDrivenCheck(RE::Actor* actor)
@@ -2054,14 +2431,8 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
     const double stopS = ObjectHold::PushStepStopS();
     void* mc = McOf(actor);
 
-    // ★★ 2026-09-11 THE FEATURE MASTER — and it must UNDO, not merely STOP (Part 08 failure
-    // class 3, "stopping is not undoing"). OnFrame's gate stops NEW pushes, but THIS entry is
-    // called from the 0x5E0885 chain hook for every actor every frame and never consulted the
-    // master. An actor already walking under planner direct control when the switch went off
-    // would keep it forever — OnFrame, the only thing that releases it, has already returned.
-    // Release once, drop her state, then stand down and let the vanilla chain run (returning
-    // false means the original runs, and the original clears planner control every frame).
-    if (!ObjectHold::PushStepEnabled()) {
+    const bool wwDriving = tracked && w.driving && GrabDiag::IsWerewolfActor(actor);
+    if (!ObjectHold::PushStepEnabled() || wwDriving) {
         if (tracked) {
             if (mc && PlannerActive(mc) && w.driving) {
                 PlannerCtl(mc)->ClearPlannerDirectControl();
@@ -2072,8 +2443,11 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                         if (auto* f = RE::TESForm::LookupByID(id))
                             if (auto* a = f->As<RE::Actor>()) a->EvaluatePackage(false, false);
                     });
-                logger::info("PUSHWALK {:08X} RELEASED — push/shove feature is OFF "
-                             "(planner cleared, walk state dropped)", id);
+                logger::info("PUSHWALK {:08X} RELEASED — {} "
+                             "(planner cleared, walk state dropped)", id,
+                             (wwDriving && ObjectHold::PushStepEnabled())
+                                 ? "she is a WEREWOLF now (no push on a werewolf)"
+                                 : "push/shove feature is OFF");
             }
             std::scoped_lock lk(g_walkMx);
             g_walk.erase(id);
@@ -2081,19 +2455,8 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
         return false;
     }
 
-    const bool travelMode = ObjectHold::PushStepTravelMode() != 0.f;   // ★ v12
-    // ★ v12a HER OWN GAIT IS NOT A PUSH (2026-09-07 19:06 belly push). While she moves under her own power her
-    // trunk bones travel metres in her own frame — the log measured 17.29 u of "push" on the waist over 1.73 s
-    // of Sofia walking, and `animDriven=1` refused the walk anyway, so the stumble was the only thing that could
-    // fire. Same rule the user gave for the feet lift: ask the ACTOR. While she self-moves the origin is
-    // re-captured every frame (so the reading follows her gait and stays ~0) and nothing may fire; the instant
-    // she stops, the origin is fresh and the next push measures true.
-    // ⚠⚠ v12b (the 19:06 log, read carefully): `[gait W1 R0 S0 M0]` on a STANDING Sofia. `actorState1.walking` is
-    // the GAIT STANCE (walk-vs-run), not motion — it reads 1 on almost every standing NPC. Only Actor::IsMoving()
-    // (VR 0x6116C0) answers "is she actually moving". Gating on the stance flags would have suppressed the push on
-    // nearly everyone, and it is ALSO why her feet-lift rest latch never converged this session (`rest R 0.0 L 0.0
-    // (heel fallback)`): v11.1b's lift gate read W1 and never sampled. Both gates use IsMoving; all four flags are
-    // still printed, because the receipt is how this was caught.
+    const bool travelMode = ObjectHold::PushStepTravelMode() != 0.f;
+
     bool gaitW = false, gaitR = false, gaitS = false, gaitM = false;
     if (auto* st = actor->AsActorState()) { gaitW = st->IsWalking(); gaitR = st->IsRunning(); gaitS = st->IsSprinting(); }
     gaitM = actor->IsMoving();
@@ -2133,6 +2496,152 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                 }
             }
         }
+    }
+
+    bool  liftTpGuard = false, liftRunGuard = false, liftGuardEdge = false;
+    float gSpeedU = -1.f, gSpeedN = -1.f;
+    const float gTpU  = ObjectHold::PushStepLiftTeleportU();
+    const float gTpS  = ObjectHold::PushStepLiftTeleportS();
+    const bool  gRun  = ObjectHold::PushStepLiftRunGate() && ObjectHold::PushStepLiftRagOn();
+    const bool  gTpOn = gTpU > 0.f && gTpS > 0.f;
+    const bool  liftGuardsOn = gTpOn || gRun;
+    if (!liftGuardsOn) {
+        if (s_liftGuardLive.exchange(false, std::memory_order_relaxed)) {
+            std::scoped_lock lk(g_walkMx);
+            g_liftGuard.clear();
+        }
+    } else {
+        s_liftGuardLive.store(true, std::memory_order_relaxed);
+        const RE::NiPoint3 p    = actor->GetPosition();
+
+        const bool         down = actor->IsInRagdollState() ||
+                                  actor->AsActorState()->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal;
+        const float        onN  = ObjectHold::PushStepLiftRunOnN();
+        const float        offN = (std::min)(ObjectHold::PushStepLiftRunOffN(), onN);
+        float              bodyL[3] = { 0.f, 0.f, 0.f };
+        const bool         bodyOk   = gTpOn && ArmIK::GetPushGapRaw(id, 11, bodyL);
+        int    tpSay = 0, runSay = 0;
+        float  jumpU = 0.f, movedU = 0.f, spdU = 0.f;
+        float  from[3] = { 0.f, 0.f, 0.f };
+        bool   spwJump = false;
+        double gapS = 0.0, runForS = 0.0;
+        bool   feetOk = false, touched = false, haveSpeed = false, byBody = false, shifted = false;
+        {
+            std::scoped_lock lk(g_walkMx);
+            if (g_liftGuard.size() > 256) g_liftGuard.clear();
+            auto& G = g_liftGuard[id];
+            feetOk = G.feetOk;
+            if (auto il = g_lift.find(id); il != g_lift.end())
+                touched = (nowS - il->second.lastAnyTouchS) <= (double)ObjectHold::PushStepFallGraceS();
+
+            float d = 0.f, db = 0.f;
+            if (G.posOk) {
+                const float dx = p.x - G.pos[0], dy = p.y - G.pos[1], dz = p.z - G.pos[2];
+                d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            }
+            if (G.bodyOk && bodyOk) {
+                const float bx = bodyL[0] - G.body[0], by = bodyL[1] - G.body[1], bz = bodyL[2] - G.body[2];
+                db = std::sqrt(bx * bx + by * by + bz * bz);
+            }
+            if (gTpOn && (d > gTpU || db > gTpU)) {
+                tpSay = G.tpOn ? 2 : 1;
+                G.tpOn = true; G.tpAtS = nowS; G.tpUntilS = nowS + (double)gTpS; G.tpJumpU = (std::max)(d, db); G.tpBody = !(d > gTpU);
+                G.tpSaid = G.tpSaid || feetOk || touched || tracked;
+                if (!G.tpSaid) tpSay = 0;
+                G.refusedSaid = false;
+                G.winOk = false;
+                jumpU = G.tpJumpU; movedU = d; byBody = G.tpBody; gapS = nowS - G.posS;
+                from[0] = G.pos[0]; from[1] = G.pos[1]; from[2] = G.pos[2];
+                spwJump = true;
+                liftGuardEdge = true;
+
+                if (G.posOk && tracked && w.driving) {
+                    if (auto iw = g_walk.find(id); iw != g_walk.end() && iw->second.driving) {
+                        iw->second.startX += p.x - G.pos[0]; iw->second.startY += p.y - G.pos[1];
+                        w.startX = iw->second.startX; w.startY = iw->second.startY;
+                        shifted = true;
+                    }
+                }
+            }
+            G.pos[0] = p.x; G.pos[1] = p.y; G.pos[2] = p.z; G.posS = nowS; G.posOk = true;
+            G.body[0] = bodyL[0]; G.body[1] = bodyL[1]; G.body[2] = bodyL[2]; G.bodyOk = bodyOk;
+            if (G.tpOn && (!gTpOn || nowS >= G.tpUntilS)) {
+                tpSay = G.tpSaid ? -1 : 0;
+                jumpU = G.tpJumpU; byBody = G.tpBody; gapS = nowS - G.tpAtS;
+                G.tpOn = false; G.tpSaid = false; G.refusedSaid = false;
+                liftGuardEdge = true;
+            }
+            liftTpGuard = G.tpOn;
+
+            if (!gRun) {
+                if (G.runOn) {
+                    runSay = G.runSaid ? -1 : 0; runForS = nowS - G.runSinceS;
+                    G.runOn = false; G.runSaid = false; G.refusedSaid = false;
+                    liftGuardEdge = true;
+                }
+                G.winOk = false;
+            } else if (!feetOk || down) {
+                G.winOk = false;
+            } else if (!G.winOk) {
+                G.win[0] = p.x; G.win[1] = p.y; G.winT0 = nowS; G.winOk = true;
+            } else if (nowS - G.winT0 >= kRunWinS) {
+                const float dx = p.x - G.win[0], dy = p.y - G.win[1];
+                spdU = std::sqrt(dx * dx + dy * dy) / (float)(nowS - G.winT0);
+                G.win[0] = p.x; G.win[1] = p.y; G.winT0 = nowS;
+                haveSpeed = true;
+            }
+        }
+        const float spdN = haveSpeed ? NormSpeedFor(actor, spdU) : -1.f;
+        {
+            std::scoped_lock lk(g_walkMx);
+            if (auto ig = g_liftGuard.find(id); ig != g_liftGuard.end()) {
+                auto& G = ig->second;
+                if (haveSpeed && std::isfinite(spdN)) {
+                    G.speedU = spdU; G.speedN = spdN;
+                    if (!G.runOn && spdN >= onN) {
+                        G.runOn = true; G.runSinceS = nowS; G.runSaid = false; G.refusedSaid = false;
+                        liftGuardEdge = true;
+                    } else if (G.runOn && spdN <= offN) {
+                        runSay = G.runSaid ? -1 : 0; runForS = nowS - G.runSinceS;
+                        G.runOn = false; G.runSaid = false; G.refusedSaid = false;
+                        liftGuardEdge = true;
+                    }
+                }
+
+                if (G.runOn && !G.runSaid && touched) { G.runSaid = true; runSay = 1; runForS = nowS - G.runSinceS; }
+                liftRunGuard = G.runOn; gSpeedU = G.speedU; gSpeedN = G.speedN;
+            }
+        }
+
+        if (spwJump) ArmIK::SpineWatchEdge(id, "edge:teleport");
+        if (liftTpGuard && travelMode) {
+            selfMoving = true;
+            std::scoped_lock lk(g_walkMx);
+            if (g_travel.find(id) != g_travel.end()) CaptureTravelOriginLocked(id, nowS, true, nullptr);
+        }
+        if (tpSay > 0)
+            logger::info("PUSHLIFT {:08X} TELEPORT GUARD {} — {} ({:.3f}s since the previous look; ({:.0f}, {:.0f}, {:.0f}) -> ({:.0f}, {:.0f}, "
+                         "{:.0f})), past pushStepLiftTeleportU {:.0f} u: no leg sweep and no push for {:.2f}s, and her lift episode starts over{} "
+                         "(by design)",
+                         id, tpSay == 2 ? "RESTARTED" : "ON",
+                         byBody ? fmt::format("her BODY jumped {:.0f} u off her animation point in one frame, her position moved {:.0f} u", jumpU, movedU)
+                                : fmt::format("she moved {:.0f} u in one frame", jumpU),
+                         gapS, from[0], from[1], from[2], p.x, p.y, p.z, gTpU, gTpS,
+                         shifted ? "; the walk PPB drives goes on, its start moved with her" : "");
+        else if (tpSay < 0)
+            logger::info("PUSHLIFT {:08X} TELEPORT GUARD OFF — {:.2f}s after her {:.0f} u {}{}; the leg sweep and the push watch her again from this "
+                         "frame (a new lift episode, a fresh push origin)", id, gapS, jumpU, byBody ? "body jump" : "jump",
+                         gTpOn ? "" : " (pushStepLiftTeleportU / TeleportS now 0)");
+        if (runSay > 0) {
+            const float wU = DenormSpeedFor(actor, 1.f), rU = DenormSpeedFor(actor, 2.f);
+            logger::info("PUSHLIFT {:08X} RUN GUARD ON — she runs at {:.0f} u/s = {:.2f} of her own speed scale (her walk 1.00 = {:.0f} u/s, "
+                         "her full run 2.00 = {:.0f} u/s) >= pushStepLiftRunOnN {:.2f} for {:.2f}s, and a player contact is on her: no leg "
+                         "sweep until she is back to {:.2f} or less [gait W{} R{} S{} M{}]",
+                         id, gSpeedU, gSpeedN, wU, rU, onN, runForS, offN, gaitW ? 1 : 0, gaitR ? 1 : 0, gaitS ? 1 : 0, gaitM ? 1 : 0);
+        } else if (runSay < 0)
+            logger::info("PUSHLIFT {:08X} RUN GUARD OFF — {:.0f} u/s = {:.2f} of her scale <= pushStepLiftRunOffN {:.2f} (her walk speed or "
+                         "less){} after {:.2f}s; the leg sweep watches her again (a new lift episode)",
+                         id, gSpeedU, gSpeedN, offN, gRun ? "" : " (pushStepLiftRunGate now 0, or the sweep is off)", runForS);
     }
 
     // ══ v10.3 LIFT → RAGDOLL — ABOVE the untracked return and the HIGGS-grab return ═══════════════════
@@ -2189,9 +2698,25 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
         float ag[2] = { 0.f, 0.f };
         const bool agOk[2] = { ArmIK::GetFootAnimGap(id, 0, ag[0]), ArmIK::GetFootAnimGap(id, 1, ag[1]) };
 
-        // Both FOOT bodies: the BOTTOM of the sole capsule, relative to her origin.
+        bool soleUnk = false;
+        const CapsuleDescriptor::FamilyDesc* soleNf = CapsuleDescriptor::PeekNewFamilyOf(actor, &soleUnk);
         float fa[3], fb[3], fr = 0.f; float lo[2] = { 1e9f, 1e9f }; bool okF = true;
         for (int side = 0; side < 2 && okF; ++side) {
+            if (soleNf || soleUnk) {
+                bool got = false;
+                for (int ch = 0; ch < 48; ++ch) {
+                    if (soleNf) {
+                        const CapsuleDescriptor::ChildDesc* cd = CapsuleDescriptor::ChildIn(soleNf, 10, side == 1, ch);
+                        if (!cd) break;
+                        if (!(cd->flags & CapsuleDescriptor::kSoleBottom)) continue;
+                    }
+                    if (!GrabDiag::ReadCapsuleWorldUSide(actor, 10, side == 1, ch, fa, fb, &fr)) break;
+                    lo[side] = (std::min)(lo[side], (std::min)(fa[2], fb[2]) - fr);
+                    got = true;
+                }
+                if (!got) okF = false;
+                continue;
+            }
             if (GrabDiag::ReadCapsuleWorldUSide(actor, 10, side == 1, 0, fa, fb, &fr))
                 lo[side] = (std::min)(fa[2], fb[2]) - fr;
             else okF = false;
@@ -2199,20 +2724,20 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
         const float floorZ = actor->GetPosition().z;
         const float h0 = lo[0] - floorZ, h1 = lo[1] - floorZ;
 
-        // Her heel lift — the same node and the same band check HEELFIX uses (PPBHook.cpp). It is the
-        // rest FALLBACK before the latch converges, and a change in it re-arms the latch (new shoes).
         float heelU = 0.f;
         if (auto* root = actor->Get3D())
             if (auto* npcNode = root->GetObjectByName("NPC")) {
                 const float hz = npcNode->local.translate.z;
-                if (hz > 0.01f && hz <= 40.f) heelU = hz;
+
+                if (ArmIK::HfSignedEff() || ArmIK::HfScaledEff()) {
+                    float S = 1.f;
+                    if (std::isfinite(hz) && ArmIK::HeelGateFollows(hz)) {
+                        if (!ArmIK::HfScaledEff()) heelU = hz;
+                        else if (ArmIK::HeelWorldScaleOf(npcNode, root, S)) heelU = hz * S;
+                    }
+                } else if (hz > 0.01f && hz <= 40.f) heelU = hz;
             }
 
-        // ★★ v29d HER SHOES ARE NOT A PUSH — and this check may NOT live inside the latch block below.
-        // It used to (v26), but that block is frozen while ANY contact is live, so on 2026-09-11 the user
-        // hand-equipped heeled boots WITH A HAND ON HER THIGH: the heel change was never seen, the barefoot rest
-        // survived, and the boots' ~8 u lift on BOTH feet read as a lift (20:46:00.461, feet +8.5 / +8.1 → LIFTED).
-        // Contact freezes a MEASUREMENT; it must never freeze the invalidation of a reference that just became wrong.
         {
             std::scoped_lock lk(g_walkMx);
             if (g_lift.size() > 64) g_lift.clear();
@@ -2225,9 +2750,17 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                 Lh.epOk = false; Lh.minOk = false; Lh.frames = 0; Lh.a0Ok[0] = Lh.a0Ok[1] = false;
             }
         }
-        // ★★ v29d THE EQUIP SETTLE, second half (the user's rule): while the window is open PushReactionsBlocked
-        // holds every verdict off; the moment it closes, THIS height is the new floor — for the feet and, via
-        // CaptureTravelOriginLocked, for every sensed trunk node, so the equip cannot read as a push either.
+
+        if (liftGuardsOn) {
+            std::scoped_lock lk(g_walkMx);
+            if (auto ig = g_liftGuard.find(id); ig != g_liftGuard.end()) ig->second.feetOk = okF;
+            if (liftGuardEdge) {
+                if (g_lift.size() > 64) g_lift.clear();
+                auto& Lr = g_lift[id];
+                Lr.frames = 0; Lr.epOk = false; Lr.minOk = false; Lr.a0Ok[0] = Lr.a0Ok[1] = false;
+            }
+        }
+
         {
             const float wS = ObjectHold::PushStepEquipSettleS();
             bool doRebase = false;
@@ -2256,7 +2789,7 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
         // ── ★ THE REST LATCH — samples ONLY while UNTOUCHED and not walking ───────────────
         // "A latch must never absorb a push": attribution IS the freeze here, exactly as the push rest
         // latch freezes on a player probe within 20 u.
-        if (okF && !touchedAny && !walking && h0 > -20.f && h1 > -20.f) {   // v28: ANY contact freezes it, as before
+        if (okF && !touchedAny && !walking && !liftTpGuard && h0 > -20.f && h1 > -20.f) {
             std::scoped_lock lk(g_walkMx);
             if (g_lift.size() > 64) g_lift.clear();
             auto& L = g_lift[id];   // v29d: the heel check moved ABOVE, out of this contact-frozen block
@@ -2514,7 +3047,7 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                              "→ lift R {:+.1f} L {:+.1f} vs bar {:.2f}u | high {}/2 sym {:.1f}/{:.1f} {} risen {:+.1f}/{:+.1f} {} "
                              "| originZ {:.1f} latch {:.1f} d{:+.1f}{} | epRise R {:+.1f} L {:+.1f} "
                              "| {} frame(s) up, touch {:.2f}s ago, {} [gait W{} R{} S{} M{}]{} | rise {} | by {} "
-                             "| v29 ref {} trip R {} L {} one-leg {} need {} floor {}{}",
+                             "| v29 ref {} trip R {} L {} one-leg {} need {} floor {}{}{}",
                              id, h0, h1, rest[0], rest[1], restOk ? "latched" : "heel fallback",
                              d0, d1, liftU,
                              nHigh,
@@ -2529,7 +3062,10 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                              okF ? "" : " (a foot body did not read)", riseFrom, attBuf,
                              tripMode ? "TRIP(anim)" : "floor", tripBuf0, tripBuf1,
                              oneLegSide == 0 ? "R" : (oneLegSide == 1 ? "L" : "-"), needFrames,
-                             grounded ? "ok" : "WAITING", seated ? " SEATED" : "");
+                             grounded ? "ok" : "WAITING", seated ? " SEATED" : "",
+                             liftGuardsOn ? fmt::format(" | (G1) guards: teleport {} run {} | speed {:.0f} u/s = {:.2f} of her scale",
+                                                        liftTpGuard ? "ON" : "off", liftRunGuard ? "ON" : "off", gSpeedU, gSpeedN)
+                                          : std::string());
             double lastR = tracked ? w.lastReactS : 0.0;
             {
                 std::scoped_lock lk(g_walkMx);
@@ -2541,9 +3077,39 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
             // hold pushStepLiftWalkFrames (strides and servo lag are transient). Never while seated, never before her feet are
             // back on the floor after a knockdown or a seat.
             const bool walkOk    = !walking || tripMode;
-            const bool liftWould = walkOk && grounded && !seated && frames >= needFrames &&
-                                   nowS - lastR > (double)ObjectHold::PushStepReactCoolS() &&
-                                   !PushReactionsBlocked(actor, /*feetPath*/ true);   // v24; v36: a LEAN keeps the sweep
+            const bool liftWouldRaw = walkOk && grounded && !seated && frames >= needFrames &&
+                                      nowS - lastR > (double)ObjectHold::PushStepReactCoolS() &&
+                                      !PushReactionsBlocked(actor, /*feetPath*/ true);
+
+            const bool liftGuarded = liftWouldRaw && (liftTpGuard || liftRunGuard);
+            const bool liftWould   = liftWouldRaw && !liftGuarded;
+            if (liftGuarded) {
+                bool   sayRef = false;
+                double tpAgo = 0.0, tpLeft = 0.0;
+                float  tpJ = 0.f;
+                bool   tpB = false;
+                {
+                    std::scoped_lock lk(g_walkMx);
+                    if (auto ig = g_liftGuard.find(id); ig != g_liftGuard.end()) {
+                        if (!ig->second.refusedSaid) { ig->second.refusedSaid = true; sayRef = true; }
+                        tpAgo = nowS - ig->second.tpAtS; tpLeft = ig->second.tpUntilS - nowS; tpJ = ig->second.tpJumpU; tpB = ig->second.tpBody;
+                    }
+                }
+                if (sayRef)
+                    logger::info("PUSHLIFT {:08X} SWEEP REFUSED by the {} guard — {} | {} | feet R {:+.1f}u L {:+.1f}u above her REST, trip R {} L {} "
+                                 "for {} frames (need {}), {} | lift-zone contact {:.2f}s ago by {} (said once per guard span)",
+                                 id, liftTpGuard ? "TELEPORT" : "RUN",
+                                 liftTpGuard
+                                     ? fmt::format("{} {:.0f} u in one frame {:.2f}s ago (pushStepLiftTeleportU {:.0f} u); {:.2f}s of "
+                                                   "the window left", tpB ? "her BODY jumped" : "she moved", tpJ, tpAgo,
+                                                   ObjectHold::PushStepLiftTeleportU(), tpLeft)
+                                     : fmt::format("she ran at full speed and is not back to her walk speed yet: {:.0f} u/s = {:.2f} of her "
+                                                   "scale, it opens at {:.2f} or less", gSpeedU, gSpeedN,
+                                                   (std::min)(ObjectHold::PushStepLiftRunOffN(), ObjectHold::PushStepLiftRunOnN())),
+                                 oneLegSide >= 0 ? (oneLegSide ? "ONE LEG (L)" : "ONE LEG (R)") : "BOTH FEET",
+                                 d0, d1, tripBuf0, tripBuf1, frames, needFrames, tripMode ? "TRIP (animation)" : "floor",
+                                 nowS - lastTouch, attBuf);
+            }
             // ★★ v22 WATCH-ONLY (pushStepLiftRag 2): every condition is evaluated and the moment it
             // WOULD have fired is logged, but she is never knocked down. This is how the gate gets
             // designed against real negative controls instead of theory - the sensor's own comment at
@@ -2571,23 +3137,34 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                 }
                 logger::info("PUSHREACT {:08X} LIFTED — {} | feet R {:+.1f}u L {:+.1f}u above her REST, trip R {} L {} (above the "
                              "animation since contact) for {} frames (need {}), {} | lift-zone contact {:.2f}s ago by {}, rise {} "
-                             "(R {:+.1f} L {:+.1f}); ragdolling",
+                             "(R {:+.1f} L {:+.1f}); ragdolling{}",
                              id, oneLegSide >= 0 ? (oneLegSide ? "ONE LEG (L)" : "ONE LEG (R)") : "BOTH FEET",
                              d0, d1, tripBuf0, tripBuf1, frames, needFrames,
                              tripMode ? "judged against the ANIMATION (walking / moving)" : "judged against the floor",
-                             nowS - lastTouch, attBuf, riseFrom, riseR0, riseR1);
+                             nowS - lastTouch, attBuf, riseFrom, riseR0, riseR1,
+                             liftGuardsOn ? fmt::format(" | (G1) guards clear (teleport {}, run {}): her speed {:.0f} u/s = {:.2f} of her "
+                                                        "scale", gTpOn ? "on" : "off", gRun ? "on" : "off", gSpeedU, gSpeedN)
+                                          : std::string());
                 RagFrame::Arm(id, -1.f, tracked ? w.slot : 6, "lifted", 0.f, true);
                 QueueReaction(id, 0.f, 1.f, true, "sweeped",
-                              PushWho{ attWand, attSlot, attChild, attLeft, sweepAfterShove });   // R6: the contact the lift was credited to
-                if (tracked && mc && PlannerActive(mc) && w.driving) {     // cannot be, by the walking gate — kept for safety
-                    PlannerCtl(mc)->ClearPlannerDirectControl();
-                    if (auto* task = SKSE::GetTaskInterface())
-                        task->AddTask([id]() {
-                            if (auto* f = RE::TESForm::LookupByID(id))
-                                if (auto* a = f->As<RE::Actor>()) a->EvaluatePackage(false, false);
-                        });
-                    std::scoped_lock lk(g_walkMx);
-                    g_walk.erase(id);
+                              PushWho{ attWand, attSlot, attChild, attLeft, sweepAfterShove });
+
+                {
+                    const bool wasDriving = tracked && w.driving;
+                    const bool plannerWas = (mc && PlannerActive(mc));
+                    if (wasDriving && plannerWas) PlannerCtl(mc)->ClearPlannerDirectControl();
+                    if (wasDriving) {
+                        if (auto* task = SKSE::GetTaskInterface())
+                            task->AddTask([id]() {
+                                if (auto* f = RE::TESForm::LookupByID(id))
+                                    if (auto* a = f->As<RE::Actor>()) a->EvaluatePackage(false, false);
+                            });
+                        logger::info("PUSHWALK {:08X} SWEPT mid-walk — walk torn down, planner released "
+                                     "(planner was {})", id, plannerWas ? "active" : "ALREADY CLEAR (this is "
+                                     "the case that used to strand her animation-driven)");
+                        std::scoped_lock lk(g_walkMx);
+                        g_walk.erase(id);
+                    }
                 }
                 return false;
             }
@@ -2716,7 +3293,7 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                     if (auto* task = SKSE::GetTaskInterface())
                         task->AddTask([id, pressWho]() {
                             if (auto* f = RE::TESForm::LookupByID(id))
-                                if (auto* a = f->As<RE::Actor>(); a && !PpbApi::IsExcludedActor(a))
+                                if (auto* a = f->As<RE::Actor>(); a && !PpbApi::IsMannequinActor(a))
                                     SendPushReactionOnMain(a, "press", pressWho, "PPB_PushPress");
                         });
                 }
@@ -2786,41 +3363,30 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
     }
 
     if (!mc) return false;
-    if (actor->IsInRagdollState() || HandBox::IsSceneSuspended()) {
-        // Down or mid-get-up: make sure nothing of ours is still commanding her, then stay out.
-        if (mc && PlannerActive(mc) && w.driving) {
-            PlannerCtl(mc)->ClearPlannerDirectControl();
-            if (auto* task = SKSE::GetTaskInterface())
-                task->AddTask([id]() {
-                    if (auto* f = RE::TESForm::LookupByID(id))
-                        if (auto* a = f->As<RE::Actor>()) a->EvaluatePackage(false, false);
-                });
-            std::scoped_lock lk(g_walkMx);
-            g_walk.erase(id);
-            logger::info("PUSHWALK {:08X} entered ragdoll/scene while driven — released", id);
+    if (actor->IsInRagdollState() || SceneGate::ActorStandsDown(actor)) {
+
+        {
+            const bool wasDriving = tracked && w.driving;
+            const bool plannerWas = (mc && PlannerActive(mc));
+            if (wasDriving && plannerWas) PlannerCtl(mc)->ClearPlannerDirectControl();
+            if (wasDriving) {
+                if (auto* task = SKSE::GetTaskInterface())
+                    task->AddTask([id]() {
+                        if (auto* f = RE::TESForm::LookupByID(id))
+                            if (auto* a = f->As<RE::Actor>()) a->EvaluatePackage(false, false);
+                    });
+                logger::info("PUSHWALK {:08X} entered ragdoll/scene while driven — released (planner was {})",
+                             id, plannerWas ? "active" : "ALREADY CLEAR (this is the case that used to "
+                             "strand her animation-driven)");
+                std::scoped_lock lk(g_walkMx);
+                g_walk.erase(id);
+            }
         }
         return false;
     }
 
-    // ══ UNSUPPORTED -> RAGDOLL (2026-09-03, user spec) ══════════════════════════════════════
-    // "If both feet IK are lifted from the ground together ... she should go ragdoll, cause it's
-    // obvious that NPC can't support itself. Or the player sweeps the NPC's feet from under
-    // them, and they should fall."
-    //   ⛔ THIS SITS OUTSIDE THE `!PlannerActive` GUARD BELOW, DELIBERATELY. Everything in the
-    // enter block — including the stagger/ragdoll tiers — is skipped while she is already being
-    // push-walked, which is why a push cannot currently ESCALATE (user-diagnosed, confirmed in
-    // source). Lifting her off the ground very often happens DURING a walk, so a fall check
-    // inside that guard would be dead exactly when it matters.
-    //   Being airborne also flips her animation-driven, where planner control is refused and the
-    // old path logged "displaced 11.50u but animation-driven — standing down". The user's point
-    // is that this was backwards: nothing under her feet is the clearest possible case FOR a
-    // knockdown.
-    //   THE SIGNAL IS THE ENGINE'S OWN, not foot IK: bhkCharacterController::surfaceInfo
-    // .supportedState (kUnsupported 0 / kSliding 1 / kSupported 2) — ask the authority that
-    // decides whether she is standing, rather than inferring it from bones.
-    // v36: the FURNITURE half of the gate only (a feet path: BUSY stands down, a LEAN still falls). Combat / killmove /
-    // equip were never gates on this path and deliberately stay that way — that is not what the furniture ruling decided.
-    if (ObjectHold::PushStepFallRagOn() && !actor->IsInRagdollState() && !PushFurnitureBlock(actor, /*feetPath*/ true)) {
+    if (ObjectHold::PushStepFallRagOn() && !actor->IsInRagdollState() && !PushFurnitureBlock(actor, /*feetPath*/ true) &&
+        !GrabDiag::IsWerewolfActor(actor)) {
         auto* cc = actor->GetCharController();
         const int sup = cc ? (int)cc->surfaceInfo.supportedState.underlying() : 2;
         // ⚠ PLAYER-CAUSED ONLY. Without this every NPC who steps off a rock, walks down stairs
@@ -2832,6 +3398,11 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
             std::scoped_lock lk(g_walkMx);
             auto it = g_walk.find(id);
             if (it != g_walk.end()) {
+
+                double fallTpKey = -1.0;
+                if (liftTpGuard)
+                    if (auto igF = g_liftGuard.find(id); igF != g_liftGuard.end()) fallTpKey = igF->second.tpAtS;
+                if (fallTpKey != it->second.fallTpAtS) { it->second.fallFrames = 0; it->second.fallTpAtS = fallTpKey; }
                 if (sup == 0 && ours) fall = ++it->second.fallFrames;
                 else                  it->second.fallFrames = 0;
             }
@@ -2842,8 +3413,29 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
             if (auto it = g_reactCoolS.find(id); it != g_reactCoolS.end() && it->second > lastR)
                 lastR = it->second;
         }
-        if (fall >= (int)ObjectHold::PushStepFallFrames() &&
-            nowS - lastR > (double)ObjectHold::PushStepReactCoolS()) {
+
+        const bool fallWouldRaw = fall >= (int)ObjectHold::PushStepFallFrames() &&
+                                  nowS - lastR > (double)ObjectHold::PushStepReactCoolS();
+        if (fallWouldRaw && liftTpGuard) {
+            bool   fallSay = false, fallByBody = false;
+            double fallTpAgo = 0.0, fallTpLeft = 0.0;
+            float  fallTpJ = 0.f;
+            {
+                std::scoped_lock lk(g_walkMx);
+                if (auto igR = g_liftGuard.find(id); igR != g_liftGuard.end()) {
+                    auto& Gf = igR->second;
+                    if (Gf.fallSaidAtS != Gf.tpAtS) { Gf.fallSaidAtS = Gf.tpAtS; fallSay = true; }
+                    fallTpAgo = nowS - Gf.tpAtS; fallTpLeft = Gf.tpUntilS - nowS; fallTpJ = Gf.tpJumpU; fallByBody = Gf.tpBody;
+                }
+            }
+            if (fallSay)
+                logger::info("PUSHLIFT {:08X} UNSUPPORTED FALL REFUSED by the TELEPORT guard — UNSUPPORTED for {} frames with a player "
+                             "contact {:.2f}s ago, but {} {:.0f} u in one frame {:.2f}s ago (pushStepLiftTeleportU {:.0f} u); {:.2f}s of "
+                             "the window left: no ragdoll (said once per window)",
+                             id, fall, nowS - w.lastPressureS, fallByBody ? "her BODY jumped" : "she moved", fallTpJ, fallTpAgo,
+                             ObjectHold::PushStepLiftTeleportU(), fallTpLeft);
+        }
+        if (fallWouldRaw && !liftTpGuard) {
             PushWho fallWho = PusherOf(w);
             {
                 std::scoped_lock lk(g_walkMx);
@@ -2875,14 +3467,6 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
         }
     }
 
-    // ── enter — v4 (user spec 2026-08-29): DISPLACEMENT IS THE TRIGGER ───────────────────
-    // "What I want is not the hand sinking in to be the trigger, I want it to be when her body
-    // get pushed away from what she is supposed to be." Contact (the pressure set) only says
-    // the PLAYER is the cause; the ENGAGE itself requires a trunk bone measurably off its XP32
-    // home, and the walk distance is PROPORTIONAL to that displacement (3u push → ~10u step),
-    // capped by pushStepWalkU × region. A touch that displaces nothing walks nothing — the
-    // away-from-player fallback engage is GONE (it produced the 60u marches and, after a fresh
-    // re-touch, the lag-poisoned FORWARD walks the user observed).
     if (!PlannerActive(mc)) {
         auto* mo = MotionCtl(mc);
         // v4.1: direction = the displacement of the bone the hand is TOUCHING (w.slot from the
@@ -3093,7 +3677,9 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                 s_lastCombatSayS = nowS;
                 // v36: name the REAL reason — this receipt used to say "IN COMBAT / KILLMOVE" for every stand-down.
                 const char* furn = PushFurnitureBlock(actor, false);
-                const char* why  = furn ? furn
+
+                const char* why  = GrabDiag::IsWerewolfActor(actor) ? "she is a WEREWOLF (no push on a werewolf)"
+                                 : furn ? furn
                                  : actor->IsInCombat()   ? "she is IN COMBAT (pushStepCombatGate)"
                                  : actor->IsInKillMove() ? "she is in a KILLMOVE (pushStepKillMoveGate)"
                                                          : "an EQUIP is settling (pushStepEquipSettleS)";
@@ -3101,12 +3687,7 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
             }
             got = false;
         }
-        // ★ v11 HAND TRAVEL GATE (user 14:20: "wait 3u of hand shove before she start moving. I shove 1u and she
-        // move"): the body bar is a poor proxy for the shove — the keyframed hand throws her 3–4 u after ~1 u of
-        // its own motion (PUSHTRIAD 14:00: node-org moved 3.5 u on a barely-touch, intent-org 0.2 u). So the walk
-        // also waits for the HAND to have travelled pushStepHandTravelU since it first touched her. Sideways
-        // (more than ~45° off her front/back axis) uses pushStepHandTravelSideU — 0 = exempt, the user's call.
-        // Tiers are NOT gated by this: a stumble or a knockdown is judged on what happened to her, not the hand.
+
         if (got && !travelMode) {   // v12: no hand-travel gate — the bone's own distance is the measure
             bool side = false;
             if (mmag > 0.01f) {
@@ -3190,12 +3771,7 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
             }
             got = false;
         }
-        // ★ v7.8 HEMISPHERE GUARD (user find, 2026-08-30): A PUSH CAN NEVER PULL. Breast/belly
-        // capsules hang on the trunk bodies the sensor measures - pressing them rings the body
-        // like a spring, and the spring-back OVERSHOOTS forward past the intent, reading as a
-        // push toward the player. Any measured direction pointing into the player's hemisphere
-        // is physically impossible for a push and is rejected here, receipt included. Lateral
-        // and angled pushes stay fully measured (the user's "134 degrees" spec).
+
         if (got && !travelMode) {   // v12: the direction comes from the bone's own travel; nothing to clamp
             const float hemi = ObjectHold::PushStepHemiDot();
             if (hemi > -0.99f) {
@@ -3266,15 +3842,53 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
         // froze within a frame, before the task's first receipt. Such an actor now simply
         // RESISTS — the capsules push back, no step — until she returns to a drivable state.
         if (mo->IsAnimationDriven() || mo->IsAllowRotation()) {
-            if (nowS - w.lastFallbackS > 2.0) {
+
+            const bool  animD = mo->IsAnimationDriven(), rotA = mo->IsAllowRotation();
+            const char* skip  = IdleBreakSkip(actor, animD, travelMode, nowS, w);
+            bool        queue = false, haveT = false;
+            double      firstS = -1.0, breakS = -1.0;
+            if (travelMode) {
                 std::scoped_lock lk(g_walkMx);
-                if (auto it = g_walk.find(id); it != g_walk.end()) it->second.lastFallbackS = nowS;
-                logger::info("PUSHWALK {:08X} displaced {:.2f}u but NOT DRIVABLE — animDriven={} "
-                             "allowRotation={} — standing down (the engine forbids planner control in this state; "
-                             "an NPC walking or playing an AI-package animation is animation-driven, which is why "
-                             "only the ANIMATION-side stumble can fire on her; our bump fallback was removed after "
-                             "the 22:27 freeze)",
-                             id, mmag, mo->IsAnimationDriven() ? 1 : 0, mo->IsAllowRotation() ? 1 : 0);
+                if (auto itT = g_travel.find(id); itT != g_travel.end()) {
+                    TravelOrigin& T = itT->second;
+                    haveT = true;
+                    if (T.ndFirstS < 0.0) {
+                        T.ndFirstS = nowS;
+                        const double t0  = (std::max)(T.capturedS, T.riseS);
+                        const double dtC = t0 > 0.0 ? nowS - t0 : 0.0;
+                        T.ndCrossU = dtC > 0.001 ? (float)((double)ObjectHold::PushStepTravelWalkU() / dtC) : ObjectHold::PushStepCrossRefU();
+                    }
+                    if (!skip && T.breakS < 0.0) {
+                        T.breakS = nowS;
+                        queue    = true;
+                    }
+                    firstS = T.ndFirstS;
+                    breakS = T.breakS;
+                }
+            }
+            if (queue) QueueIdleBreak(id, nowS - firstS);
+            if (nowS - w.lastFallbackS > 2.0) {
+
+                int sit = 0;
+                if (auto* ast = actor->AsActorState()) sit = static_cast<int>(ast->GetSitSleepState());
+                const auto        fh  = actor->GetOccupiedFurniture();
+                const std::string ib  = queue ? std::string("queued now")
+                                      : breakS >= 0.0 ? fmt::format("sent {:.2f} s ago", nowS - breakS)
+                                      : skip ? fmt::format("not sent - {}", skip)
+                                      : std::string(haveT ? "not sent" : "not sent - no push origin for her");
+                const std::string tail = fmt::format(" | sit {}({}) | reservation {} | idle break: {}", sit, ArmIK::FurnSitStateName(sit),
+                                                     fh ? fmt::format("yes, handle 0x{:X}", fh.native_handle()) : std::string("none"), ib);
+                {
+                    std::scoped_lock lk(g_walkMx);
+                    if (auto it = g_walk.find(id); it != g_walk.end()) it->second.lastFallbackS = nowS;
+                    logger::info("PUSHWALK {:08X} displaced {:.2f}u but NOT DRIVABLE — animDriven={} "
+                                 "allowRotation={} — standing down (the engine forbids planner control in this state; "
+                                 "an NPC walking or playing an AI-package animation is animation-driven, which is why "
+                                 "only the ANIMATION-side stumble can fire on her; our bump fallback was removed after "
+                                 "the 22:27 freeze){}",
+                                 id, mmag, animD ? 1 : 0, rotA ? 1 : 0, tail);
+                }
+                QueueNotDrivableState(id);
             }
             return false;
         }
@@ -3314,11 +3928,32 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
             }
             const double dtC = (t0 > 0.0) ? (nowS - t0) : 0.0;
             crossU = (dtC > 0.001) ? (float)((double)ObjectHold::PushStepTravelWalkU() / dtC)
-                                   : ObjectHold::PushStepCrossRefU();   // sub-ms cross = treat as a full shove
+                                   : ObjectHold::PushStepCrossRefU();
+
+            {
+                std::scoped_lock lk(g_walkMx);
+                if (auto itT = g_travel.find(id); itT != g_travel.end() && itT->second.ndFirstS >= 0.0) crossU = itT->second.ndCrossU;
+            }
             float n = crossU / ObjectHold::PushStepCrossRefU();
             if (n < 0.f) n = 0.f;
             if (n > 1.f) n = 1.f;
             leverNorm = std::pow(n, ObjectHold::PushStepCrossExp());
+        }
+
+        if (travelMode) {
+            double ndFirst = -1.0, brk = -1.0;
+            {
+                std::scoped_lock lk(g_walkMx);
+                if (auto itT = g_travel.find(id); itT != g_travel.end()) {
+                    ndFirst              = itT->second.ndFirstS;
+                    brk                  = itT->second.breakS;
+                    itT->second.breakS   = -1.0;
+                }
+            }
+            if (ndFirst >= 0.0)
+                logger::info("PUSHWALK {:08X} ENGAGED after NOT DRIVABLE - {:.2f} s after the first crossing{}; the lever reads that crossing ({:.1f} u/s)",
+                             id, nowS - ndFirst, brk >= 0.0 ? fmt::format(", {:.2f} s after the idle break", nowS - brk) : std::string(" (no idle break was sent)"),
+                             crossU);
         }
         if (travelMode) { std::scoped_lock lk(g_walkMx); CaptureTravelOriginLocked(id, nowS, true, "walk engaged"); }
         // Budget + speed from the EFFECTIVE push (v7.4): the rate term triggers a firm push
@@ -3417,7 +4052,7 @@ bool OnMotionDrivenCheck(RE::Actor* actor)
                 w = it->second;
             }
         }
-        // Log it in the user's own framing: bearing relative to her front.
+
         const float pushHeading = GetHeadingFromVector(RE::NiPoint3{ w.dirX, w.dirY, 0.f });
         float rel = (pushHeading - actor->data.angle.z) * 57.2958f;
         while (rel > 180.f)  rel -= 360.f;

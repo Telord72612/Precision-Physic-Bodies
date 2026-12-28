@@ -52,16 +52,36 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 #include "NpcFingerTest.h"
+#include "SceneGate.h"
 #include "GenitalProbe.h"   // GenitalProbe::IsExposed — the TNG slot-52 exposure gate
 #include "Tuning.h"          // ObjectHold::NpcFinger* knob accessors
 #include "Interop.h"         // Interop::HasHiggs / GetHiggs — creation gates
 #include "HiggsInterface.h"  // GetHandRigidBody (the Defect-6 proximity gate)
+#include "shlong/HavokShlong.h"
 #include "PerfSys.h"         // PerfSys::NearestDrivenId / HiggsRegistered
 #include "FsmpLink.h"
 #include "PpbApi.h"
+#include "TouchReaders.h"
 #include "CapFix.h"          // GrabDiag::ReadCapsuleWorldU / SlotBodyPoseU — ReTouch geometry
+#include "CapsuleDescriptor.h"
+#include "BodyPartSurface.h"
+#include "Restraint.h"
+#include "lips/HavokLips.h"
 #include "HandBox.h"         // HandBox::TipWorldU — the player's pointing-finger box        // stage-2 push publish (tail mode: capsule displacement -> SMP force)
 #include "DismemberGuard.h"  // DrainQueuedCuts — DF off-thread cuts execute here (main thread)
+#include "tail/HavokTail.h"
+#include "DecalGuard.h"
+#include "EpochRule.h"
+#include "EyeTouch.h"
+#include "MouthMany.h"
+#include "NodeMemo.h"
+#include "pelvis/PelvisRule.h"
+
+namespace PpbBreast::OwnSkin { bool LipMorphTarget(RE::Actor* a_a, bool a_headContact, float* a_tgt, bool a_talk, float a_phonNow); }
+namespace PpbBreast::OwnSkin { bool LipSensorTarget(RE::Actor* a_a, bool a_headContact, bool a_inMouth, bool a_talk, float a_ohNow, float a_aahNow, float* a_oh,
+                                                    float* a_aahK); }
+
+namespace RigWorld { int TenantHairBodiesOf(std::uint32_t a_formId); }
 
 // Windows.h (pulled via the PCH) defines NEAR/FAR as macros that collide with
 // SDK identifiers. Undef before the SDK headers (min/max are already disarmed by
@@ -128,7 +148,6 @@ namespace logger = SKSE::log;
 
 namespace {
 
-    // ── Body-creation engine bindings (VR offsets, verbatim from Markers.cpp) ──
     using _bhkRigidBodyCinfo_ctor = void(*)(void*);
     using _bhkRigidBody_ctor      = void(*)(void*, void*);
     using _bhkRigidBody_setActivated = void(*)(void*, bool);
@@ -265,7 +284,6 @@ namespace {
     constexpr float kReactResidualU = 1.0f;
     constexpr int   kTrackWin       = 90;         // ~1 s telemetry window per finger
 
-    // ── bhkWorld field offsets + helpers (verbatim Markers.cpp) ─────────────
     constexpr std::size_t kBhkWorldLockOffset     = 0xC598;  // bhkWorld::worldLock
     constexpr std::size_t kBhkWorldHkpWorldOffset = 0x10;    // bhkWorld::world (hkpWorld*)
 
@@ -313,10 +331,6 @@ namespace {
         return reinterpret_cast<PortBhkRigidBody*>(bhkWrapper)->hkBody;
     }
 
-    // Remove-from-world primitive (verbatim Markers.cpp mechanics). The CALLER is
-    // responsible for the review-Defect-1 discipline: `bhkWorld` here must be the
-    // FRESHLY-RESOLVED live world — never the rig's stored pointer. The
-    // getWorld()==hkpWorld guard then makes a stale-body removal a clean no-op.
     void RemoveBody(void* bodyMem, void* bhkWorld) {
         hkpRigidBody* hk = HkOf(bodyMem);
         if (!hk) return;
@@ -397,7 +411,6 @@ namespace {
         return q;
     }
 
-    // ── Node tables (lifted verbatim from CapFix.cpp kFingerPairs rows 0-3) ──
     struct FingerPair { const char* host; const char* tip; const char* label; };
     constexpr int kFingerCount = 4;   // RIGHT hand only, no thumb (test scope); ALSO the
                                       // push-SENSOR count (only a table's first 4 chords publish)
@@ -468,18 +481,7 @@ namespace {
         { "HDT TailBone009",  "HDT TailBone0010", "tailB.g09-10" },
         { "HDT TailBone0010", "HDT TailBone0011", "tailB.g10-11" },
     };
-    // Variant C — the VISIBLE vanilla-convention chain (TailBone01..05, XP32 CME-
-    // wrapped, CBPC/animation-driven). 2026-07-12 M'rissi census finding: her visible
-    // tail rides THESE (skin mesh MRTMrissiRNakedTail); the "HDT TailBone00X" chain
-    // table B matches is a GHOST — an equipped invisible SMP tail item (renamed
-    // Armor_00000004 at merge) dangling 5-40u under the real tail. FSMP creates NO
-    // bone for plain TailBone0X (log-verified), so the push path finds no rigids on
-    // this chain — table C delivers touch FEEL (HIGGS/weapon contact); motion response
-    // stays with CBPC, which already reacts natively. Tried BEFORE table B in mode 1:
-    // an NPC with only an equipped visible HDT tail has no TailBone01 -> falls to B.
-    // OVERLAPPED chords (the user's design, same pattern as every other table:
-    // staggered spans so every interior region is double-covered — the hand can
-    // trap one capsule and its neighbor still guards the fur behind it).
+
     constexpr FingerPair kTailPairsC[kFingerCount] = {
         { "TailBone01", "TailBone03", "tailC.01-03" },
         { "TailBone02", "TailBone04", "tailC.02-04" },
@@ -838,6 +840,7 @@ namespace {
     // TailBone). Main thread, once per probe tick — bounded tree walk, no caching.
     bool TailChainSkinned(RE::NiAVObject* obj, const RE::NiAVObject* bone, int depth = 0) {
         if (!obj || !bone || depth > 40) return false;
+        if (PpbDecal::SkipDecal(obj, 0, "tail / genital skin test")) return false;
         if (auto* geo = obj->AsGeometry()) {
             if (auto* si = geo->GetGeometryRuntimeData().skinInstance.get()) {
                 // Bone COUNT comes from NiSkinData (the loader-populated truth — the same
@@ -860,24 +863,6 @@ namespace {
         return false;
     }
 
-    // ── ★★ FUTA EVIDENCE (2026-09-12) — ONE definition, used by BOTH the probe admission and
-    // the 2 s dress guard. They MUST ask the same question: an admission the guard cannot
-    // reproduce means the rig is created and destroyed on a 2 s cycle forever.
-    //
-    // The user's objection, and it is the correct one: a biped slot is a CLAIM. Gate on slot 52
-    // and any unrelated slot-52 item — or a skin record that merely carries the slot — hands a
-    // vanilla naked female a GEN rig, and PPB starts publishing "shaft" contacts on someone who
-    // has none. So gate on the MESH:
-    //   1. SKINNED (primary, parenting-agnostic): some geometry in her tree is weighted to one
-    //      of Genitals01..06. A naked vanilla female carries all 8 bones and nothing weighted to
-    //      them, so she fails here by construction, not by threshold. Same primitive and same
-    //      lesson as the tbl-5 tail gate.
-    //   2. VISIBLE (dress state, best-effort): if shapes are also PARENTED under the chain, at
-    //      least one must not be kHidden. When nothing is parented there this degrades to
-    //      "skinned = present" — less precise about dressed vs naked, still fail-closed for the
-    //      phantom-rig risk, which is the part that matters.
-    // ⚠ NEVER RUN IN VR: neither futa mod is installed on the author's machine. The receipts at
-    // the call site print all three signals so a USER's log settles it without a debug build.
     struct FutaEvidence { bool skinned = false; int vis = 0; int hid = 0; char name[64] = {}; };
     bool FutaPresent(RE::Actor* actor, RE::NiAVObject* root3d, FutaEvidence* out = nullptr)
     {
@@ -892,6 +877,8 @@ namespace {
         GenitalProbe::HasVisibleGenGeometry(actor, &e.vis, &e.hid, e.name, sizeof e.name);
         const bool visibleOk = (e.vis + e.hid == 0) ? true : (e.vis > 0);
         if (out) *out = e;
+
+        if (GenitalProbe::ShowingMode() >= 1) return e.skinned && GenitalProbe::IsExposed(actor);
         return e.skinned && visibleOk;
     }
 
@@ -1033,13 +1020,8 @@ namespace {
         int           tbl      = 0;          // pair table this rig was built from (0..4)
         std::uint32_t actorId = 0;           // FormID — never an Actor*
         const void*   root    = nullptr;     // Get3D() pointer, COMPARE-ONLY (the FingerGate rule)
-        // STRONG world reference (2026-07-14, the HIGGS-precedent orphan fix): a refcounted
-        // NiPointer to the creation world. Holding it keeps the bhkWorld (and its hkpWorld)
-        // ALIVE even after the engine swaps worlds on a cell change — so EVERY teardown can
-        // deterministically lock it and RemoveEntity (no UAF: we own a reference), then
-        // release it. This replaces the old compare-only void* whose "can't prove it's
-        // alive" led to the orphan/float pile-up + three UAF-review attempts. Exactly HIGGS
-        // main.cpp:562 (NiPointer<bhkWorld> world; per-frame compare; lock old; remove; reassign).
+        std::uint64_t epoch   = 0;
+
         RE::NiPointer<RE::bhkWorld> heldWorld;
         std::uint32_t group   = 0;           // owning NPC's collision group (from her R-hand body filter word)
         std::uint64_t lastSeenFrame = 0;
@@ -1342,6 +1324,8 @@ namespace {
         void* bodyMem = GameHeapAllocate(sizeof(PortBhkRigidBody));
         if (!bodyMem) return nullptr;
         fn_bhkRigidBody_ctor()(bodyMem, &cInfo);
+
+        static_cast<RE::NiRefObject*>(bodyMem)->IncRefCount();
         auto* portBody = reinterpret_cast<PortBhkRigidBody*>(bodyMem);
         if (!portBody->hkBody) return nullptr;
         fn_setActivated()(bodyMem, true);
@@ -1373,12 +1357,7 @@ namespace {
         for (auto& b : g_meshMarker)
             if (b) { RemoveBody(b, world); b = nullptr; }  // fresh live world, never the stored ptr
         g_meshMarkerWorld = world;
-        // ── 2026-07-25 ROOT FIX (the haunted-floor seizure + the Papyrus playerImpact storm):
-        // markers used to ride kHiggsLayer — the PLAYER-HAND layer — so an actor's ragdoll
-        // fighting an embedded marker read as a stream of PLAYER IMPACTS: physics storm AND a
-        // Papyrus event flood (the VM dumps the user watched). A visualization body must be
-        // collidable by NOTHING: layer 15 = L_NONCOLLIDABLE. If collviz stops drawing them,
-        // that is a cosmetic problem to solve later — never by putting them back on a live layer.
+
         constexpr std::uint32_t kMarkerWord =
             15u | (1u << 15) | (29u << 8) | (0xFFF0u << 16);
         const QuatW ident{ 1.f, 0.f, 0.f, 0.f };
@@ -1460,6 +1439,7 @@ namespace {
         // violent first-frame depenetration ejection that poisons the first REACT read.
         if (auto* h = Interop::GetHiggs()) {
             for (bool isLeft : { false, true }) {
+                if (HandBox::HandUntrusted(isLeft ? 1 : 0)) continue;
                 hkpRigidBody* hb = HkOf(h->GetHandRigidBody(isLeft));
                 if (!hb || !IsLikelyPointer(hb)) continue;
                 const hkVector4& hp = hb->getPosition();
@@ -1554,6 +1534,7 @@ namespace {
         rig.tbl      = tbl;
         rig.actorId  = actor->GetFormID();
         rig.root     = root;      // compare-only
+        rig.epoch    = PpbEpoch::Of(rig.actorId, root, nullptr, "the finger rig");
         rig.heldWorld = RE::NiPointer<RE::bhkWorld>(worldPtr);   // STRONG ref — keeps the world alive for teardown
         rig.group    = group;
         rig.lastSeenFrame = g_frame.load(std::memory_order_relaxed);
@@ -1601,6 +1582,13 @@ namespace {
     }
     void SendBend(RE::Actor* a, int level) {
         if (!a) return;
+
+        if (SceneGate::GenBendStandsDown(a)) {
+            static std::atomic<std::uint32_t> s_saidEp{ 0 };
+            if (s_saidEp.exchange(SceneGate::Epoch()) != SceneGate::Epoch())
+                logger::info("GENBEND {:08X}: in an OStim / SexLab scene - {} NOT sent (genBendScene 1: OStim bends him)", a->GetFormID(), level <= 0 ? std::string("SOSFlaccid") : fmt::format("SOSBend{}", level > 9 ? 9 : level));
+            return;
+        }
         char ev[16];
         if (level <= 0) std::snprintf(ev, sizeof ev, "SOSFlaccid");
         else            std::snprintf(ev, sizeof ev, "SOSBend%d", level > 9 ? 9 : level);
@@ -1647,9 +1635,17 @@ namespace {
     // player's own HIGGS hands, so an NPC stroking the player counted as NO contact and the
     // hold expired mid-scene. Per-driven-actor checks stamp this latch; the tick reads it.
     std::atomic<std::uint64_t> g_pgbNpcTouchMs{ 0 };
+    std::atomic<int>           g_pgbLevel{ 0 };
+    std::atomic<bool>          g_pgbFound{ false };
+    std::atomic<bool>          g_pgbDriveTick{ false };
+    std::atomic<bool>          g_pgbAfterFire{ false };
+
+    MouthManyRule::CumMouthTable g_cumMouth;
+    bool                         g_cumMouthFullSaid = false;
     RE::NiAVObject*            g_pgbGenNode = nullptr;    // player Gen04, cached by the tick
     void PlayerGenBendNpcHands(RE::Actor* npc) {
         if (!npc || !g_pgbGenNode) return;
+        if (PpbApi::IsExcludedActor(npc)) return;
         if (!ObjectHold::GenBendPlayerEnabled() || !ObjectHold::GenBendEnabled()) return;
         RE::NiAVObject* root = npc->Get3D();
         if (!root) return;
@@ -1671,13 +1667,17 @@ namespace {
         if (!ObjectHold::GenBendPlayerEnabled() || !ObjectHold::GenBendEnabled()) return;
         static std::uint64_t s_lastMs = 0, s_contactMs = 0, s_decayMs = 0, s_assertMs = 0;
         static float s_upMs = 0.f; static int s_level = 0;
+        struct PgbPublish { const int& l; ~PgbPublish() { g_pgbLevel.store(l, std::memory_order_relaxed); } } pgbPublish{ s_level };
         static RE::NiAVObject* s_node = nullptr; static const void* s_root = nullptr;
+
+        static float s_holdMs = 0.f; static bool s_holdSpent = false;
         const std::uint64_t now = GenNowMs();
         if (now - s_lastMs < 100) return;
         const std::uint64_t dt = s_lastMs ? (now - s_lastMs) : 0;
         s_lastMs = now;
         if (dt > 1000) return;
         auto* pc = RE::PlayerCharacter::GetSingleton();
+        if (!pc || PpbApi::IsExcludedActor(pc)) return;
         RE::NiAVObject* root = pc ? pc->Get3D() : nullptr;
         if (!root) { s_node = nullptr; s_root = nullptr; return; }
         // ★ 2026-08-22 (the Carmella blackout): the node was CACHED and re-found only on a root-
@@ -1694,10 +1694,19 @@ namespace {
             static bool s_had = false;
             if (found && !s_had)  { s_had = true;  logger::info("GENBEND player Gen04 FOUND"); }
             if (!found && s_had)  { s_had = false; logger::info("GENBEND player Gen04 LOST (3D rebuild/model swap) - machine paused, level {} kept", s_level); }
+            g_pgbFound.store(s_had, std::memory_order_relaxed);
             s_node = found;
         }
         g_pgbGenNode = s_node;                        // publish for the per-NPC hand checks
-        if (!s_node) return;                                            // no schlong - silently off
+        if (!s_node) return;
+
+        if (g_pgbAfterFire.load(std::memory_order_relaxed) && g_pgbAfterFire.exchange(false, std::memory_order_relaxed)) {
+            logger::info("GENBEND player AFTER THE FIRE: lvl {} -> 0, SOSFlaccid sent (his shaft back to soft; his strokes raise it again) [hsOCumSoft 1]", s_level);
+            s_level = 0; s_upMs = 0.f; s_assertMs = now; s_decayMs = now;
+            s_holdSpent = true;
+            SendBend(pc, 0);
+            return;
+        }
         const bool npcTouch = (now - g_pgbNpcTouchMs.load(std::memory_order_relaxed)) < 250;
         bool touch = npcTouch;                                    // NPC hand
         bool higgsTouch = false;                                  // the PLAYER'S OWN hand
@@ -1705,6 +1714,7 @@ namespace {
             const float tr = ObjectHold::GenBendTouchU(); const float tr2 = tr * tr;
             const RE::NiPoint3& gp = s_node->world.translate;
             for (bool isLeft : { false, true }) {
+                if (HandBox::HandUntrusted(isLeft ? 1 : 0)) continue;
                 hkpRigidBody* hb = HkOf(h->GetHandRigidBody(isLeft));
                 if (!hb || !IsLikelyPointer(hb)) continue;
                 const hkVector4& hp = hb->getPosition();
@@ -1714,6 +1724,10 @@ namespace {
                 if (dx * dx + dy * dy + dz * dz < tr2) { touch = true; higgsTouch = true; break; }
             }
         }
+
+        float grabCreditMs = 0.f;
+        const bool grabHeld = PpbShlong::PlayerGrabHeld(grabCreditMs);
+        if (grabHeld) touch = true;
         const int est = (int)std::lround(ArousalOf(pc) * 0.07f);        // SPS's arousal-implied proxy
         // ── ★ MASTURBATION EVENT (2026-08-23, for the VRTE DD-ZaZ add-on) ────────────────────
         // "The player finished touching his own schlong AND got there." Both halves matter, so
@@ -1727,24 +1741,29 @@ namespace {
         //     so a consumer gets one event at the end of the act instead of a stream.
         static bool s_ownTouchPrev = false;
         static bool s_ownHitMax    = false;
-        const bool ownTouch = higgsTouch;                  // excludes the NPC-hand latch
-        if (ownTouch && s_level >= ObjectHold::GenBendMax()) s_ownHitMax = true;
+
+        const bool holdRule = !(ObjectHold::g_tune.genBendMastHold <= 0.5f) && ObjectHold::PlayerShaftChosen() && !(ObjectHold::g_tune.hsGrab < 1.5f);
+        const bool ownTouch = holdRule ? grabHeld : (higgsTouch || grabHeld);
+        if (grabHeld) s_holdMs += grabCreditMs;
+        if (PpbShlong::PlayerFireLive()) s_holdSpent = true;
+        if (ownTouch && s_level >= ObjectHold::GenBendMax() && (!holdRule || s_holdMs >= ObjectHold::GenBendUpMs())) s_ownHitMax = true;
+        if (holdRule && s_holdSpent) s_ownHitMax = false;
         if (s_ownTouchPrev && !ownTouch) {                 // release edge
             if (s_ownHitMax) {
                 logger::info("GENBEND MASTURBATION: player released at lvl={} (max {}) — "
-                             "sending PPB_PlayerMasturbation", s_level, ObjectHold::GenBendMax());
-                SKSE::ModCallbackEvent ev{ "PPB_PlayerMasturbation", "MAX",
-                                           (float)s_level, pc };
-                SKSE::GetModCallbackEventSource()->SendEvent(&ev);
+                             "sending PPB_PlayerMasturbation{}", s_level, ObjectHold::GenBendMax(),
+                             holdRule ? fmt::format(" | a real hold: {:.0f} ms of strokes in it (at least {:.0f}) [genBendMastHold 1]", s_holdMs, ObjectHold::GenBendUpMs()) : std::string());
+                PpbApi::SendAdult("PPB_PlayerMasturbation", "MAX", (float)s_level, pc);
             }
             s_ownHitMax = false;                           // one event per session of touching
         }
         s_ownTouchPrev = ownTouch;
+        if (!grabHeld) { s_holdMs = 0.f; s_holdSpent = false; }
         if (touch) {
             s_contactMs = now;
-            s_upMs += (float)dt;
+            s_upMs += (grabHeld && !npcTouch) ? grabCreditMs : (float)dt;
             if (s_upMs >= ObjectHold::GenBendUpMs()) {
-                s_upMs = 0.f;
+                s_upMs = grabHeld ? s_upMs - ObjectHold::GenBendUpMs() : 0.f;
                 const int mx = ObjectHold::GenBendMax();
                 if (s_level < mx) ++s_level;
             }
@@ -1753,12 +1772,18 @@ namespace {
                    ArousalOf(pc) < ObjectHold::GenBendArousal() &&
                    now - s_decayMs >= (std::uint64_t)(ObjectHold::GenBendDecaySec() * 1000.f)) {
             s_decayMs = now; s_upMs = 0.f; --s_level;
+
+            if (ObjectHold::GenBendPlayerOwnOn()) {
+                s_assertMs = now;
+                logger::info("GENBEND player own lvl={} est={} arousal={:.0f} (genBendPlayerOwn 1: the step down sent)", s_level, est, ArousalOf(pc));
+                SendBend(pc, s_level);
+                return;
+            }
             if (s_level <= est) return;                    // dropped into SPS's territory - go silent
         }
-        // While TOUCH is live, active contact owns the microphone: assert at >= est (a spiked
-        // arousal can push est to the cap, and ">" would mute the machine mid-stroke - the second
-        // Carmella lesson). Idle keeps the strict ">" so SPS rules the resting state.
-        const bool speak = touch ? (s_level >= est && s_level > 0) : (s_level > est);
+
+        const bool ownLvl = ObjectHold::GenBendPlayerOwnOn();
+        const bool speak = touch ? (s_level >= (ownLvl ? 1 : est) && s_level > 0) : (s_level > est);
         if (speak && now - s_assertMs >= 2000) {
             s_assertMs = now;
             logger::info("GENBEND player assert lvl={} est={} arousal={:.0f} touch={}",
@@ -1814,6 +1839,7 @@ namespace {
         if (rig.tailMode || (rig.tbl == 0 && ObjectHold::NpcFingerCurlGain() > 0.01f)) {
             if (auto* hig = Interop::GetHiggs()) {
                 for (bool left : { false, true }) {
+                    if (HandBox::HandUntrusted(left ? 1 : 0)) continue;
                     if (hkpRigidBody* hb = HkOf(hig->GetHandRigidBody(left)); hb && IsLikelyPointer(hb)) {
                         const hkVector4& hp = hb->getPosition();
                         gateP[nGate][0] = hp(0) * kHavokToSkyrim;
@@ -1834,23 +1860,6 @@ namespace {
             }
         }
 
-        // ── SENSOR SELECTION BY CONTACT, NOT BY TABLE INDEX (2026-07-30) ──────────────────
-        // Was: the publishable set is the FIRST TuneOf(tbl).sensors chords — a static prefix
-        // of the AUTHORING order, which is root-first. On a 200-chord wig that meant chords
-        // 14..199 could never push no matter where the player actually touched, and the same
-        // on any long chain. Measured: 8 of the 239 generated hair tables carry 160-200 chords
-        // against a 14-sensor cap (~7%).
-        //
-        // The COUNT is deliberately unchanged — each table's `sensors` is a dialed quantity AND
-        // the cost bound (FsmpLink's PreSink is O(bodies x targets) per physics step, and the
-        // 19-chord whip regression proved that RAISING the count is dangerous). Only WHICH
-        // chords fill those slots changes: the ones nearest a gate point (hand / wielded weapon)
-        // win. Everything downstream is untouched — same cap, same per-chord proximity gate,
-        // same contact-verified deviation latch, same force maths.
-        //
-        // With no gate point in range the legacy prefix is kept verbatim: nothing can be gated
-        // that frame anyway (every dispU would publish as zero), so this both preserves the
-        // old publish-buffer freshness exactly and costs zero ranking work on the common frame.
         bool sensorPick[kMaxChords];
         {
             const int cap = tune.sensors < kMaxSensors ? tune.sensors : kMaxSensors;
@@ -2298,10 +2307,6 @@ namespace NpcFinger {
     // Visual markers refresh at ~4 Hz for the dial session (they lag a fast-moving body a beat;
     // the DETECTION never lags — it is recomputed from live transforms every frame).
 
-    // ── THE CAPSULE NAME TABLE (2026-07-29, Report 15 + capsule_body_part_map.json) ─────────
-    // Proposed body-part name per slot.child on the HUMAN female skeleton. GEO-classified names
-    // are the hypothesis the mapping HUD exists to confirm — the user touches, reads, corrects.
-    // nullptr = seed/duplicate (filtered; never shown).
     static const char* ProposedPartName(int slot, int child)
     {
         switch (slot) {
@@ -2329,6 +2334,9 @@ namespace NpcFinger {
         case 3: { static const char* n[] = {"cranium","upper lip","chin R","chin L","cheek R","cheek L",
                   "cheekbone R","cheekbone L","nose","palate","throat wall","under-jaw (deep)",
                   "temple/ear R","temple/ear L","back of head"};
+
+                  if (child == 23) return "jawline R";
+                  if (child == 24) return "jawline L";
                   return child < 15 ? n[child] : nullptr; }          // C15..C22 = buried seeds
         case 4: { static const char* n[] = {"waist ring","lower belly R","lower belly L","front waist band",
                   "lower abdomen","lower back R","lower back L","flank R"};
@@ -2339,8 +2347,11 @@ namespace NpcFinger {
         case 6: { static const char* n[] = {"chest ring","lat R","lat L","front rib R","front rib L",
                   "lower chest","trapezius R","trapezius L","collarbone R","collarbone L",
                   "sternum / cleavage","BREAST R","BREAST L","shoulder cap R","shoulder cap L",
-                  nullptr,nullptr,"BACK (upper)",nullptr};
-                  return child < 19 ? n[child] : nullptr; }
+                  nullptr,nullptr,"BACK (upper)",nullptr,
+
+                  "BREAST R (upper inner)","BREAST L (upper inner)","BREAST R (lower)","BREAST L (lower)",
+                  "BREAST R (outer)","BREAST L (outer)"};
+                  return child < 25 ? n[child] : nullptr; }
         case 7: { static const char* n[] = {"neck / throat", "front neck"};   // C1 = 2026-08-22
                   return child < 2 ? n[child] : nullptr; }                     // choking target
         case 8: { static const char* n[] = {"thigh rod","upper thigh / groin","hip-glute fold","upper thigh",
@@ -2362,8 +2373,10 @@ namespace NpcFinger {
                   "cervix R","cervix L",
                   "uterus R","uterus L",
                   "anus R","anus L",
-                  "rectum R","rectum L"};
-                  return child < 32 ? n[child] : nullptr; }
+                  "rectum R","rectum L",
+
+                  "inner pelvic roof R","inner pelvic roof L"};
+                  return child < 34 ? n[child] : nullptr; }
         }
         return nullptr;
     }
@@ -2386,8 +2399,46 @@ namespace NpcFinger {
             int           emptyFrames = 0;      // ★ consecutive frames with no NPC in range (grace before closing)
             bool          warnedPhon = false;
             std::uint64_t lastViz = 0, lastProbe = 0;
+
+            float         aahK       = 0.f;
+            float         aahWritten = -1.f;
+            std::uint32_t aahFid     = 0;
+
+            float         wr1        = -1.f;
+            float         wr2        = -1.f;
+            std::uint32_t wrFid      = 0;
+            std::uint32_t raN        = 0;
+            int           raAside    = 0;
+            bool          raLatch    = false;
+
+            std::chrono::steady_clock::time_point talkT{};
+            RE::FormID    talkWho    = 0;
+            bool          talkSaid   = false;
+            bool          talkEng    = false;
         };
         GhostTouchState g_gt;
+
+        MouthManyRule::Slot g_mgRule[MouthManyRule::kSlots];
+        GhostTouchState     g_mgGate[MouthManyRule::kSlots];
+        MouthManyRule::Cand g_mgCand[MouthManyRule::kCands];
+        RE::Actor*          g_mgCandA[MouthManyRule::kCands] = {};
+        int                 g_mgCandN    = 0;
+        int                 g_mgCandOver = 0;
+        bool                g_mgOn       = false;
+        bool                g_mgFullSaid = false;
+        bool                g_mgOverSaid = false;
+
+        inline void MouthManyNote(RE::Actor* a_actor, float a_d2)
+        {
+            if (!a_actor || !MouthMany::On()) return;
+            if (!MouthManyRule::Inside(a_d2, MouthMany::RadiusU())) return;
+            for (int k = 0; k < g_mgCandN; ++k)
+                if (g_mgCandA[k] == a_actor) { g_mgCand[k].d2 = a_d2; return; }
+            if (g_mgCandN >= MouthManyRule::kCands) { ++g_mgCandOver; return; }
+            g_mgCandA[g_mgCandN] = a_actor;
+            g_mgCand[g_mgCandN]  = MouthManyRule::Cand{ a_actor, a_actor->GetFormID(), a_d2 };
+            ++g_mgCandN;
+        }
 
         inline float SegPointDistU(const float a[3], const float b[3], const float pt[3])
         {
@@ -2399,11 +2450,7 @@ namespace NpcFinger {
             const float dx = pt[0]-(a[0]+ab[0]*t), dy = pt[1]-(a[1]+ab[1]*t), dz = pt[2]-(a[2]+ab[2]*t);
             return std::sqrt(dx*dx + dy*dy + dz*dz);
         }
-        // ★ KISS (2026-09-12): segment-vs-segment, copied VERBATIM from PpbApi.cpp's file-local
-        // SegSegDistU so the mouth gate measures the kiss exactly as the touch scan does (the same
-        // local-copy idiom SegPointDistU already follows in three files). Both sides are rods here —
-        // her lip capsule and the player's lateral mouth segment — so a point test would under-read
-        // a kiss that lands off-centre by up to the segment's half-width.
+
         inline float SegSegDistU(const float p1[3], const float q1[3],
                                  const float p2[3], const float q2[3])
         {
@@ -2442,6 +2489,8 @@ namespace NpcFinger {
         {
             if (HandBox::TipWorldU(hand, static_cast<int>(ObjectHold::MouthFingerBox()), out))
                 return true;
+
+            if (HandBox::HandAway(hand)) return false;
             auto* pl = RE::PlayerCharacter::GetSingleton();
             auto* root = pl ? pl->Get3D() : nullptr;
             if (!root) return false;
@@ -2493,40 +2542,302 @@ namespace NpcFinger {
             }
             return kha ? 1 : (beast ? 2 : 0);
         }
-    }
-    // ★★ 2026-09-12 (review finding, raised by two reviewers independently): CLOSE the mouth states on the
-    // NPC they were raised on. Before, a tracking change reset inMouth/inThroat silently and left lipsLogged
-    // latched — so a kiss on NPC A, interrupted by NPC B stepping 20% closer, left A reading "LIPS ON" to every
-    // consumer (and her oral channel at 0.25) until the 30 s watchdog, while B later received an OFF it never
-    // had an ON for. Pre-existing for fingertips; the kiss made it common.
-    // Looked up by FORMID, never through a kept pointer. (A deleted temp ref resolves to null and only the flags
-    // are cleared; a PERSISTENT NPC whose cell unloaded still resolves and gets the OFFs — harmless: Orifice
-    // ignores untracked ids and an event with a valid Actor sender is fine.)
-    // Deepest stage first — THROAT, ENTER, LIPS — so the orifice ladder ends at 0. (⚠ The per-frame edge path
-    // further down emits ENTER before THROAT on a same-frame exit, which can leave oral openness at 0.70 until
-    // the watchdog — a PRE-EXISTING fingertip bug, noted in the handover, deliberately not changed here.)
-    static void CloseMouthStates(const char* why)
-    {
-        const bool any = g_gt.lipsLogged || g_gt.inMouth || g_gt.inThroat;
-        if (any && g_gt.stateFid) {
-            if (auto* old = RE::TESForm::LookupByID<RE::Actor>(g_gt.stateFid)) {
-                if (g_gt.inThroat)   PpbApi::EmitMouthStage(old, 2, false, g_gt.mouthHand, -1.f);
-                if (g_gt.inMouth)    PpbApi::EmitMouthStage(old, 1, false, g_gt.mouthHand, -1.f);
-                if (g_gt.lipsLogged) PpbApi::EmitMouthStage(old, 0, false, g_gt.lipsHand,  -1.f);
+
+        int LegacyHeadFamilyOf(const CapsuleDescriptor::FamilyDesc* lf, RE::Actor* a)
+        {
+            if (lf) {
+                switch (lf->mouth) {
+                case CapsuleDescriptor::MouthFamily::Human:    return 0;
+                case CapsuleDescriptor::MouthFamily::Khajiit:  return 1;
+                case CapsuleDescriptor::MouthFamily::Argonian: return 2;
+                default: break;
+                }
             }
-            logger::info("MOUTHTOUCH {:08X} states CLOSED ({}) — lips={} enter={} throat={}", g_gt.stateFid, why,
-                         g_gt.lipsLogged ? 1 : 0, g_gt.inMouth ? 1 : 0, g_gt.inThroat ? 1 : 0);
+            return HeadFamilyOf(a);
         }
-        g_gt.lipsLogged = false; g_gt.lipsHand = -1;
-        g_gt.inMouth = false;    g_gt.inThroat = false; g_gt.mouthHand = -1;
-        g_gt.stateFid = 0;
+    }
+
+    static void CloseMouthStates(GhostTouchState& gs, const char* why)
+    {
+        const bool any = gs.lipsLogged || gs.inMouth || gs.inThroat;
+        if (any && gs.stateFid) {
+            if (auto* old = RE::TESForm::LookupByID<RE::Actor>(gs.stateFid)) {
+                if (gs.inThroat)   PpbApi::EmitMouthStage(old, 2, false, gs.mouthHand, -1.f);
+                if (gs.inMouth)    PpbApi::EmitMouthStage(old, 1, false, gs.mouthHand, -1.f);
+                if (gs.lipsLogged) PpbApi::EmitMouthStage(old, 0, false, gs.lipsHand,  -1.f);
+            }
+            logger::info("MOUTHTOUCH {:08X} states CLOSED ({}) — lips={} enter={} throat={}", gs.stateFid, why,
+                         gs.lipsLogged ? 1 : 0, gs.inMouth ? 1 : 0, gs.inThroat ? 1 : 0);
+        }
+        gs.lipsLogged = false; gs.lipsHand = -1;
+        gs.inMouth = false;    gs.inThroat = false; gs.mouthHand = -1;
+        gs.stateFid = 0;
+    }
+
+    static void MouthReassert(GhostTouchState& gs, RE::Actor* a, int a_mode)
+    {
+        const bool held = gs.wrFid == a->GetFormID() && (gs.wr1 > 0.02f || gs.wr2 > 0.02f);
+        if (!held) {
+            if (gs.raN)
+                logger::info("MOUTHTOUCH {:08X} REASSERT END: PPB holds no opening on her now - {} {} during that hold", gs.wrFid, gs.raN,
+                             a_mode == 2 ? "reset(s) seen (SHADOW, nothing written)" : "re-assert(s)");
+            gs.raN = 0; gs.raAside = 0; gs.raLatch = false;
+            return;
+        }
+        auto* fad = a->GetFaceGenAnimationData();
+        if (!fad || !fad->phenomeKeyFrame.values) return;
+        const auto i1 = static_cast<std::uint32_t>(ObjectHold::MouthPhonemeIdx());
+        const auto i2 = static_cast<std::uint32_t>(ObjectHold::MouthPhoneme2Idx());
+        float r1 = gs.wr1, r2 = gs.wr2, eng = 0.f, oth = 0.f;
+        std::uint32_t oj = 0;
+        bool d1 = false, d2 = false, wrote = false;
+        int  aside = 0;
+        {
+            RE::BSSpinLockGuard lk(fad->lock);
+            const auto cnt = fad->phenomeKeyFrame.count;
+            const bool c1 = gs.wr1 >= 0.f && i1 < cnt, c2 = gs.wr2 >= 0.f && i2 < cnt && i2 != i1;
+            if (c1) r1 = fad->phenomeKeyFrame.values[i1];
+            if (c2) r2 = fad->phenomeKeyFrame.values[i2];
+            d1 = c1 && std::fabs(r1 - gs.wr1) > 1e-4f;
+            d2 = c2 && std::fabs(r2 - gs.wr2) > 1e-4f;
+            if (d1 || d2) {
+                if (fad->phoneme1.values)
+                    for (std::uint32_t j = 0; j < fad->phoneme1.count; ++j) eng = (std::max)(eng, fad->phoneme1.values[j]);
+                for (std::uint32_t j = 0; j < cnt; ++j)
+                    if (j != i1 && j != i2 && fad->phenomeKeyFrame.values[j] > oth) { oth = fad->phenomeKeyFrame.values[j]; oj = j; }
+                if (SceneGate::ActorStandsDown(a)) aside = 1;
+                else if (eng > 0.02f) aside = 2;
+                else if (oth > 0.02f) aside = 3;
+                else if ((d1 && r1 > 0.02f) || (d2 && r2 > 0.02f)) aside = 4;
+                if (!aside && a_mode == 1) {
+                    if (c1) fad->phenomeKeyFrame.SetValue(i1, gs.wr1);
+                    if (c2) fad->phenomeKeyFrame.SetValue(i2, gs.wr2);
+                    wrote = true;
+                }
+            }
+        }
+        if (!d1 && !d2) { gs.raAside = 0; gs.raLatch = false; return; }
+        if (aside) {
+            if (aside != gs.raAside) {
+                gs.raAside = aside;
+                logger::info("MOUTHTOUCH {:08X} REASSERT STANDS ASIDE: her Oh (phoneme {}) reads {:.2f}, BigAah ({}) {:.2f} - PPB held {:.2f} / {:.2f} | {} - no write", a->GetFormID(),
+                             i1, r1, i2, r2, gs.wr1, gs.wr2,
+                             aside == 1 ? std::string("a scene runs (HandBox's OStim / SexLab gate)")
+                             : aside == 2 ? fmt::format("she talks: her engine lip-sync (phoneme1) at {:.2f}", eng)
+                             : aside == 3 ? fmt::format("she talks: console-layer phoneme {} at {:.2f}", oj, oth)
+                                          : std::string("another writer holds her mouth above 0.02 (not a reset)"));
+            }
+            return;
+        }
+        gs.raAside = 0;
+        if (a_mode == 2) {
+            if (gs.raLatch) return;
+            gs.raLatch = true;
+        }
+        ++gs.raN;
+        if ((gs.raN & (gs.raN - 1)) == 0)
+            logger::info("MOUTHTOUCH {:08X} REASSERT #{}: her Oh (phoneme {}) reads {:.2f}, BigAah ({}) {:.2f} - PPB held {:.2f} / {:.2f}: another writer RESET her face (her engine "
+                         "lip-sync {:.2f}, other phonemes {:.2f}) - {} (said at the 1st, 2nd, 4th, 8th ... of a hold)",
+                         a->GetFormID(), gs.raN, i1, r1, i2, r2, gs.wr1, gs.wr2, eng, oth,
+                         wrote ? "PPB wrote its held opening again [mouthReassert 1]" : "SHADOW: not written [mouthReassert 2]");
+    }
+
+    static void MouthSceneDown(GhostTouchState& gs, RE::Actor* a)
+    {
+        gs.phon = 0.f;
+        gs.aahK = 0.f;
+        if (gs.wrFid != a->GetFormID() || (!(gs.wr1 > 1e-4f) && !(gs.wr2 > 1e-4f))) return;
+        auto* fad = a->GetFaceGenAnimationData();
+        if (!fad || !fad->phenomeKeyFrame.values) return;
+        const auto  i1 = static_cast<std::uint32_t>(ObjectHold::MouthPhonemeIdx());
+        const auto  i2 = static_cast<std::uint32_t>(ObjectHold::MouthPhoneme2Idx());
+        float       r1 = 0.f, r2 = 0.f;
+        bool        mine = false;
+        const float w1 = gs.wr1, w2 = gs.wr2;
+        {
+            RE::BSSpinLockGuard lk(fad->lock);
+            const auto cnt = fad->phenomeKeyFrame.count;
+            const bool c1 = w1 >= 0.f && i1 < cnt, c2 = w2 >= 0.f && i2 < cnt && i2 != i1;
+            if (c1) r1 = fad->phenomeKeyFrame.values[i1];
+            if (c2) r2 = fad->phenomeKeyFrame.values[i2];
+            mine = (!c1 || std::fabs(r1 - w1) <= 1e-4f) && (!c2 || std::fabs(r2 - w2) <= 1e-4f);
+            if (mine) {
+                if (c1) fad->phenomeKeyFrame.SetValue(i1, 0.f);
+                if (c2) fad->phenomeKeyFrame.SetValue(i2, 0.f);
+            }
+        }
+
+        gs.phonWritten = 0.f;
+        gs.aahWritten  = 0.f;
+        gs.wr1 = gs.wr2 = 0.f;
+        logger::info("MOUTHTOUCH {:08X} SCENE: her own OStim / SexLab scene begins while PPB held her mouth open (phoneme {} {:.2f}, {} {:.2f}) - {} [scenePerActor 1]", a->GetFormID(), i1, w1, i2, w2,
+                     mine ? std::string("both written 0 once, her mouth is the scene's") : fmt::format("they read {:.2f} / {:.2f} now, another mod has written them: hands off", r1, r2));
+    }
+
+    static void MouthRelease(GhostTouchState& gs, const char* why)
+    {
+        const std::uint32_t fid = gs.wrFid;
+        const float         w1 = gs.wr1, w2 = gs.wr2;
+        if (!fid || (!(w1 > 1e-4f) && !(w2 > 1e-4f))) return;
+        gs.phonWritten = 0.f;
+        gs.aahWritten  = 0.f;
+        gs.wr1 = gs.wr2 = 0.f;
+        auto* a   = RE::TESForm::LookupByID<RE::Actor>(fid);
+        auto* fad = a ? a->GetFaceGenAnimationData() : nullptr;
+        if (!fad || !fad->phenomeKeyFrame.values) {
+            logger::info("MOUTHTOUCH {:08X} RELEASED ({}): her face is gone (unloaded) - nothing to write [mouthGateMany 1]", fid, why);
+            return;
+        }
+        const auto i1   = static_cast<std::uint32_t>(ObjectHold::MouthPhonemeIdx());
+        const auto i2   = static_cast<std::uint32_t>(ObjectHold::MouthPhoneme2Idx());
+        float      r1   = 0.f, r2 = 0.f;
+        bool       mine = false;
+        {
+            RE::BSSpinLockGuard lk(fad->lock);
+            const auto cnt = fad->phenomeKeyFrame.count;
+            const bool c1 = w1 >= 0.f && i1 < cnt, c2 = w2 >= 0.f && i2 < cnt && i2 != i1;
+            if (c1) r1 = fad->phenomeKeyFrame.values[i1];
+            if (c2) r2 = fad->phenomeKeyFrame.values[i2];
+            mine = (!c1 || std::fabs(r1 - w1) <= 1e-4f) && (!c2 || std::fabs(r2 - w2) <= 1e-4f);
+            if (mine) {
+                if (c1) fad->phenomeKeyFrame.SetValue(i1, 0.f);
+                if (c2) fad->phenomeKeyFrame.SetValue(i2, 0.f);
+            }
+        }
+        if (mine) {
+            float o = 0.f, k = 0.f, t = 0.f;
+            if (!PpbBreast::OwnSkin::LipSensorTarget(a, false, false, false, 0.f, 0.f, &o, &k)) PpbBreast::OwnSkin::LipMorphTarget(a, false, &t, false, 0.f);
+        }
+        logger::info("MOUTHTOUCH {:08X} RELEASED ({}): PPB held her mouth open (phoneme {} {:.2f}, {} {:.2f}) - {} [mouthGateMany 1]", fid, why, i1, w1, i2, w2,
+                     mine ? std::string("both written 0 once, her lips told it is closed")
+                          : fmt::format("they read {:.2f} / {:.2f} now, another mod has written them: hands off", r1, r2));
+    }
+
+    static void MarkerEdge(RE::Actor* a)
+    {
+        // marker knob falling edge -> ACTIVELY remove parked bodies (the seizure lesson)
+        {
+            static bool s_prevMk = true;
+            const bool mk = ObjectHold::MeshMarkersEnabled() || ObjectHold::GhostVizEnabled();
+            if (s_prevMk && !mk) ClearMeshMarkers(a);
+            s_prevMk = mk;
+        }
+    }
+
+    static void GateFrame(GhostTouchState& gs, RE::Actor* a, bool a_globals);
+
+    static void MouthManyClearAll(const char* why)
+    {
+        MouthManyRule::Close cl[MouthManyRule::kSlots];
+        const int            n = MouthManyRule::ClearAll(g_mgRule, cl);
+        for (int i = 0; i < n; ++i) {
+            GhostTouchState& gs = g_mgGate[cl[i].slot];
+            CloseMouthStates(gs, why);
+            MouthRelease(gs, why);
+            EyeTouch::Forget(cl[i].fid);
+            logger::info("GHOST MANY OUT {:08X} ({})", cl[i].fid, why);
+            gs = GhostTouchState{};
+        }
+        g_mgCandN    = 0;
+        g_mgCandOver = 0;
+    }
+
+    static bool MouthManyFrame()
+    {
+        const bool on = MouthMany::On();
+        if (on != g_mgOn) {
+            g_mgOn = on;
+            if (on) {
+                CloseMouthStates(g_gt, "mouthGateMany 1: every woman within mouthGateRadiusU has her own gate now");
+                MouthRelease(g_gt, "mouthGateMany 1");
+                g_gt = GhostTouchState{};
+            } else {
+                MouthManyClearAll("mouthGateMany 0: one woman at a time again (B124)");
+            }
+            logger::info("GHOST MANY {} [mouthGateMany {}, mouthGateRadiusU {:.0f} u] - {}", on ? "ON" : "OFF", on ? 1 : 0, MouthMany::RadiusU(),
+                         on ? "every NPC the mouth gate serves (adults) within the radius has her OWN gate at once: her lips / ENTER / THROAT, the kiss, her phonemes, her eyes, a drop of yours"
+                            : "B124: one woman at a time (the nearest by feet within ghostRangeU, sticky 20 %)");
+        }
+        if (!on) {
+            g_mgCandN    = 0;
+            g_mgCandOver = 0;
+            return false;
+        }
+        g_gt.best   = nullptr;
+        g_gt.bestD2 = FLT_MAX;
+        g_gt.curD2  = FLT_MAX;
+        MouthManyRule::Cand c[MouthManyRule::kCands];
+        RE::Actor*          ca[MouthManyRule::kCands] = {};
+        int                 nc = 0;
+        for (int k = 0; k < g_mgCandN && k < MouthManyRule::kCands; ++k) {
+            RE::Actor* const x = g_mgCandA[k];
+            if (!x || PpbApi::IsExcludedActor(x)) continue;
+
+            c[nc]  = g_mgCand[k];
+            ca[nc] = x;
+            ++nc;
+        }
+        if (g_mgCandOver > 0 && !g_mgOverSaid) {
+            g_mgOverSaid = true;
+            logger::info("GHOST MANY: more than {} NPCs within mouthGateRadiusU in one frame - {} not listed this frame (said once)", MouthManyRule::kCands, g_mgCandOver);
+        }
+        g_mgCandN    = 0;
+        g_mgCandOver = 0;
+        MouthManyRule::Plan p;
+        MouthManyRule::Step(g_mgRule, c, nc, p);
+        for (int i = 0; i < p.nClose; ++i) {
+            GhostTouchState& gs  = g_mgGate[p.close[i].slot];
+            const char*      why = p.close[i].why == MouthManyRule::kWhyNewFid ? "actor FormID changed at the same address"
+                                                                                : "she left mouthGateRadiusU (or is not driven) 3 frames";
+            CloseMouthStates(gs, why);
+            MouthRelease(gs, why);
+            EyeTouch::Forget(p.close[i].fid);
+            logger::info("GHOST MANY OUT {:08X} ({})", p.close[i].fid, why);
+            gs = GhostTouchState{};
+        }
+        int served = 0;
+        for (const auto& r : g_mgRule) served += r.fid ? 1 : 0;
+        for (int i = 0; i < p.nEnter; ++i) {
+            const int s = p.enter[i];
+            g_mgGate[s] = GhostTouchState{};
+            g_mgGate[s].phonWritten = 0.f;
+            g_mgGate[s].aahWritten  = 0.f;
+            g_mgGate[s].aahFid      = g_mgRule[s].fid;
+            RE::Actor* const a  = ca[g_mgRule[s].cand];
+            const char*      nm = a ? a->GetName() : nullptr;
+            logger::info("GHOST MANY IN {:08X} '{}' {:.0f} u from you - her own mouth gate ({} served now)", g_mgRule[s].fid, (nm && *nm) ? nm : "?",
+                         std::sqrt((std::max)(0.f, g_mgRule[s].d2)), served);
+        }
+        if (p.refused > 0 && !g_mgFullSaid) {
+            g_mgFullSaid = true;
+            logger::info("GHOST MANY FULL: {} NPCs served at once - {} more within mouthGateRadiusU not served while they are (said once)", MouthManyRule::kSlots, p.refused);
+        }
+        if (p.nearest >= 0) MarkerEdge(ca[g_mgRule[p.nearest].cand]);
+        for (int s = 0; s < MouthManyRule::kSlots; ++s) {
+            if (!g_mgRule[s].fid) continue;
+            GhostTouchState& gs = g_mgGate[s];
+            if (!g_mgRule[s].seen) {
+                gs.phon = 0.f;
+                continue;
+            }
+            RE::Actor* const a = ca[g_mgRule[s].cand];
+            if (!a) continue;
+            if (gs.stateFid && gs.stateFid != a->GetFormID()) CloseMouthStates(gs, "actor FormID changed at the same address");
+            gs.stateFid = a->GetFormID();
+            gs.actor    = a;
+            const NodeMemo::Scope nodeMemo;
+            GateFrame(gs, a, s == p.nearest);
+        }
+        return true;
     }
 
     static void GhostTouchFrame()
     {
-        if (!ObjectHold::GhostZonesEnabled()) { CloseMouthStates("ghostZones off"); g_gt = GhostTouchState{}; return; }
+        if (!ObjectHold::GhostZonesEnabled()) { CloseMouthStates(g_gt, "ghostZones off"); g_gt = GhostTouchState{}; MouthManyClearAll("ghostZones off"); return; }
+        if (MouthManyFrame()) return;
         RE::Actor* a = g_gt.best;  g_gt.best = nullptr;
         const float d2 = g_gt.bestD2; g_gt.bestD2 = FLT_MAX;
+        if (a && PpbApi::IsExcludedActor(a)) a = nullptr;
         const float rng = ObjectHold::GhostRangeU();
         if (!a || d2 > rng * rng) {
             // ★ 3-frame GRACE (round-2 review): before round 2 a single empty frame left LIPS latched; closing on the
@@ -2536,7 +2847,7 @@ namespace NpcFinger {
             // next frame would read as a new actor and the SWAP path would close her states anyway — the grace
             // would do nothing. It is only ever COMPARED while stale; the keep-branch dereference below requires
             // curAlive, which is set only when a live driven actor matched it this frame.
-            if (++g_gt.emptyFrames >= 3) { CloseMouthStates("no NPC in range"); g_gt.actor = nullptr; }
+            if (++g_gt.emptyFrames >= 3) { CloseMouthStates(g_gt, "no NPC in range"); g_gt.actor = nullptr; }
             g_gt.phon = 0.f; return;
         }
         g_gt.emptyFrames = 0;
@@ -2551,7 +2862,7 @@ namespace NpcFinger {
         if (a != g_gt.actor) {
             const bool curAlive = g_gt.actor && curD2 <= rng * rng;
             if (!curAlive || d2 < curD2 * 0.64f) {          // 0.8^2: >=20% closer to steal
-                CloseMouthStates("tracking moved to another NPC");   // ★ close on the OLD actor first
+                CloseMouthStates(g_gt, "tracking moved to another NPC");   // ★ close on the OLD actor first
                 g_gt.actor = a; g_gt.phon = 0.f;
                 logger::info("GHOST tracking {:08X}", a->GetFormID());
             } else {
@@ -2560,15 +2871,14 @@ namespace NpcFinger {
         }
         // ★ same-address guard (round-2 review): if a new actor reused the old pointer address, the swap never
         // fired — close by FormID before silently re-labelling the old flags with her id.
-        if (g_gt.stateFid && g_gt.stateFid != a->GetFormID()) CloseMouthStates("actor FormID changed at the same address");
+        if (g_gt.stateFid && g_gt.stateFid != a->GetFormID()) CloseMouthStates(g_gt, "actor FormID changed at the same address");
         g_gt.stateFid = a->GetFormID();                     // ★ every state raised below belongs to THIS actor
-        // marker knob falling edge -> ACTIVELY remove parked bodies (the seizure lesson)
-        {
-            static bool s_prevMk = true;
-            const bool mk = ObjectHold::MeshMarkersEnabled() || ObjectHold::GhostVizEnabled();
-            if (s_prevMk && !mk) ClearMeshMarkers(a);
-            s_prevMk = mk;
-        }
+        MarkerEdge(a);
+        GateFrame(g_gt, a, true);
+    }
+
+    static void GateFrame(GhostTouchState& gs, RE::Actor* a, bool a_globals)
+    {
         // ── THE MOUTH GATE — REAL CAPSULES ONLY (2026-07-25, user architecture + user map).
         // The virtual mouth ghost is DELETED. Detection = the finger's distance to the NPC's
         // actual welded head capsules, eye-mapped by flash-probe:
@@ -2579,27 +2889,97 @@ namespace NpcFinger {
         float tip[2][3]; bool tipOk[2];
         for (int h = 0; h < 2; ++h) tipOk[h] = PlayerTipU(h, tip[h]);
         float ca[3], cb[3], cr;
+
+        const bool wwNoMouth = GrabDiag::IsWerewolfActor(a);
+
+        bool mgUnknown = false;
+        const CapsuleDescriptor::FamilyDesc* nfM = CapsuleDescriptor::NewFamilyOf(a, &mgUnknown);
+        const bool noGate = wwNoMouth || mgUnknown;
+
+        BodyPartSurface::Cap mouthCaps[24];
+        const int nMouthCaps = (nfM && !noGate) ? BodyPartSurface::Collect(a, nfM, 3, mouthCaps, 24) : 0;
+
+        auto headCap = [&](int child, float oa[3], float ob[3], float* orr) -> bool {
+            if (nfM && child >= static_cast<int>(nfM->slots[3].count)) {
+                for (int k = 0; k < nMouthCaps; ++k) {
+                    if (mouthCaps[k].child != child) continue;
+                    for (int i = 0; i < 3; ++i) { oa[i] = mouthCaps[k].a[i]; ob[i] = mouthCaps[k].b[i]; }
+                    *orr = mouthCaps[k].r;
+                    return true;
+                }
+                return false;
+            }
+            return GrabDiag::ReadCapsuleWorldU(a, 3, child, oa, ob, orr);
+        };
         auto childDist = [&](int child, const float pt[3]) -> float {
-            if (!GrabDiag::ReadCapsuleWorldU(a, 3, child, ca, cb, &cr)) return FLT_MAX;
+            if (noGate) return FLT_MAX;
+            if (!headCap(child, ca, cb, &cr)) return FLT_MAX;
             return SegPointDistU(ca, cb, pt) - cr;
         };
-        // Per-family child sets (2026-07-26): human = the eye-mapped C9/C4/C5 entry + C2/C3
-        // chins + palate loose-hold + throat wall; beasts = their own TOUCHPROBE-mapped BAKED
-        // capsules (user design: "if all three detect the finger box, open the mouth") —
-        // Khajiit muzzle trio 6/7/8 + chins 2/3, Argonian lip+muzzle 1/6/8 + chins 2/4. No
-        // palate condition and no throat event on beasts (their C9/C10 are other anatomy).
-        const int  fam     = HeadFamilyOf(a);
+
+        struct MgSet { int ch[16]; int n = 0; void Add(int c) { if (n < 16) ch[n++] = c; } };
+        MgSet mgLip, mgLow, mgChinR, mgChinL, mgPrim, mgEntry, mgPal, mgThr;
+        if (nfM && nfM->slots[3].children) {
+
+            const int hEnd = (std::max)(static_cast<int>(nfM->slots[3].count), CapsuleDescriptor::PartAddressEnd(nfM, 3));
+            for (int c = 0; c < hEnd; ++c) {
+                const CapsuleDescriptor::ChildDesc* hr = CapsuleDescriptor::RowIn(nfM, 3, false, c);
+                if (!hr) continue;
+                const unsigned g = hr->mouthGate;
+                if (g & CapsuleDescriptor::kMgLipUpper)     mgLip.Add(c);
+                if (g & CapsuleDescriptor::kMgLipLower)     mgLow.Add(c);
+                if (g & CapsuleDescriptor::kMgChinR)        mgChinR.Add(c);
+                if (g & CapsuleDescriptor::kMgChinL)        mgChinL.Add(c);
+                if (g & CapsuleDescriptor::kMgEntryPrimary) mgPrim.Add(c);
+                else if (g & CapsuleDescriptor::kMgEntry)   mgEntry.Add(c);
+                if (g & CapsuleDescriptor::kMgPalate)       mgPal.Add(c);
+                if (g & CapsuleDescriptor::kMgThroat)       mgThr.Add(c);
+            }
+        }
+        const auto setDist = [&](const MgSet& s, const float pt[3]) -> float {
+            float d = FLT_MAX;
+            for (int i = 0; i < s.n; ++i) d = (std::min)(d, childDist(s.ch[i], pt));
+            return d;
+        };
+
+        const CapsuleDescriptor::FamilyDesc* lfM = nfM ? nullptr : CapsuleDescriptor::PeekLegacyFamilyOf(a);
+        const int  fam     = nfM ? 0 : LegacyHeadFamilyOf(lfM, a);
         const bool isBeast = fam != 0;
-        const int  eA  = isBeast ? ObjectHold::MouthBeastChild(fam == 1, 0) : 9;
+        const int  eA  = nfM ? (mgPrim.n ? mgPrim.ch[0] : -1)
+                       : isBeast ? ObjectHold::MouthBeastChild(fam == 1, 0) : 9;
         const int  eB  = isBeast ? ObjectHold::MouthBeastChild(fam == 1, 1) : 4;
         const int  eC  = isBeast ? ObjectHold::MouthBeastChild(fam == 1, 2) : 5;
         const int  ch1 = isBeast ? ObjectHold::MouthBeastChild(fam == 1, 3) : 2;
         const int  ch2 = isBeast ? ObjectHold::MouthBeastChild(fam == 1, 4) : 3;
         const float gate = isBeast ? ObjectHold::MouthBeastEnterU() : ObjectHold::MouthEnterU();
+
+        const float cornerSlack = (nfM && (nfM->id == CapsuleDescriptor::Family::HumanF || nfM->id == CapsuleDescriptor::Family::ErinF ||
+                                           nfM->id == CapsuleDescriptor::Family::KhajiitF || nfM->id == CapsuleDescriptor::Family::HumanM ||
+                                           nfM->id == CapsuleDescriptor::Family::KhajiitM)) ? ObjectHold::MouthEnterCornerU() : 0.f;
         float bestIn = FLT_MAX; int bestHand = -1; bool anyLips = false;
         int lipsFingerHand = -1;   // ★ 2026-09-12: the fingertip that actually MET the lips rule (bestHand is the palate winner)
         for (int h = 0; h < 2; ++h) {
             if (!tipOk[h]) continue;
+            if (nfM) {
+
+                const bool  partLips = mgLow.n > 0;
+                const float dUp      = setDist(mgLip, tip[h]);
+                const float dLips    = partLips ? (std::max)(dUp, setDist(mgLow, tip[h]))
+                                                : (std::max)(dUp, (std::max)(setDist(mgChinR, tip[h]), setDist(mgChinL, tip[h])));
+                float dIn = mgPrim.n ? setDist(mgPrim, tip[h]) : FLT_MAX;
+
+                for (int i = 0; i < mgEntry.n && dIn < FLT_MAX; ++i) {
+                    const float dc = childDist(mgEntry.ch[i], tip[h]);
+                    dIn = (std::max)(dIn, (cornerSlack != 0.f && dc < FLT_MAX) ? dc - cornerSlack : dc);
+                }
+                if (partLips && dIn < FLT_MAX) dIn = (std::max)(dIn, dLips);
+                if (dIn < bestIn) { bestIn = dIn; bestHand = h; }
+                if (dLips < gate) {
+                    if (!anyLips) lipsFingerHand = h;
+                    anyLips = true;
+                }
+                continue;
+            }
             const float dEA = childDist(eA, tip[h]);
             const float dEB = childDist(eB, tip[h]);
             const float dEC = childDist(eC, tip[h]);
@@ -2615,36 +2995,36 @@ namespace NpcFinger {
                 }
             }
         }
-        // ── ★★ THE KISS (2026-09-12, user ruling: "a kiss also fires PPB_MouthLips") ─────────────────
-        // The player's MOUTH probe against her UPPER LIP (C1). It feeds ONE flag, headLips, which is
-        // OR'd into the LIPS stage below and NOTHING ELSE. That is the whole safety argument, and it is
-        // structural rather than careful: ENTER reads bestIn/bestHand/fingerOk and THROAT reads
-        // throatBest, and all of those are computed exclusively from the two fingertips above. The head
-        // never assigns any of them, so a kiss cannot open her mouth or reach her throat however the
-        // knobs are set. (It must also never be run through ClassifySource: that fails OPEN when a box
-        // cannot resolve, which would have handed the head the finger check for free.)
-        // C1 ONLY, deliberately: the fingertip LIPS rule also demands both chin lines (C2/C3), which a
-        // mouth resting on her lips rarely reaches. Human heads only — beasts have no LIPS stage.
+
         bool headLips = false;
         float kissC1 = FLT_MAX, kissC2 = FLT_MAX, kissC3 = FLT_MAX;
         float kissGate = ObjectHold::MouthKissLipU();   // the gate THIS frame used: entry, or exit while a kiss holds LIPS
-        if (!isBeast && ObjectHold::MouthKissLipsOn()) {
+        if (!isBeast && !noGate && ObjectHold::MouthKissLipsOn()) {
             float mA[3], mB[3], mR = 0.f;
             if (HandBox::MouthProbeSegment(mA, mB, &mR)) {
                 const auto kissGap = [&](int child) -> float {
-                    if (!GrabDiag::ReadCapsuleWorldU(a, 3, child, ca, cb, &cr)) return FLT_MAX;
+                    if (!headCap(child, ca, cb, &cr)) return FLT_MAX;
                     return SegSegDistU(ca, cb, mA, mB) - cr - mR;
                 };
-                kissC1 = kissGap(1);
+                if (nfM) {
+                    for (int i = 0; i < mgLip.n; ++i) kissC1 = (std::min)(kissC1, kissGap(mgLip.ch[i]));
+                } else {
+                    kissC1 = kissGap(1);
+                }
                 // ★ HYSTERESIS (2026-09-12 VR, the first kiss session): one threshold flickered LIPS 6x in 8 s at
                 // gaps 1.69..2.19u. START under mouthKissLipU; once THIS kiss holds the stage (lipsHand 2), END only
                 // past mouthKissExitU. A finger-raised LIPS never borrows the wider gate — a mouth that never met
                 // the entry gate must not be able to hold a kiss. g_gt's flags belong to `a` (stateFid, above).
-                const bool kissHolds = g_gt.lipsLogged && g_gt.lipsHand == 2;
+                const bool kissHolds = gs.lipsLogged && gs.lipsHand == 2;
                 kissGate = kissHolds ? ObjectHold::MouthKissExitU() : ObjectHold::MouthKissLipU();
                 headLips = kissC1 < kissGate;
                 if (ObjectHold::MouthProbeLogOn() && kissC1 < 12.f) {
-                    kissC2 = kissGap(2); kissC3 = kissGap(3);
+                    if (nfM) {
+                        kissC2 = mgChinR.n ? kissGap(mgChinR.ch[0]) : FLT_MAX;
+                        kissC3 = mgChinL.n ? kissGap(mgChinL.ch[0]) : FLT_MAX;
+                    } else {
+                        kissC2 = kissGap(2); kissC3 = kissGap(3);
+                    }
                     static std::uint64_t s_kissLogMs = 0;
                     const std::uint64_t nowMs = (std::uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                                                     std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2655,7 +3035,7 @@ namespace NpcFinger {
                         logger::info("KISSPROBE {:08X} mouth->C1(lip) {:+.2f}u C2 {:+.2f}u C3 {:+.2f}u | gate {:.2f}u ({}) -> {} "
                                      "| posed on {} | forward.z upright(+0x580) {:+.3f} full(+0x570) {:+.3f}",
                                      a->GetFormID(), kissC1, kissC2, kissC3, kissGate,
-                                     (g_gt.lipsLogged && g_gt.lipsHand == 2) ? "exit, kiss holding" : "entry",
+                                     (gs.lipsLogged && gs.lipsHand == 2) ? "exit, kiss holding" : "entry",
                                      headLips ? "KISS" : "no", onFull ? "+0x570 full-rotation" : "+0x580 rider (fallback)",
                                      fzUp, fzFull);
                     }
@@ -2667,35 +3047,41 @@ namespace NpcFinger {
         // capsule (human palate C9 / the family's first entry child).
         bool fingerOk = true;
         if (bestHand >= 0 && ObjectHold::MouthNeedFinger() &&
-            GrabDiag::ReadCapsuleWorldU(a, 3, eA, ca, cb, &cr)) {
+            headCap(eA, ca, cb, &cr)) {
             float dSrc;
             const char* tag = ClassifySource(bestHand, ca, cb, cr, &dSrc);
             fingerOk = (tag[0] == 'F') || dSrc == FLT_MAX;   // FLT_MAX = rig not live -> node
-        }                                                     // fallback, no boxes to classify
-        // ── DEEP HOLD (2026-07-25, the user's palate+chin insight): the entry capsules sit
-        // FORWARD in the mouth — a finger pushed all the way in leaves their range and the O
-        // used to snap shut. The chin lines C2/C3 are the capsules that span the deep region
-        // (their far ends reach Y~2), so: ENTER only through the front (strict palate+cheeks —
-        // a hand cupping the jaw still can't open her), but once in, STAY while both chins are
-        // close AND the palate is within a loose range (from under the jaw, outside, the palate
-        // is far — that asymmetry is what separates deep-inside from below-the-jaw).
-        // THROAT WALL (2026-07-26): C10 (knob mouthThroatChild) repositioned as the END of the
-        // mouth cavity. Near it = unambiguously deep — it holds the mouth open BY ITSELF (the
-        // user's back-of-mouth close bug: chins+palate lost the tip at the very back), and it
-        // raises the THROAT event. Only evaluated while inMouth (enter-through-the-front-only).
+        }
+
         bool deepHold = false;
         float throatBest = FLT_MAX;
-        if (g_gt.inMouth) {
+        if (gs.inMouth) {
             const int thCh = ObjectHold::MouthThroatChild();
+
+            int palCh = eA;
+            if (lfM && lfM->slots[3].children)
+                for (int pk = 0; pk < lfM->slots[3].count; ++pk)
+                    if (lfM->slots[3].children[pk].mouthGate & CapsuleDescriptor::kMgPalate) { palCh = pk; break; }
             for (int h = 0; h < 2; ++h) {
                 if (!tipOk[h]) continue;
+                if (nfM) {
+
+                    const float dJ  = mgLow.n ? (std::max)(setDist(mgLip, tip[h]), setDist(mgLow, tip[h]))
+                                              : (std::max)(setDist(mgChinR, tip[h]), setDist(mgChinL, tip[h]));
+                    const float dPl = setDist(mgPal, tip[h]);
+                    const float dTh = setDist(mgThr, tip[h]);
+                    if (dTh < throatBest) throatBest = dTh;
+                    if ((dJ < ObjectHold::MouthDeepChinU() && dPl < ObjectHold::MouthDeepPalU()) ||
+                        dTh < ObjectHold::MouthThroatU()) deepHold = true;
+                    continue;
+                }
                 const float dJr = childDist(ch1, tip[h]);
                 const float dJl = childDist(ch2, tip[h]);
                 if (isBeast) {   // beasts: chins alone hold — no palate capsule, no throat wall
                     if (std::max(dJr, dJl) < ObjectHold::MouthDeepChinU()) deepHold = true;
                     continue;
                 }
-                const float dPl = childDist(9, tip[h]);
+                const float dPl = childDist(palCh, tip[h]);
                 const float dTh = childDist(thCh, tip[h]);
                 if (dTh < throatBest) throatBest = dTh;
                 if ((std::max(dJr, dJl) < ObjectHold::MouthDeepChinU() &&
@@ -2703,29 +3089,29 @@ namespace NpcFinger {
                     dTh < ObjectHold::MouthThroatU()) deepHold = true;
             }
         }
-        const bool wasIn = g_gt.inMouth;
-        if (!g_gt.inMouth) {
-            if (bestHand >= 0 && fingerOk && bestIn < gate) g_gt.inMouth = true;
+        const bool wasIn = gs.inMouth;
+        if (!gs.inMouth) {
+            if (bestHand >= 0 && fingerOk && bestIn < gate) gs.inMouth = true;
         } else {
             const bool stayFront = bestHand >= 0 && bestIn < ObjectHold::MouthExitU();
-            if (!stayFront && !deepHold) g_gt.inMouth = false;
+            if (!stayFront && !deepHold) gs.inMouth = false;
         }
-        if (g_gt.inMouth != wasIn) {
-            if (g_gt.inMouth) g_gt.mouthHand = bestHand;    // ★ remembered so CloseMouthStates can name it
+        if (gs.inMouth != wasIn) {
+            if (gs.inMouth) gs.mouthHand = bestHand;    // ★ remembered so CloseMouthStates can name it
             logger::info("MOUTHTOUCH {:08X} {} hand={} worstOf3={:.2f}u", a->GetFormID(),
-                         g_gt.inMouth ? "ENTER" : "EXIT", bestHand == 0 ? "R" : "L", bestIn);
-            PpbApi::EmitMouthStage(a, 1, g_gt.inMouth, bestHand, bestIn);
+                         gs.inMouth ? "ENTER" : "EXIT", bestHand == 0 ? "R" : "L", bestIn);
+            PpbApi::EmitMouthStage(a, 1, gs.inMouth, bestHand, bestIn);
         }
         // THROAT event — "something reached the end of her throat". Future reaction hook
         // (gag phoneme, VRTouchEvents_PPBTouch stage code); log-only for now.
         {
-            const bool wasThroat = g_gt.inThroat;
-            g_gt.inThroat = g_gt.inMouth && throatBest < ObjectHold::MouthThroatU();
-            if (g_gt.inThroat != wasThroat) {
+            const bool wasThroat = gs.inThroat;
+            gs.inThroat = gs.inMouth && throatBest < ObjectHold::MouthThroatU();
+            if (gs.inThroat != wasThroat) {
                 logger::info("MOUTHTOUCH {:08X} THROAT {} d={:.2f}u", a->GetFormID(),
-                             g_gt.inThroat ? "REACHED" : "LEFT",
+                             gs.inThroat ? "REACHED" : "LEFT",
                              throatBest == FLT_MAX ? -1.f : throatBest);
-                PpbApi::EmitMouthStage(a, 2, g_gt.inThroat, bestHand,
+                PpbApi::EmitMouthStage(a, 2, gs.inThroat, bestHand,
                                        throatBest == FLT_MAX ? -1.f : throatBest);
             }
         }
@@ -2733,16 +3119,19 @@ namespace NpcFinger {
         // raised it so the OFF edge names the same source as the ON edge — previously OFF used whatever
         // bestHand read at release, which could already be -1 or the other hand.
         const bool lipsNow = anyLips || headLips;
-        if (lipsNow && !g_gt.inMouth && !g_gt.lipsLogged) {
-            g_gt.lipsLogged = true;
-            g_gt.lipsHand   = anyLips ? lipsFingerHand : 2;   // the fingertip that met the rule; a kiss reports HEAD
-            if (anyLips)
+        if (lipsNow && !gs.inMouth && !gs.lipsLogged) {
+            gs.lipsLogged = true;
+            gs.lipsHand   = anyLips ? lipsFingerHand : 2;   // the fingertip that met the rule; a kiss reports HEAD
+            if (anyLips && nfM)
+                logger::info("MOUTHTOUCH {:08X} LIPS (upper lip + {} all within {:.2f}u, family {})",
+                             a->GetFormID(), mgLow.n ? "lower lip (Havok mouth part)" : "both jaw lines", gate, nfM->key);
+            else if (anyLips)
                 logger::info("MOUTHTOUCH {:08X} LIPS (C1+C2+C3 all within {:.2f}u)", a->GetFormID(), gate);
             else
                 logger::info("MOUTHTOUCH {:08X} LIPS by KISS (mouth -> upper lip {:+.2f}u, gate {:.2f}u)",
                              a->GetFormID(), kissC1, ObjectHold::MouthKissLipU());
-            PpbApi::EmitMouthStage(a, 0, true, g_gt.lipsHand, anyLips ? gate : kissC1);
-        } else if (!lipsNow && (!g_gt.inMouth || g_gt.lipsHand == 2)) {
+            PpbApi::EmitMouthStage(a, 0, true, gs.lipsHand, anyLips ? gate : kissC1);
+        } else if (!lipsNow && (!gs.inMouth || gs.lipsHand == 2)) {
             // ⛔ 2026-09-12 (review): a FINGER-raised LIPS waits while a finger is inside — the orifice drive treats
             // a stage-0 OFF as "target 0", so it used to snap her published openness shut under a live ENTER.
             // A KISS-raised LIPS (lipsHand 2) does NOT wait (round-2 review): holding it would report a kiss that
@@ -2751,7 +3140,7 @@ namespace NpcFinger {
             // accepted: a stale "still kissing" is the worse lie for a consumer to act on.
             // ★ every exit speaks (2026-09-12): the kiss OFF edge was silent, so the first VR session could count
             // six ONs but never see the OFFs between them. The fingertip OFF stays quiet as it always was.
-            if (g_gt.lipsLogged && g_gt.lipsHand == 2) {
+            if (gs.lipsLogged && gs.lipsHand == 2) {
                 if (kissC1 == FLT_MAX)   // the mouth probe went away (head box down / kiss knob off / probe off)
                     logger::info("MOUTHTOUCH {:08X} LIPS KISS ENDED (mouth probe unreadable, exit gate {:.2f}u)",
                                  a->GetFormID(), ObjectHold::MouthKissExitU());
@@ -2759,53 +3148,143 @@ namespace NpcFinger {
                     logger::info("MOUTHTOUCH {:08X} LIPS KISS ENDED (mouth -> upper lip {:+.2f}u, exit gate {:.2f}u)",
                                  a->GetFormID(), kissC1, ObjectHold::MouthKissExitU());
             }
-            if (g_gt.lipsLogged) PpbApi::EmitMouthStage(a, 0, false, g_gt.lipsHand, gate);
-            g_gt.lipsLogged = false;
-            g_gt.lipsHand   = -1;
+            if (gs.lipsLogged) PpbApi::EmitMouthStage(a, 0, false, gs.lipsHand, gate);
+            gs.lipsLogged = false;
+            gs.lipsHand   = -1;
         }
-        // ── WIDE-O BLEND (2026-07-25): "Oh" rounds the lips but barely drops the jaw. A real
-        // open mouth is Oh + BigAah underneath. g_gt.phon is a NORMALIZED 0..1 ramp; each
-        // channel applies its own max — one motion, two morphs.
+
         const float dt   = 1.f / 90.f;
-        const float tgt  = g_gt.inMouth ? 1.f : 0.f;
-        const float rate = g_gt.inMouth ? ObjectHold::MouthRampIn() : ObjectHold::MouthRampOut();
-        if (g_gt.phon < tgt)      { g_gt.phon += rate * dt; if (g_gt.phon > tgt) g_gt.phon = tgt; }
-        else if (g_gt.phon > tgt) { g_gt.phon -= rate * dt; if (g_gt.phon < tgt) g_gt.phon = tgt; }
-        // Write ONLY on change (2026-08-07): this used to run EVERY FRAME even at a constant
-        // 0.0, dirtying the tracked actor's facegen 90x/s -- and the tracker flap moved that
-        // treatment between two NPCs once a second, in lockstep with their visible spasm.
-        // An idle tracked actor now receives zero writes.
+        float       tgt  = gs.inMouth ? 1.f : 0.f;
+        float       rate = gs.inMouth ? ObjectHold::MouthRampIn() : ObjectHold::MouthRampOut();
+
+        if (const int raMode = ObjectHold::MouthReassertMode(); raMode > 0) MouthReassert(gs, a, raMode);
+        bool talkNow = false;
+        if (ObjectHold::LipTalkYieldOn()) {
+            static std::chrono::steady_clock::time_point s_talkT1{};
+            static RE::FormID                            s_talkWho1 = 0;
+            auto&                                        s_talkT   = &gs == &g_gt ? s_talkT1 : gs.talkT;
+            auto&                                        s_talkWho = &gs == &g_gt ? s_talkWho1 : gs.talkWho;
+            const auto                                   nowT     = std::chrono::steady_clock::now();
+            bool                                         talkSeen = false;
+            bool                                         engSeen  = false;
+            if (auto* fadT = a->GetFaceGenAnimationData(); fadT && fadT->phenomeKeyFrame.values) {
+                const auto  j1 = static_cast<std::uint32_t>(ObjectHold::MouthPhonemeIdx());
+                const auto  j2 = static_cast<std::uint32_t>(ObjectHold::MouthPhoneme2Idx());
+                const float w1 = gs.phonWritten >= 0.f ? gs.phonWritten * ObjectHold::MouthPhonemeMax() : 0.f;
+                const float w2 = gs.aahWritten >= 0.f ? gs.aahWritten : (gs.phonWritten >= 0.f ? gs.phonWritten * ObjectHold::MouthPhoneme2Max() : 0.f);
+                for (std::uint32_t j = 0; j < fadT->phenomeKeyFrame.count && !talkSeen; ++j) {
+                    const float mine = j == j1 ? w1 : ((j == j2 && j2 != j1) ? w2 : 0.f);
+                    talkSeen         = std::fabs(fadT->phenomeKeyFrame.values[j] - mine) > 0.02f;
+                }
+
+                if (!talkSeen && ObjectHold::LipTalkEngineOn() && fadT->phoneme1.values)
+                    for (std::uint32_t j = 0; j < fadT->phoneme1.count && !talkSeen; ++j) talkSeen = engSeen = fadT->phoneme1.values[j] > 0.02f;
+            }
+            if (s_talkWho != a->GetFormID()) { s_talkWho = a->GetFormID(); s_talkT = {}; }
+            if (talkSeen) s_talkT = nowT;
+            talkNow = s_talkT.time_since_epoch().count() != 0 && nowT - s_talkT < std::chrono::milliseconds(500);
+            if (ObjectHold::LipTalkEngineOn()) {
+                static bool s_talkSaid1 = false, s_talkEng1 = false;
+                bool&       s_talkSaid = &gs == &g_gt ? s_talkSaid1 : gs.talkSaid;
+                bool&       s_talkEng  = &gs == &g_gt ? s_talkEng1 : gs.talkEng;
+                if (talkSeen) s_talkEng = engSeen;
+                if (talkNow != s_talkSaid) {
+                    s_talkSaid = talkNow;
+                    logger::info("MOUTHTOUCH {:08X} TALK {} ({}) - lipTalkYield: PPB's approach / mouth-sensor opening {} [lipTalkEngine 1]", a->GetFormID(),
+                                 talkNow ? "ON" : "OFF (0.5 s after her last lip-sync frame)",
+                                 s_talkEng ? "her ENGINE lip-sync: phoneme1" : "the console layer: a phoneme not PPB's, or PPB's not as PPB wrote it", talkNow ? "yields" : "is back");
+                }
+            }
+        }
+
+        if (gs.aahFid != a->GetFormID()) { gs.aahFid = a->GetFormID(); gs.aahK = gs.phon * ObjectHold::MouthPhoneme2Max(); gs.aahWritten = -1.f; }
+        float      sOh = 0.f, sAah = 0.f;
+
+        const bool sensIn  = ObjectHold::LipTeethFirstOn() ? (gs.inMouth && (deepHold || gs.inThroat)) : gs.inMouth;
+        const bool sensB86 = PpbBreast::OwnSkin::LipSensorTarget(a, headLips, sensIn, talkNow, gs.phon, gs.aahK, &sOh, &sAah);
+        if (sensB86) { tgt = sOh; rate = tgt > gs.phon ? ObjectHold::MouthRampIn() : ObjectHold::MouthRampOut(); }
+        else if (PpbBreast::OwnSkin::LipMorphTarget(a, headLips, &tgt, talkNow, gs.phon)) rate = tgt > gs.phon ? ObjectHold::MouthRampIn() : ObjectHold::MouthRampOut();
+
+        if (MouthManyRule::CumMouthReq* const cq = g_cumMouth.Of(a->GetFormID(), &gs != &g_gt); cq && !talkNow) {
+            const std::uint64_t cn = GenNowMs(), cu = cq->untilMs;
+            const float         cs = cq->closeS;
+            const bool          cj = sensB86 && cq->jaw;
+            if (cn < cu) {
+                const float co = cq->open;
+                if (co > tgt) { tgt = co; rate = ObjectHold::MouthRampIn(); }
+                if (cj && co * ObjectHold::MouthPhoneme2Max() > sAah) sAah = co * ObjectHold::MouthPhoneme2Max();
+            } else if (cs > 0.f && cn < cu + static_cast<std::uint64_t>(cs * 1000.f + 0.5f)) {
+                const float f  = 1.f - static_cast<float>(cn - cu) / (cs * 1000.f);
+                const float co = cq->open * (f > 0.f ? f : 0.f);
+                if (co > tgt) { tgt = co; rate = tgt > gs.phon ? ObjectHold::MouthRampIn() : ObjectHold::MouthRampOut(); }
+                if (cj && co * ObjectHold::MouthPhoneme2Max() > sAah) sAah = co * ObjectHold::MouthPhoneme2Max();
+            } else
+                cq->fid = 0;
+        }
+        PpbLips::NoteOpeningAsk(a->GetFormID(), tgt);
+        if (gs.phon < tgt)      { gs.phon += rate * dt; if (gs.phon > tgt) gs.phon = tgt; }
+        else if (gs.phon > tgt) { gs.phon -= rate * dt; if (gs.phon < tgt) gs.phon = tgt; }
+        if (sensB86) {
+            const float m2 = ObjectHold::MouthPhoneme2Max() > 0.f ? ObjectHold::MouthPhoneme2Max() : 1.f;
+            const float r2 = (sAah > gs.aahK ? ObjectHold::MouthRampIn() : ObjectHold::MouthRampOut()) * m2;
+            if (gs.aahK < sAah)      { gs.aahK += r2 * dt; if (gs.aahK > sAah) gs.aahK = sAah; }
+            else if (gs.aahK > sAah) { gs.aahK -= r2 * dt; if (gs.aahK < sAah) gs.aahK = sAah; }
+        } else
+            gs.aahK = gs.phon * ObjectHold::MouthPhoneme2Max();
+        if (SceneGate::ExtraActorStandsDown(a)) MouthSceneDown(gs, a);
+
         if (auto* fad = a->GetFaceGenAnimationData();
-            fad && std::fabs(g_gt.phon - g_gt.phonWritten) > 1e-4f) {
-            g_gt.phonWritten = g_gt.phon;
+            fad && !SceneGate::ExtraActorStandsDown(a) && (std::fabs(gs.phon - gs.phonWritten) > 1e-4f || (sensB86 && std::fabs(gs.aahK - gs.aahWritten) > 1e-4f))) {
+            gs.phonWritten = gs.phon;
             const auto i1 = static_cast<std::uint32_t>(ObjectHold::MouthPhonemeIdx());
             const auto i2 = static_cast<std::uint32_t>(ObjectHold::MouthPhoneme2Idx());
             const auto cnt = fad->phenomeKeyFrame.count;
-            if (i1 < cnt) fad->phenomeKeyFrame.SetValue(i1, g_gt.phon * ObjectHold::MouthPhonemeMax());
+            if (i1 < cnt) fad->phenomeKeyFrame.SetValue(i1, gs.phon * ObjectHold::MouthPhonemeMax());
             if (i2 < cnt && i2 != i1)
-                fad->phenomeKeyFrame.SetValue(i2, g_gt.phon * ObjectHold::MouthPhoneme2Max());
-            if (i1 >= cnt && !g_gt.warnedPhon) {
-                g_gt.warnedPhon = true;
+                fad->phenomeKeyFrame.SetValue(i2, sensB86 ? gs.aahK : gs.phon * ObjectHold::MouthPhoneme2Max());
+            gs.aahWritten = sensB86 ? gs.aahK : -1.f;
+            gs.wrFid      = a->GetFormID();
+            gs.wr1        = i1 < cnt ? gs.phon * ObjectHold::MouthPhonemeMax() : -1.f;
+            gs.wr2        = (i2 < cnt && i2 != i1) ? (sensB86 ? gs.aahK : gs.phon * ObjectHold::MouthPhoneme2Max()) : -1.f;
+            if (i1 >= cnt && !gs.warnedPhon) {
+                gs.warnedPhon = true;
                 logger::info("MOUTHTOUCH {:08X} phoneme keyframe count={} — idx {} unreachable",
                              a->GetFormID(), cnt, i1);
             }
         }
+
+        EyeTouch::Sense(a);
+        if (!a_globals) return;
         const std::uint64_t fr = g_frame.load(std::memory_order_relaxed);
         // ── viz markers @ ~4 Hz: mouth ghost A/B + the four body ghost-zone centers
-        if (ObjectHold::GhostVizEnabled() && fr - g_gt.lastViz >= 22) {
-            g_gt.lastViz = fr;
+        if (ObjectHold::GhostVizEnabled() && fr - gs.lastViz >= 22) {
+            gs.lastViz = fr;
             float pts[8][3]; int n = 0;
             static constexpr struct { int slot, child; } kGz[4] = { {6,11},{6,12},{11,16},{11,17} };
-            for (auto& z : kGz)
-                if (GrabDiag::ReadCapsuleWorldU(a, z.slot, z.child, ca, cb, &cr)) {
+
+            static constexpr CapsuleDescriptor::Role kGzRole[4] = {
+                CapsuleDescriptor::Role::BreastColliderMiddleR, CapsuleDescriptor::Role::BreastColliderMiddleL,
+                CapsuleDescriptor::Role::ButtColliderMiddleR,   CapsuleDescriptor::Role::ButtColliderMiddleL };
+            for (int z = 0; z < 4; ++z) {
+                bool zOk = false;
+                if (nfM) {
+                    int zs = 0, zc = 0; bool zl = false;
+                    zOk = CapsuleDescriptor::ChildOfRoleIn(nfM->id, kGzRole[z], zs, zl, zc) &&
+                          GrabDiag::ReadCapsuleWorldUSide(a, zs, zl, zc, ca, cb, &cr);
+                } else {
+                    zOk = GrabDiag::ReadCapsuleWorldU(a, kGz[z].slot, kGz[z].child, ca, cb, &cr);
+                }
+                if (zOk) {
                     for (int i = 0; i < 3; ++i) pts[n][i] = (ca[i] + cb[i]) * 0.5f;
                     ++n;
                 }
+            }
+            n += EyeTouch::VizPoints(a, &pts[n], 8 - n);
             if (n) UpdateMeshMarkersImpl(a, pts, n);
         }
         // ── TOUCHPROBE @ ~2 Hz: the CC-mapping tool — nearest solid capsule per fingertip
-        if (ObjectHold::TouchProbeEnabled() && fr - g_gt.lastProbe >= 45) {
-            g_gt.lastProbe = fr;
+        if (ObjectHold::TouchProbeEnabled() && fr - gs.lastProbe >= 45) {
+            gs.lastProbe = fr;
             for (int h = 0; h < 2; ++h) {
                 if (!tipOk[h]) continue;
                 float bd = FLT_MAX; int bs = -1, bc = -1; bool bl = false;
@@ -2820,26 +3299,44 @@ namespace NpcFinger {
                             if (d < bd) { bd = d; bs = sl; bc = c; bl = (sd == 1); }
                         }
                 }
+
+                if (nfM) {
+                    static constexpr int kPs[5] = { 3, 6, 11, PPBAPI::kSlotGen, PPBAPI::kSlotTail };
+                    BodyPartSurface::Cap pcs[64];
+                    for (const int ps : kPs) {
+                        const int np = BodyPartSurface::Collect(a, nfM, ps, pcs, 64);
+                        for (int k = 0; k < np; ++k) {
+                            const float d = SegPointDistU(pcs[k].a, pcs[k].b, tip[h]) - pcs[k].r;
+                            if (d < bd) { bd = d; bs = ps; bc = pcs[k].child; bl = false; }
+                        }
+                    }
+                }
                 if (bs >= 0 && bd < ObjectHold::TouchProbeRangeU()) {
                     const char* tag = "?";
-                    if (GrabDiag::ReadCapsuleWorldUSide(a, bs, bl, bc, ca, cb, &cr))
+                    if (nfM ? BodyPartSurface::ReadCapsuleU(a, nfM, bs, bl, bc, ca, cb, &cr)
+                            : GrabDiag::ReadCapsuleWorldUSide(a, bs, bl, bc, ca, cb, &cr))
                         tag = ClassifySource(h, ca, cb, cr, nullptr);
                     const char* sideTag = GrabDiag::SlotHasLeftTwin(bs) ? (bl ? "[L]" : "[R]") : "";
+                    const char* slotTag = bs == PPBAPI::kSlotGen  ? "gen"
+                                        : bs == PPBAPI::kSlotTail ? "tail"
+                                                                  : GrabDiag::SlotLabel(bs);
                     logger::info("TOUCHPROBE {}[{}] {}{}.C{} d={:.2f}u", h == 0 ? "R" : "L",
-                                 tag, GrabDiag::SlotLabel(bs), sideTag, bc, bd);
+                                 tag, slotTag, sideTag, bc, bd);
 
-                    // ── MAPPING HUD (2026-07-29): the confirmation session. On actual TOUCH
-                    // (deep proximity), pop the slot.child + proposed name in the player's view.
-                    // "spine2 C13 - shoulder cap R" — the user confirms or corrects by voice.
                     if (ObjectHold::TouchProbeHudOn() && bd < ObjectHold::TouchProbeHudU()) {
                         static int  s_lastSlot = -1, s_lastChild = -1;
                         static bool s_lastLeft = false;
                         if (bs != s_lastSlot || bc != s_lastChild || bl != s_lastLeft) {
                             s_lastSlot = bs; s_lastChild = bc; s_lastLeft = bl;
-                            const char* nm = ProposedPartName(bs, bc);
+
+                            const CapsuleDescriptor::ChildDesc* hc = nfM ? CapsuleDescriptor::RowIn(nfM, bs, bl, bc) : nullptr;
+
+                            const char* nm = nfM ? (hc ? (hc->name ? hc->name : CapsuleDescriptor::RoleName(hc->role)) : nullptr)
+                                           : PartName(bs, bc, a->GetActorBase() && !a->GetActorBase()->IsFemale(),
+                                                      GrabDiag::IsBeastActorForNames(a), wwNoMouth);
                             char msg[160];
                             std::snprintf(msg, sizeof msg, "PPB: %s%s C%d = %s  (%.1fu)",
-                                          GrabDiag::SlotLabel(bs), sideTag, bc,
+                                          slotTag, sideTag, bc,
                                           nm ? nm : "?? (unnamed/seed)", bd);
                             RE::SendHUDMessage::ShowHUDMessage(msg);   // in-view HUD line (VR)
                             logger::info("TOUCHHUD {}", msg);
@@ -2918,6 +3415,16 @@ namespace NpcFinger {
     }
     inline int FindHairTable(RE::NiAVObject* root, int* sigHits = nullptr) { return FindHairDFS(root, root, sigHits); }
 
+    bool HairIsTenants(RE::Actor* actor, std::uint32_t id, int* a_n = nullptr)
+    {
+        const float k = ObjectHold::g_tune.hairRigSkipTenant;
+        if (std::isfinite(k) && !(k > 0.5f)) return false;
+        if (!actor || PpbApi::IsExcludedActor(actor)) return false;
+        const int n = RigWorld::TenantHairBodiesOf(id);
+        if (a_n) *a_n = n;
+        return n > 0;
+    }
+
     // ── GARMENT-RIG BUDGET (2026-07-30, knobs npcRigRangeU / npcRigMaxActors) ────────────
     // Split deliberately into a PURE predicate and a COMMITTING acquire.
     //
@@ -2987,16 +3494,16 @@ namespace NpcFinger {
     void OnPreDrive(RE::Actor* actor, float deltaTime)
     {
         if (!actor) return;
-        PpbApi::NoteDriven(actor);   // touch-API roster (same-frame use only, consumed in OnFrame)
-        // ReTouch: nearest-driven-actor election for the ghost-zone tracker (runs BEFORE the
-        // idle early-return below — ghost zones are independent of the finger-test knobs).
-        if (ObjectHold::GhostZonesEnabled()) {
+        PpbApi::NoteDriven(actor);
+
+        if (ObjectHold::GhostZonesEnabled() && !PpbApi::IsExcludedActor(actor)) {
             if (auto* pl = RE::PlayerCharacter::GetSingleton()) {
                 const RE::NiPoint3 pp = pl->GetPosition(), ap = actor->GetPosition();
                 const float dx = ap.x-pp.x, dy = ap.y-pp.y, dz = ap.z-pp.z;
                 const float dd = dx*dx + dy*dy + dz*dz;
                 if (dd < g_gt.bestD2) { g_gt.bestD2 = dd; g_gt.best = actor; }
                 if (actor == g_gt.actor) g_gt.curD2 = dd;   // hysteresis input (2026-08-07)
+                MouthManyNote(actor, dd);
             }
         }
         const std::uint32_t pin = g_pinnedId.load(std::memory_order_relaxed);
@@ -3054,9 +3561,15 @@ namespace NpcFinger {
                 continue;
             }
             rig.lastSeenFrame = frame;
-            if (root3d != rig.root) {                             // compare-only, never deref'd
+            const std::uint64_t rigEp = PpbEpoch::Of(rig.actorId, root3d, nullptr, "the finger rig");
+            if (EpochRule::CaughtNote(root3d == rig.root, rig.epoch, rigEp)) PpbEpoch::Caught("the finger rig", rig.actorId, root3d, rig.epoch, rigEp);
+            if (root3d != rig.root || rig.epoch != rigEp) {
                 DestroyRig(slot, "3dReload");                     // re-create next tick on the new tree
                 if (wasGarment) garmentDestroyed = true;
+                continue;
+            }
+            if (rig.tbl >= kHairBase && HairIsTenants(actor, id)) {
+                DestroyRig(slot, "tenantHair");
                 continue;
             }
             if (!freshWorld) {
@@ -3076,6 +3589,7 @@ namespace NpcFinger {
             DriveRig(slot, actor, freshWorld, deltaTime);
         }
         PlayerGenBendNpcHands(actor);   // stamp the NPC-hand latch for THIS driven actor
+        g_pgbDriveTick.store(true, std::memory_order_relaxed);
         PlayerGenBendTick();            // self-throttled (100 ms) - safe to call per driven actor
         // Fast garment re-probe (2026-07-13 review LOW): a 3dReload/worldChange destroyed
         // this actor's auto-probed garment rig(s); without resetting her probe cursor the
@@ -3171,6 +3685,16 @@ namespace NpcFinger {
                             bool haveHair = false;
                             for (int k = 0; k < kMaxRigs; ++k)
                                 if (g_rigs[k].live && g_rigs[k].actorId == id && g_rigs[k].tbl >= kHairBase) { haveHair = true; break; }
+                            int tenantHair = 0;
+                            if (!haveHair && HairIsTenants(actor, id, &tenantHair)) {
+                                static std::unordered_set<std::uint32_t> s_tenantSaid;
+                                if (s_tenantSaid.insert(id).second) {
+                                    auto* b = actor->GetActorBase();
+                                    logger::info("NFING HAIR LEFT {:08X} \"{}\": {} hair bodies of a rig world tenant (Havok Converter) stand in her rig world - PPB's old hair-touch chains stay "
+                                                 "off her (hairRigSkipTenant 1; 0 = B112r2; said once per NPC)", id, (b && b->GetFullName()) ? b->GetFullName() : "<unnamed>", tenantHair);
+                                }
+                                continue;
+                            }
                             if (!haveHair) {
                                 int sigHits = 0;
                                 const int hidx = FindHairTable(root3d, &sigHits);
@@ -3236,6 +3760,7 @@ namespace NpcFinger {
                         if (cand == 7) {
                             auto* gb = actor->GetActorBase();
                             if (!gb || !ObjectHold::NpcGenCapEnabled()) continue;
+                            if (PpbApi::IsExcludedActor(actor)) continue;
                             if (gb->IsFemale()) {
                                 // ★★ FUTA (2026-09-12). Ships OFF, and deliberately does NOT reuse
                                 // the male slot-52 gate: on a female slot 52 is measured FLAT in both
@@ -3246,14 +3771,14 @@ namespace NpcFinger {
                                 if (!ObjectHold::NpcGenCapFemaleEnabled()) continue;
                                 FutaEvidence fe{};
                                 if (!FutaPresent(actor, root3d, &fe)) {
-                                    // ⛔ EVERY EXIT SPEAKS. The author cannot test this (neither futa
-                                    // mod is installed here), so a USER's log must answer "why no
-                                    // capsules?" on its own, and must distinguish the two failures
-                                    // that look identical from outside: nothing weighted to the chain
-                                    // (no futa / mesh not built in BodySlide) vs weighted but hidden
-                                    // (she is dressed). One line per actor per session.
+
                                     static std::unordered_set<std::uint32_t> s_futaMissLogged;
-                                    if (s_futaMissLogged.insert(id).second)
+                                    const bool futaSay = s_futaMissLogged.insert(id).second;
+                                    if (futaSay && GenitalProbe::ShowingMode() >= 1)
+                                        logger::info("NFING {:08X} FUTA declined — no shlong mesh SHOWING in her slot 52 (skinnedToGenChain={}; needs a drawn, not "
+                                                     "hidden mesh weighted to NPC Genitals06 in her biped's slot-52 piece: a TNG / SoS futa add-on) [hsShowingCheck {}]",
+                                                     id, fe.skinned ? 1 : 0, GenitalProbe::ShowingMode());
+                                    else if (futaSay)
                                         logger::info("NFING {:08X} FUTA declined — skinnedToGenChain={} "
                                                      "parentedShapes(visible={} hidden={}) first='{}'. "
                                                      "Needs a BUILT mesh WEIGHTED to NPC Genitals01..06; "
@@ -3277,8 +3802,30 @@ namespace NpcFinger {
                         // spawned a straight-out phantom rig. Gate on the TIP as well.
                         if (cand == 5) {
                             if (have[1] || have[2] || have[6]) continue;   // a real SMP tail owns it
+                            if (PpbTail::Owns(id)) continue;
                             FingerNodes vn = ResolveNodes(root3d, 5);
                             if (!vn.all) continue;
+
+                            auto ownTailIsRagdoll = [](RE::NiAVObject* n) -> bool {
+                                auto* colObj = n ? n->collisionObject.get() : nullptr;
+                                if (!colObj) return false;
+                                auto* body = static_cast<RE::bhkCollisionObject*>(colObj)->GetRigidBody();
+                                auto* hkp  = body ? body->GetRigidBody() : nullptr;
+                                auto* col  = hkp ? hkp->GetCollidableRW() : nullptr;
+                                if (!col) return false;
+                                const std::uint32_t lay = col->broadPhaseHandle.collisionFilterInfo.filter & 0x7Fu;
+                                return lay == 8u || lay == 32u || lay == 33u;
+                            };
+                            if (ownTailIsRagdoll(vn.a[0]) ||
+                                (vn.a[0] && vn.a[0]->collisionObject.get() && (!Restraint::Covers(actor) || GrabDiag::IsWerewolfActor(actor)))) {
+                                static std::unordered_set<std::uint32_t> s_ownTailLogged;
+                                if (s_ownTailLogged.size() > 512) s_ownTailLogged.clear();
+                                if (s_ownTailLogged.insert(id).second)
+                                    logger::info("NFING {:08X} tbl=TAIL(vanilla/CBPC) skipped — '{}' already carries its "
+                                                 "own collision object (the skeleton's ragdoll tail owns the chain)",
+                                                 id, vn.a[0]->name.c_str());
+                                continue;
+                            }
                             if (!TailChainSkinned(root3d, vn.a[0])) continue;   // root skinned?
                             if (!TailChainSkinned(root3d, vn.c[3])) continue;   // TIP skinned?
                         }
@@ -3360,12 +3907,23 @@ namespace NpcFinger {
     {
         const std::uint64_t frame = g_frame.fetch_add(1, std::memory_order_relaxed) + 1;
 
+        ObjectHold::CapFixPollFileFrame();
+
         // Sample every knob the collision callback needs, HERE on the main thread (see
         // g_filterKnobs: float reads inside FilterDecision = the misaligned-stack CTD).
         RefreshFilterKnobs();
 
+        {
+            const bool drove = g_pgbDriveTick.exchange(false, std::memory_order_relaxed);
+            if (!drove && ObjectHold::GenBendPlayerFrameOn()) PlayerGenBendTick();
+        }
+
+        Interop::HiggsGrabNodeTick();
+
         // ReTouch ghost zones + mouth touch (main thread, after the drives of this frame)
         GhostTouchFrame();
+
+        EyeTouch::Tick();
 
         // DF freeze fix (2026-07-27): execute any dismemberment cut captured on DF's worker
         // thread. Also drained from DismemberGuard::Tick, but Tick only runs while some actor
@@ -3460,6 +4018,8 @@ namespace NpcFinger {
                     if (rig.lastD2 > out * out) { DestroyRig(slot, "range"); continue; }
                 }
             }
+
+            if (rig.tbl == 5 && PpbTail::Owns(rig.actorId)) { DestroyRig(slot, "havokTail"); continue; }
 
             // stale sweep: the actor left the driven set (the PerfSys F5 idiom)
             // 2026-07-13 review: 3 was tuned for one 4-body rig; menus/reprojection can
@@ -3560,8 +4120,53 @@ namespace NpcFinger {
         };
         return (child >= 0 && child < 25) ? n[child] : nullptr;
     }
-    const char* PartName(int slot, int child, bool isMale, bool isBeast)
+
+    static const char* WerewolfPartName(int slot, int child)
     {
+        if (child < 0) return nullptr;
+        switch (slot) {
+        case 0:  { static const char* n[] = {"fore paw pad","fore paw rod (outer)",
+                   "claw row (outer)","claw row (inner)"};
+                   return child < 4 ? n[child] : nullptr; }
+        case 1:  { static const char* n[] = {"forearm (elbow half)","forearm (wrist half)"};
+                   return child < 2 ? n[child] : nullptr; }
+        case 2:  { static const char* n[] = {"upper arm (shoulder half)","upper arm (elbow half)"};
+                   return child < 2 ? n[child] : nullptr; }
+        case 3:  { static const char* n[] = {"crown","muzzle (bridge)","muzzle side R","muzzle side L",
+                   "brow bar","upper muzzle R","upper muzzle L","cheek R","cheek L",
+                   "lower muzzle R","lower muzzle L","jawline R","jawline L","under-muzzle / chin",
+                   "back of skull","rear skull R"};
+                   return child < 16 ? n[child] : nullptr; }
+        case 4:  { static const char* n[] = {"waist ring","flank R","flank L",
+                   "lower rib R","lower rib L","belly side R","belly side L"};
+                   return child < 7 ? n[child] : nullptr; }
+        case 5:  { static const char* n[] = {"mid-torso ring","back R","back L","rib side R","rib side L",
+                   "chest front bar","sternum (lower)"};
+                   return child < 7 ? n[child] : nullptr; }
+        case 6:  { static const char* n[] = {"chest mass","shoulder R","shoulder L",
+                   "chest front R","chest front L","lower chest R","lower chest L"};
+                   return child < 7 ? n[child] : nullptr; }
+        case 7:  { static const char* n[] = {"neck / throat","throat (front)"};
+                   return child < 2 ? n[child] : nullptr; }
+        case 8:  { static const char* n[] = {"thigh (hip half)","thigh (knee half)"};
+                   return child < 2 ? n[child] : nullptr; }
+        case 9:  { static const char* n[] = {"shank (upper)","shank (hock)"};
+                   return child < 2 ? n[child] : nullptr; }
+        case 10: { static const char* n[] = {"hind paw rod","toe pad (outer)","toe pad (mid)",
+                   "toe pad (inner)"};
+                   return child < 4 ? n[child] : nullptr; }
+        case 11: { static const char* n[] = {"pelvis / hip mass","outer hip R","outer hip L",
+                   "inner hip R","inner hip L","tail base / rear centreline",
+                   "lower belly (underside)","lower belly (front)","groin R","groin L"};
+                   return child < 10 ? n[child] : nullptr; }
+        }
+        return nullptr;
+    }
+    const char* PartName(int slot, int child, bool isMale, bool isBeast, bool isWerewolf)
+    {
+        if (child < 0) return nullptr;
+
+        if (isWerewolf) return WerewolfPartName(slot, child);
         if (isBeast && slot == 3) return BeastHeadName(child);
         if (isMale) {
             const char* o = nullptr;
@@ -3615,6 +4220,43 @@ namespace NpcFinger {
         if (body) BhkSetMotionType(body, motionType);
     }
 
+    int PlayerGenLevel() {
+        if (ObjectHold::GenBendPlayerLiveLvlOn() && !g_pgbFound.load(std::memory_order_relaxed)) return -1;
+        return g_pgbLevel.load(std::memory_order_relaxed);
+    }
+
+    bool PlayerGenBendAfterFire() {
+        if (!ObjectHold::GenBendPlayerEnabled() || !ObjectHold::GenBendEnabled()) return false;
+        g_pgbAfterFire.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    void CumMouth(std::uint32_t a_fid, float a_open, float a_holdS, float a_closeS, bool a_jaw) {
+        if (!a_fid || !(a_holdS > 0.f) || !std::isfinite(a_holdS) || !(a_open > 0.f) || !std::isfinite(a_open)) return;
+        const float cs = std::isfinite(a_closeS) && a_closeS > 0.f ? a_closeS : 0.f;
+
+        const std::uint64_t          now  = GenNowMs();
+        const bool                   many = MouthMany::On();
+        MouthManyRule::CumMouthReq   q;
+        q.fid     = a_fid;
+        q.open    = (std::min)(1.f, a_open);
+        q.untilMs = now + static_cast<std::uint64_t>(a_holdS * 1000.f + 0.5f);
+        q.closeS  = cs;
+        q.jaw     = a_jaw;
+        if (!g_cumMouth.Put(q, many, now)) {
+            if (!g_cumMouthFullSaid) {
+                g_cumMouthFullSaid = true;
+                logger::info("MOUTHTOUCH {:08X} CUM: {} drops in {} women's mouths are still running - this one is not kept (said once) [mouthGateMany 1]", a_fid,
+                             MouthManyRule::kSlots, MouthManyRule::kSlots);
+            }
+            return;
+        }
+        logger::info("MOUTHTOUCH {:08X} CUM: his drop in her mouth - her Oh{} opens to at least {:.2f} for {:.1f} s{} (while she is the NPC the mouth gate tracks, not while she "
+                     "talks) [hsOCumMouthOpen {:.2f}, hsOCumMouthS {:.1f}{}]{}", a_fid, a_jaw ? " + her jaw (BigAah), like the kiss," : "", a_open, a_holdS,
+                     cs > 0.f ? fmt::format(", then closes slowly over {:.1f} s", cs) : std::string(), a_open, a_holdS,
+                     (a_jaw || cs > 0.f) ? fmt::format(", hsOCumMouthJaw {}, hsOCumMouthCloseS {:.1f}", a_jaw ? 1 : 0, cs) : std::string(),
+                     many ? " | B125 mouthGateMany 1: HER own gate reads it while she stands within mouthGateRadiusU (any woman, each her own drop)" : "");
+    }
+
     int GenLevelOf(std::uint32_t actorId)
     {
         FingerRig* r = FindGarmentRig(actorId, 2);      // kind 2 = GEN (tbl 7)
@@ -3625,6 +4267,20 @@ namespace NpcFinger {
     {
         FingerRig* r = FindGarmentRig(actorId, kind);
         return r ? PairTable(r->tbl).n : 0;
+    }
+
+    int GarmentTable(std::uint32_t actorId, int kind)
+    {
+        FingerRig* r = FindGarmentRig(actorId, kind);
+        return r ? r->tbl : 0;
+    }
+
+    bool VanillaTailWorn(RE::Actor* actor)
+    {
+        auto* root3d = actor ? actor->Get3D() : nullptr;
+        if (!root3d) return false;
+        FingerNodes vn = ResolveNodes(root3d, 5);
+        return vn.all && TailChainSkinned(root3d, vn.a[0]) && TailChainSkinned(root3d, vn.c[3]);
     }
 
     bool GarmentChordU(std::uint32_t actorId, int kind, int chord,
@@ -3750,9 +4406,8 @@ namespace NpcFinger {
                 if (g_rigGroups[k].load(std::memory_order_relaxed) == g) return true;
             return false;
         };
-        // MESH MARKERS (2026-07-18): part-29 layer-56 bodies are visual GHOSTS — never collide.
-        if ((((infoA & 0x7Fu) == kHiggsLayer) && (((infoA >> 8) & 0x1Fu) == 29u)) ||
-            (((infoB & 0x7Fu) == kHiggsLayer) && (((infoB >> 8) & 0x1Fu) == 29u)))
+
+        if (PpbPelvis::Rule::IsPelvWord(infoA) || PpbPelvis::Rule::IsPelvWord(infoB))
             return 2;
         const bool fA = isFinger(infoA), fB = isFinger(infoB);
         if (!fA && !fB) return 0;                    // existing PerfSys rules run unchanged
@@ -3905,17 +4560,6 @@ namespace NpcFinger {
         CollectBodiesRecursive(root, nullptr, outWrappers, outNames, n, cap);
     }
 
-    // ── PARK EVERY BODY AT THE ANCHOR (2026-07-27, user: "every Havok joint and collision
-    // capsule need to be AT the anchor point") ──────────────────────────────────────────────
-    // The head-only NIF fixed the SHAPES (only the head/COM collide), but each ragdoll BODY
-    // still sits at its own bone, so the user sees the joints orbiting 10-50u around the head
-    // and dragging it. Shapes are SHARED between actors (the contamination lesson) — BODIES ARE
-    // NOT: transforms, motion type and constraints are per-actor instances, so writing them for
-    // one severed head touches nothing else.
-    // So for a confirmed head: disable its ragdoll constraints (nothing left to pull the parts
-    // back into a body shape), then teleport every non-anchor body onto the anchor and keyframe
-    // it there. Result: one collidable head ball at the COM with every other part parked inside
-    // it — no orbiting, no drag, nothing to catch on the world.
     struct EntityConstraintAccess : hkpEntity {
         using hkpEntity::m_constraintsMaster;
         using hkpEntity::m_constraintsSlave;
@@ -3943,7 +4587,6 @@ namespace NpcFinger {
         static REL::Relocation<Fn> fn{ REL::Offset(0xE085D0) };
         if (bhkWrapper) fn(bhkWrapper, activate);
     }
-
 
     // ── SEVERED-HEAD GRAB FIX (2026-07-28) ───────────────────────────────────────────────────
     // ★ THE ANSWER WAS IN OUR OWN REPORT 09 §6 THE WHOLE TIME.
@@ -3986,13 +4629,26 @@ namespace NpcFinger {
                 return 0;
             }
             const std::uint32_t after = before & ~0x00001F00u;      // sub-layer -> 0 (SkipNone)
-            col->setCollisionFilterInfo(after);
             // Broadphase must be told, or the new filter is never observed (Report 09 §6).
             using _UpdFilter = void(*)(void*, hkpEntity*, int, int);
             static REL::Relocation<_UpdFilter> updFilter{ REL::Offset(0xAB3110) };
-            if (void* hkpW = GetHkpWorld(static_cast<void*>(bworld))) {
+
+            void* hkpW = GetHkpWorld(static_cast<void*>(bworld));
+            if (!hkpW) return -1;
+            void* bodyWorld = nullptr;
+            {
                 WorldWriteLock lock(static_cast<void*>(bworld));
-                updFilter(hkpW, static_cast<hkpEntity*>(hk), 0, 0);
+                bodyWorld = static_cast<void*>(hk->getWorld());
+                if (bodyWorld == hkpW) {
+                    col->setCollisionFilterInfo(after);
+                    updFilter(hkpW, static_cast<hkpEntity*>(hk), 0, 0);
+                }
+            }
+            if (bodyWorld != hkpW) {
+                logger::info("NFING HEADGRAB {:08X}: its '{}' body is not in her physics world (body world 0x{:X}, her world 0x{:X}) - "
+                             "no change, retried later", a->GetFormID(), anchorNode,
+                             reinterpret_cast<std::uintptr_t>(bodyWorld), reinterpret_cast<std::uintptr_t>(hkpW));
+                return -1;
             }
             logger::info("NFING HEADGRAB {:08X}: filter 0x{:08X} -> 0x{:08X} (sub {} -> 0). "
                          "HIGGS hand skipped it: right={} left={} — now reachable.",
@@ -4160,17 +4816,7 @@ namespace NpcFinger {
             auto* s = const_cast<hkpShape*>(hk->getCollidable()->getShape());
             if (!s) continue;
             const bool  anchor = headAnchorNode && names[i] && _stricmp(names[i], headAnchorNode) == 0;
-            // ── NEUTRALIZE THE NON-HEAD BODIES (2026-07-27) ─────────────────────────────────
-            // Collapsing the capsule SHAPES was not enough: the user saw the joints keep their
-            // full-body spread, so limb bodies still sat in the floor and blocked the head from
-            // being picked up. Shapes alone can't fix that — the BODIES are still where the
-            // skeleton puts them. So every non-head body also becomes:
-            //   · L_NONCOLLIDABLE (layer 15) — collides with NOTHING, so it cannot catch on the
-            //     floor, block HIGGS, or push the head around (the proven marker-layer trick);
-            //   · KEYFRAMED — stops simulating, so it neither falls nor drags the head.
-            // The head/COM anchor keeps its dynamic, head-sized, fully collidable body: that is
-            // the one object the player grabs and throws. NGD re-inflates periodically, which is
-            // why DismemberGuard re-applies this pass.
+
             if (!anchor) {
                 const std::uint32_t w = hk->getCollidable()->getCollisionFilterInfo();
                 hk->getCollidableRw()->setCollisionFilterInfo((w & 0xFFFFFF80u) | 15u);
@@ -4222,5 +4868,12 @@ namespace NpcFinger {
         // ran CloseMouthStates and sent OFF edges to the previous session's actor — or to a recycled FF id that
         // now belongs to someone else. Reset SILENTLY: no events cross a load (the PpbApi::ClearOnLoad policy).
         g_gt = GhostTouchState{};
+
+        for (auto& m : g_mgGate) m = GhostTouchState{};
+        for (auto& r : g_mgRule) r = MouthManyRule::Slot{};
+        g_mgCandN    = 0;
+        g_mgCandOver = 0;
+        g_mgOn       = false;
+        EyeTouch::ClearOnLoad();
     }
 }

@@ -1,8 +1,11 @@
+// GenitalProbe.cpp - is the player exposed, and how far is he raised
 #include "PCH.h"
 #include "GenitalProbe.h"
 #include "Tuning.h"
+#include "DecalGuard.h"
 
 #include <array>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -78,6 +81,7 @@ namespace {
     void WalkGeom(RE::NiAVObject* obj, int depth, Signals& s)
     {
         if (!obj || depth > 8) return;
+        if (PpbDecal::SkipFluid(obj, 0, "genital shape count")) return;
         if (auto* geom = obj->AsGeometry()) {
             ++s.geomNear;
             if (IsHidden(geom)) ++s.geomHidden;
@@ -295,6 +299,8 @@ namespace GenitalProbe {
     bool IsExposed(RE::Actor* actor)
     {
         if (!actor) return false;
+
+        if (ShowingMode() >= 1) return ShowingInSlot52(actor);
         constexpr auto kGen = RE::BIPED_MODEL::BipedObjectSlot::kModPelvisSecondary;
 
         // ── half 1: CAPABILITY. Cheap (one pointer + a bitmask), so it is never cached: it is
@@ -323,30 +329,6 @@ namespace GenitalProbe {
         return !it->second.covered;
     }
 
-    // ── ★★ THE FUTA GATE (2026-09-12) — EVIDENCE, not a claim ────────────────────────────
-    // IsExposed() above is a MALE gate and must never be used on a female: this file's own
-    // header records the measurement — "females read slot 52 FLAT in both states (TNG gates
-    // them behind TNG_Gentlewoman)" — so neither half of it discriminates on a female.
-    //
-    // The user's objection, and it is the right one: a biped slot is a CLAIM, not evidence. If
-    // some unrelated mod equips a slot-52 item on a female — or her skin record happens to
-    // carry slot 52 — a slot-based gate would hand a vanilla naked female a full GEN rig, and
-    // PPB would start publishing "shaft" contacts on an actor who has no schlong. That is the
-    // phantom-rig class this file was written to kill, returning through a new door.
-    //
-    // So ask for the THING ITSELF: is there visible geometry parented under the Gen chain?
-    //   * vanilla naked female  -> the bones exist (PPB ships them on every skeleton) but
-    //                             nothing hangs off them -> 0 shapes -> no rig.
-    //   * slot-52 belt/accessory-> skinned to Pelvis/COM, NOT parented under Genitals01..06
-    //                             -> 0 shapes under the chain -> no rig.
-    //   * futa with a built mesh -> shapes under the chain -> rig.
-    //   * futa wearing trousers  -> the shapes are there but kHidden -> no rig, and this
-    //                             handles the DRESS state without the slot-52 half that is
-    //                             measured unreliable on females.
-    // Strictly stronger than the male gate, and it needs no slot at all.
-    //
-    // Cost: a depth-8 walk from at most 10 named nodes, behind the same TTL as IsExposed. It
-    // is called on the rig probe's ~2 s cadence, never per frame.
     bool HasVisibleGenGeometry(RE::Actor* actor, int* outVisible, int* outHidden,
                                char* outName, int nameCap)
     {
@@ -379,5 +361,142 @@ namespace GenitalProbe {
         if (outHidden)  *outHidden  = it->second.hid;
         if (outName && nameCap > 0) std::snprintf(outName, (size_t)nameCap, "%s", it->second.nm);
         return it->second.vis > 0;
+    }
+
+    int ShowingMode()
+    {
+        const float v = ObjectHold::g_tune.hsShowingCheck;
+        if (!std::isfinite(v)) return 1;
+        return v < 0.5f ? 0 : (v < 1.5f ? 1 : 2);
+    }
+
+    namespace {
+
+        bool IsGen06Name(const char* a_n) { return a_n && std::strstr(a_n, "Genitals06") != nullptr; }
+
+        bool HiddenUpTo(RE::NiAVObject* a_o, const RE::NiAVObject* a_top)
+        {
+            for (int k = 0; a_o && k < 16; a_o = a_o->parent, ++k) {
+                if (IsHidden(a_o)) return true;
+                if (a_o == a_top) break;
+            }
+            return false;
+        }
+
+        void WalkShow(RE::NiAVObject* a_o, RE::NiAVObject* a_top, int a_depth, std::uint32_t a_id, ShowingWhy& w)
+        {
+            if (!a_o || a_depth > 8) return;
+            if (PpbDecal::SkipDecal(a_o, a_id, "the slot-52 showing check")) return;
+            if (auto* geom = a_o->AsGeometry()) {
+                const auto& rd = geom->GetGeometryRuntimeData();
+                if (!rd.shaderProperty.get()) return;
+                ++w.shapes;
+                auto*               si = rd.skinInstance.get();
+                const auto*         sd = si ? si->skinData.get() : nullptr;
+                const std::uint32_t n  = sd ? sd->bones : 0;
+                bool tip = false;
+                if (si && si->bones && n > 0 && n < 512)
+                    for (std::uint32_t i = 0; i < n && !tip; ++i)
+                        if (si->bones[i]) tip = IsGen06Name(PpbDecal::SafeNodeName(si->bones[i]));
+                if (!tip) return;
+                if (HiddenUpTo(geom, a_top)) {
+                    ++w.gen06Hidden;
+                    return;
+                }
+                if (w.gen06++ == 0) {
+                    const char* nm = PpbDecal::SafeNodeName(geom);
+                    std::snprintf(w.shape, sizeof(w.shape), "%s", nm && *nm ? nm : "?");
+                }
+                return;
+            }
+            if (auto* node = a_o->AsNode())
+                for (auto& ch : node->GetChildren())
+                    WalkShow(ch.get(), a_top, a_depth + 1, a_id, w);
+        }
+        std::uint64_t ShowSig(const ShowingWhy& w)
+        {
+            return (std::uint64_t)w.item | ((std::uint64_t)(w.showing ? 1 : 0) << 32) | ((std::uint64_t)(w.d3 ? 1 : 0) << 33) |
+                   ((std::uint64_t)(w.sosCovered ? 1 : 0) << 34) | ((std::uint64_t)(w.gen06Hidden > 0 ? 1 : 0) << 35) |
+                   ((std::uint64_t)(w.gen06 > 0 ? 1 : 0) << 36) | ((std::uint64_t)(w.biped ? 1 : 0) << 37);
+        }
+    }
+
+    bool ShowingInSlot52(RE::Actor* actor, ShowingWhy* out)
+    {
+        if (out) *out = ShowingWhy{};
+        if (!actor) return false;
+        const int               mode   = ShowingMode();
+        constexpr std::uint64_t kTtlMs = 500;
+        struct SCached { std::uint64_t ms; int mode; ShowingWhy w; };
+        static std::map<std::uint32_t, SCached>       s_scache;
+        static std::map<std::uint32_t, std::uint64_t> s_said;
+        const std::uint64_t nowMs = NowMs();
+        const std::uint32_t id    = actor->GetFormID();
+        auto it = s_scache.find(id);
+        if (it == s_scache.end() || it->second.mode != mode || nowMs - it->second.ms > kTtlMs) {
+            if (s_scache.size() > 512) s_scache.clear();
+            ShowingWhy w;
+            auto*                    bip  = actor->GetBiped(false).get();
+            const RE::TESObjectARMO* skin = actor->GetSkin();
+            auto*                    base = actor->GetActorBase();
+            const bool               fem  = base && base->GetSex() == RE::SEX::kFemale;
+            if (bip) {
+                w.biped = true;
+                const auto& o = bip->objects[RE::BIPED_OBJECTS::kModPelvisSecondary];
+                w.item     = o.item ? o.item->GetFormID() : 0;
+                w.addon    = o.addon ? o.addon->GetFormID() : 0;
+                w.fromSkin = o.item && skin && o.item == static_cast<const RE::TESForm*>(skin);
+                if (o.item) {
+                    const char* nm = o.item->GetName();
+                    if (!nm || !*nm) nm = o.item->GetFormEditorID();
+                    std::snprintf(w.itemName, sizeof(w.itemName), "%s", nm && *nm ? nm : "?");
+                }
+                if (o.addon) {
+                    const char* m = o.addon->bipedModels[fem ? RE::SEXES::kFemale : RE::SEXES::kMale].GetModel();
+                    std::snprintf(w.model, sizeof(w.model), "%s", m && *m ? m : "-");
+                }
+                if (RE::NiAVObject* d3 = o.partClone.get()) {
+                    w.d3 = true;
+                    WalkShow(d3, d3, 0, id, w);
+                }
+                w.showing = w.gen06 > 0;
+                if (mode >= 2 && w.showing && !w.fromSkin) {
+                    const auto& b    = bip->objects[RE::BIPED_OBJECTS::kBody];
+                    auto*       armo = b.item ? b.item->As<RE::TESObjectARMO>() : nullptr;
+                    if (armo && armo != skin && !LooksRevealing(armo)) {
+                        w.showing    = false;
+                        w.sosCovered = true;
+                        const char* an = armo->GetName();
+                        std::snprintf(w.cover, sizeof(w.cover), "%s", an && *an ? an : "?");
+                    }
+                }
+            }
+            it = s_scache.insert_or_assign(id, SCached{ nowMs, mode, w }).first;
+            const float lg = ObjectHold::g_tune.hsLog;
+            if ((std::isfinite(lg) && lg >= 1.5f) || ObjectHold::GenProbeOn()) {
+                const std::uint64_t sig = ShowSig(w);
+                auto                st  = s_said.find(id);
+                if (st == s_said.end() || st->second != sig) {
+                    if (s_said.size() > 512) s_said.clear();
+                    s_said[id] = sig;
+                    const char* who = actor->IsPlayerRef() ? "the player" : (fem ? "a woman" : "a man");
+                    const char* nm  = actor->GetName();
+                    logger::info("GENSHOW {:08X} '{}' ({}): a shlong {} | slot 52: {} | {} [hsShowingCheck {}]", id, nm && *nm ? nm : "", who,
+                                 w.showing ? "SHOWING" : (w.sosCovered ? "COVERED (the SoS guard)" : "not showing"),
+                                 !w.biped ? std::string("no biped (no 3D yet)")
+                                 : !w.item ? std::string("empty")
+                                           : fmt::format("'{}' {:08X} ({}) addon {:08X} '{}'", w.itemName, w.item,
+                                                         w.fromSkin ? "the skin's own part - TNG's way" : "an item WORN there - SoS's way", w.addon, w.model),
+                                 !w.d3 ? std::string("nothing drawn in it")
+                                       : fmt::format("{} drawn shape(s), {} weighted to Gen06{}{}{}", w.shapes, w.gen06,
+                                                     w.gen06Hidden ? fmt::format(" ({} hidden)", w.gen06Hidden) : std::string(),
+                                                     w.gen06 ? fmt::format(" ('{}')", w.shape) : std::string(),
+                                                     w.sosCovered ? fmt::format(" - under '{}' (no revealing keyword)", w.cover) : std::string()),
+                                 mode);
+                }
+            }
+        }
+        if (out) *out = it->second.w;
+        return it->second.w.showing;
     }
 }

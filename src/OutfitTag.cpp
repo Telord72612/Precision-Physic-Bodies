@@ -1,3 +1,4 @@
+// OutfitTag.cpp - marks worn items as part of an outfit (parked)
 #include "PCH.h"
 #include "OutfitTag.h"
 

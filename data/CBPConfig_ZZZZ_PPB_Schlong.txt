@@ -37,3 +37,22 @@ UBEPS03.maxoffset 4
 UBEPS04.maxoffset 4
 UBEPS05.maxoffset 4
 UBEPS06.maxoffset 4
+
+# === the schlong must NOT be pushed around by CBPC collisions. ===
+# The hand/body colliders still EXIST (CBPC's own CBPCollisionConfig gives Gen01 a sphere pair), but
+# their push strength on the six schlong bones is zeroed, so CBPC keeps gravity/stiffness/erect
+# behaviour and stops moving the shaft when a hand brushes it. PPB's wand stays the only thing that
+# senses touch there. Set these back to 1.0 to restore the stock reaction.
+
+UBEPS01.collisionMultipler 0.0
+UBEPS02.collisionMultipler 0.0
+UBEPS03.collisionMultipler 0.0
+UBEPS04.collisionMultipler 0.0
+UBEPS05.collisionMultipler 0.0
+UBEPS06.collisionMultipler 0.0
+UBEPS01.collisionMultiplerRot 0.0
+UBEPS02.collisionMultiplerRot 0.0
+UBEPS03.collisionMultiplerRot 0.0
+UBEPS04.collisionMultiplerRot 0.0
+UBEPS05.collisionMultiplerRot 0.0
+UBEPS06.collisionMultiplerRot 0.0

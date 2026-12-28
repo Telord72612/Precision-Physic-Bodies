@@ -7,6 +7,10 @@
 //  writes anywhere — pure diagnosis for the floating-NPC / heel-fix class
 //  of bugs (kGetUp, bAnimationDriven, charController support, body motion).
 // ============================================================================
+#include <string>
 namespace Probe {
     void DumpActorState(RE::Actor* actor);
+
+    std::string ScanControllerText(RE::Actor* actor);
+    std::string ScanActorText(RE::Actor* actor);
 }

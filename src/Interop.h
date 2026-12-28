@@ -1,3 +1,4 @@
+// Interop.h - HIGGS, VRIK, PLANCK and RaceMenu interfaces (declarations)
 #pragma once
 #include "VrikInterface.h"
 
@@ -32,10 +33,17 @@ namespace Interop {
     // re-reads its ini on a settings reload). whenTag only labels the one-time log line.
     void ApplyHiggsPokeFix(const char* whenTag);
 
+    void HiggsMinPhysFpsTick();
+    void HiggsMinPhysFpsOnLoad();
+
+    bool HiggsMinPhysRateInForce(double& a_out);
+
     // TRUE while either player hand HIGGS-holds this actor (a grabbed NPC limb reports the NPC
     // refr through GetGrabbedObject — HIGGS State::HeldBody covers held bodies). Two virtual
     // calls per hand — negligible at the 1 Hz PivFix cadence. false when HIGGS is absent.
     bool IsActorGrabbedByPlayer(RE::Actor* actor);
+
+    void HiggsGrabNodeTick();
 
     // ── SKEE (RaceMenu VR) body-morph interface (2026-07-14, Body-Scale) ─────────────────────
     // Acquired via the SAME idempotent SKSE messaging handshake as HIGGS (OBody-NG precedent);
@@ -52,5 +60,30 @@ namespace Interop {
     SKEE::IBodyMorphInterface* GetSkee();
     bool  SkeeHasMorphs(RE::Actor* actor);          // true once the actor's OBody/skin morphs are applied
     float GetRegionMorph(RE::Actor* actor, int region);   // region = BodyScale::Region 0..6
-    int   CollectUnmappedObodyMorphs(RE::Actor* actor, char* out, std::size_t outSz);  // 07-18b: names no table knows
+    int   CollectUnmappedObodyMorphs(RE::Actor* actor, char* out, std::size_t outSz);
+
+    std::uint64_t MorphSignature(RE::Actor* actor);
+}
+
+namespace PhysSteps {
+    void          Tick();
+
+    int           FrameMode();
+    int           Private(float a_dt);
+
+    void          NoteStep(float a_dt);
+    void          NotePrivate(int a_steps);
+    void          NoteLoad();
+    std::uint32_t EngineCap();
+
+    void          AfterTimer();
+
+    void          C3Installed(bool a_ok, const char* a_why);
+    struct Totals {
+        std::uint32_t frames = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0;
+        std::uint32_t c3Set3 = 0, c3Set2 = 0, c3Flips = 0, c3Match = 0, c3Frames = 0;
+        std::uint32_t priv2 = 0, priv3 = 0, privOther = 0, privNone = 0;
+        std::uint64_t c3Foreign = 0;
+    };
+    Totals        GetTotals();
 }

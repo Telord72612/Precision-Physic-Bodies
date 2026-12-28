@@ -1,5 +1,77 @@
 # Changelog
 
+## 3.0.0
+
+A rework of the whole mod. Everything is explained for players on the
+[Nexus page](https://www.nexusmods.com/skyrimspecialedition/mods/186100); this list is the short, technical version.
+
+### New
+
+- **New skeletons.** Every capsule was placed again by hand: about 180 on women, 130 on men. Argonians and Khajiit have
+  their own. New: Erin (both sexes), vanilla and RS children, werewolves. Races no longer have to be added by hand: every
+  race on a standard XP32 skeleton is covered.
+- **Havok body parts.** Breasts (soft or firm), butt, shaft, lips, eyes, openings and tails are real Havok bodies. They need
+  no CBPC and no SMP, and each one can be switched off.
+- **Private Collider World (PCW).** Each NPC near you gets a small Havok world on a worker thread, with her body, your hands
+  and everything within 5 m in it. Full, Lite or off. It tests itself at the main menu before it switches on.
+- **World Collider.** A simple stand-in body per NPC, fitted to the armour she wears, for physics hair and cloaks to rest on.
+- **Support for Havok Converter**, which turns SMP hair and cloaks into Havok bodies that live in the PCW.
+- **Wind, water, spells, shouts, breath and arrows** move tails, and Havok Converter's hair and cloaks.
+- **The player's shaft** is a physics body: grab it, hold it, move it.
+- **OCum, Squirt FX and OStrands** can be triggered by touch, outside of scenes.
+- **Self-test.** `PPB CHECK` at the start of the game, and the console command `ppbcheck`.
+- **`PPB_Settings.ini`.** One file for players, explained line by line. Changes work while you play.
+- **Child guard.** PPB finds NPCs who are children although the game does not say so, and keeps every adult feature away from
+  them. Add your own in `PPB_ChildGuard.ini`.
+
+### Changed
+
+- **Shape comes from the BodySlide files** and the sliders, not from the drawn mesh, so a dressed or sitting NPC fits too.
+- **Joints follow the drawn body:** collarbone, pelvis, waist and thigh tops.
+- **Heels:** the body now follows Heels Fix in furniture and on scaled NPCs. The "helicopter" bug is caught and corrected.
+- **Equip gesture:** 0.5 seconds instead of 1, and the body part next to the right one is accepted too.
+- **Push, shove, trip:** only NPCs in front of you react, and not one who has just been teleported to you.
+- Words: *shove* = she stumbles, *trip* = she falls.
+- **Children** on a PPB skeleton can be touched and pushed. Nothing else works on them.
+
+### Fixed
+
+- **Crash or freeze when undressing an NPC by hand** ([#2](https://github.com/Telord72612/Precision-Physic-Bodies/issues/2)).
+  The piece was taken off twice. It is now removed once, after your other hand has let go.
+- **`PPB.log` flooded by the get-up probe** ([#1](https://github.com/Telord72612/Precision-Physic-Bodies/issues/1)). The probe is
+  off by default now (`pushStepLiftProbe`).
+- A permanent freeze between SKSE VR's task list and RaceMenu's threads (`SkseVrTaskQueueFreezeFix.dll`, an install choice).
+- HIGGS's "dropped object" mark stayed on a living NPC and could cost her health (`bHiggsDropTagFix`).
+- NPCs who moonwalk after a fall because another mod froze them with `SetDontMove`.
+
+### Touch API: build 20106 -> 20112
+
+Nothing was removed or moved. A plugin built for 2.2.0 keeps working, but read "Coming from 2.2.0" in
+[docs/16_Public_Touch_API.md](docs/16_Public_Touch_API.md#12-what-changed-by-build).
+
+- **Six answers** describe a touch: who, where (two of them), with what, how long, special.
+- **New names.** Spots are named in plain words with the side first: `Left Forearm`, `Upper Lip`.
+- **New bytes** in the contact: area, child, side, choke, part, depth, shaft state, source part, gentle / firm.
+- **New methods** 16-33, among them `AreaName`, `IsAdultActor` and `IsChildActor`.
+- **New events:** `PPB_ChokeStart` / `End`, `PPB_EyeTouch`, `PPB_ShaftState`, `PPB_CumFire` / `CumHit` / `CumDone`, `PPB_Squirt`,
+  `PPB_Strokes`.
+- **New source:** the fluid (9), with `wand` 2 = no hand.
+- **New Papyrus functions,** from `GetContactArea` to `GetActorFromId`.
+- The guides are new. The old examples cut PPB's texts with `StringUtil.Split`, which drops empty fields. If you copied one, use
+  the `Field` function in [INTEGRATION.md](INTEGRATION.md).
+
+## 2.9.0 (Beta)
+
+A beta for testers, 1 November 2026: the first PCW, the first Havok breast, the captive moonwalk fix, werewolves and Erin.
+Notes: [release page](https://github.com/Telord72612/Precision-Physic-Bodies/releases/tag/V2.9.0-beta).
+
+## 2.2.1
+
+- The player's shaft collider is on by default.
+- Body capsules make no impact sound.
+- Hand colliders come back after loading a save made during a scene.
+- CBPC no longer shoves the player's shaft on a hand brush.
+
 ## 2.2.0
 
 The repository was last synced at 2.1.0. This entry covers 2.1.1 and everything built since.

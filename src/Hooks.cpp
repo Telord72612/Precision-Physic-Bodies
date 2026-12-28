@@ -1,13 +1,24 @@
+// Hooks.cpp - the engine call sites PPB chains on (all of them sit on top of PLANCK's hooks)
 #include "PCH.h"
 #include "Hooks.h"
 #include "PPBHook.h"
 #include "PushStep.h"
 #include "RagFrame.h"
+#include "HoldGuard.h"
 #include "Tuning.h"     // v7.1: the movement-params override values are knobs
 #include "DismemberGuard.h"
 #include "PivFix.h"     // PivGuard flag bracket (2026-07-29 v2)  // PlanckSetSetting — the loosen-scope restore (2026-07-29)
 #include "Diag.h"
 #include "HandBox.h"       // Diag::Armed / OnPhysicsStep — the physics-step timer sink
+#include "FrameLanes.h"
+#include "HavokMeter.h"
+#include "breast/PrivateWorld.h"
+#include "HopLog.h"
+#include "Interop.h"
+#include "PhysStepsRule.h"
+#include "RigWorld.h"
+#include "MtpProbe.h"
+#include "shlong/HavokShlong.h"
 
 #include <atomic>
 #include <string>
@@ -81,22 +92,18 @@ namespace Hooks {
     static bool InnerDriveChainHook(void* controller, float deltaTime, void* poseLocalSpace,
                                     const RE::hkQsTransform* worldFromModel, void* stressOut)
     {
-        // XP32 POSE-CONFORM (2026-07-10): overwrite the drive pose's per-bone TRANSLATIONS with the
-        // XP32-chain values parked by PoseConformPrepare in the outer hook (same thread-local per-drive
-        // pattern as the heel bias below; disarms on consume). Runs BEFORE we chain so downstream
-        // (PLANCK's rigid-body-T pass + the engine controller) consumes the conformed pose. Bone-level;
-        // the heel bias is root-level (worldFromModel) — independent, both apply. In-place mutation of
-        // poseLocalSpace is the proven pattern here (PLANCK's own inner hook mutates it the same way).
-        ArmIK::ApplyPoseConform(poseLocalSpace, worldFromModel);
+
+        const int pgHands = ArmIK::PassengerInnerBegin(controller);
+        if (pgHands < 2) ArmIK::ApplyPoseConform(poseLocalSpace, worldFromModel);
 
         // ReDrive v2: set the per-bone weights the outer hook parked, exactly where Havok's own
         // setBoneWeights doc prescribes ("before calling driveToPose ... then HK_NULL again").
         // arg0 is the hkaRagdollRigidBodyController (PLANCK's typedef for this same site).
         // Restore runs on EVERY return path below; Apply is a no-op when nothing is armed.
-        ArmIK::ReDriveInnerApply(controller);
+        if (pgHands < 2) ArmIK::ReDriveInnerApply(controller);
 
         bool ret = false;
-        const float dz = ArmIK::GetHeelDriveBias();          // set per-driver by ApplyHeelFix (0 = no bias)
+        const float dz = pgHands >= 1 ? 0.f : ArmIK::GetHeelDriveBias();
         if (dz != 0.f && worldFromModel && s_chainedInnerDrive) {
             alignas(16) RE::hkQsTransform biased = *worldFromModel;
             alignas(16) float t[4];
@@ -105,6 +112,7 @@ namespace Hooks {
             biased.translation.quad = _mm_load_ps(t);
             if (!s_innerDriveFirstBias.exchange(true, std::memory_order_relaxed))
                 logger::info("INNER-DRIVE first biased call: worldFromModel z {:.4f} -> {:.4f} (havok m)", t[2] - dz, t[2]);
+            ArmIK::HeelBiasUsed();
             ret = s_chainedInnerDrive(controller, deltaTime, poseLocalSpace, &biased, stressOut);
         } else {
             ret = s_chainedInnerDrive ? s_chainedInnerDrive(controller, deltaTime, poseLocalSpace, worldFromModel, stressOut)
@@ -130,6 +138,54 @@ namespace Hooks {
 
     static void MotionCheckChainHook(RE::Actor* actor)
     {
+
+        try {
+            ArmIK::UprightGuardTick(actor);
+        } catch (...) {
+            static std::atomic<bool> warnedUp{ false };
+            if (!warnedUp.exchange(true, std::memory_order_relaxed))
+                logger::error("ArmIK::UprightGuardTick threw; suppressing future throws.");
+        }
+
+        try {
+            ArmIK::FollowRagGuardTick(actor);
+        } catch (...) {
+            static std::atomic<bool> warnedFr{ false };
+            if (!warnedFr.exchange(true, std::memory_order_relaxed))
+                logger::error("ArmIK::FollowRagGuardTick threw; suppressing future throws.");
+        }
+
+        try {
+            HoldGuard::RagdollPinTick(actor);
+        } catch (...) {
+            static std::atomic<bool> warnedRp{ false };
+            if (!warnedRp.exchange(true, std::memory_order_relaxed))
+                logger::error("HoldGuard::RagdollPinTick threw; suppressing future throws.");
+        }
+
+        try {
+            HoldGuard::Tick(actor);
+        } catch (...) {
+            static std::atomic<bool> warnedHg{ false };
+            if (!warnedHg.exchange(true, std::memory_order_relaxed))
+                logger::error("HoldGuard::Tick threw; suppressing future throws.");
+        }
+
+        try {
+            ArmIK::PassengerMotionTick(actor);
+        } catch (...) {
+            static std::atomic<bool> warnedPg{ false };
+            if (!warnedPg.exchange(true, std::memory_order_relaxed))
+                logger::error("ArmIK::PassengerMotionTick threw; suppressing future throws.");
+        }
+
+        try {
+            PpbShlong::OCumStopTick(actor);
+        } catch (...) {
+            static std::atomic<bool> warnedOc{ false };
+            if (!warnedOc.exchange(true, std::memory_order_relaxed))
+                logger::error("PpbShlong::OCumStopTick threw; suppressing future throws.");
+        }
         bool handled = false;
         try {
             handled = PushStep::OnMotionDrivenCheck(actor);
@@ -138,6 +194,7 @@ namespace Hooks {
             if (!warned.exchange(true, std::memory_order_relaxed))
                 logger::error("PushStep::OnMotionDrivenCheck threw; suppressing future throws.");
         }
+
         if (!handled && s_chainedMotionCheck)
             s_chainedMotionCheck(actor);
     }
@@ -311,6 +368,7 @@ namespace Hooks {
                                   const void*           context,
                                   void*                 generatorOutput)
     {
+        FrameLanes::NoteSeat(FrameLanes::kSeatPreDrive);
         if (!s_preDriveFirstFire.exchange(true, std::memory_order_relaxed)) {
             const std::string mod = ResolveModuleName(
                 reinterpret_cast<std::uintptr_t>(s_chainedDriveToPose));
@@ -323,6 +381,7 @@ namespace Hooks {
                 ChainVerdict(mod));
         }
         s_preDriveFires.fetch_add(1, std::memory_order_relaxed);
+        HopLog::NoteDrive();
 
         // PPB per-actor pipeline: heel fix + CapFix/PivFix calibration + statue stomp, all BEFORE
         // the (chained) driveToPose consumes the pose. Runs for EVERY driven non-player actor —
@@ -339,6 +398,7 @@ namespace Hooks {
             // the moment the catch block ends — logging it afterwards would read freed memory.
             char what[192] = {};
             bool threw = false;
+            const std::int64_t ppbIn = FrameLanes::PpbStepBegin();
             try {
                 ArmIK::ApplyToPoseTrack(driver, deltaTime, generatorOutput);
             } catch (const std::exception& e) {
@@ -348,6 +408,7 @@ namespace Hooks {
                 threw = true;
                 std::snprintf(what, sizeof what, "%s", "non-standard exception");
             }
+            FrameLanes::PpbStepEnd(false, ppbIn, 0);
             if (threw) {
                 static std::atomic<std::uint32_t> s_spineThrows{ 0 };
                 const std::uint32_t n = s_spineThrows.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -363,10 +424,12 @@ namespace Hooks {
 
         if (s_chainedDriveToPose) {
             s_chainedDriveToPose(driver, deltaTime, context, generatorOutput);
-            // ReDrive leak guard: if PLANCK's DriveToPoseHook early-returned (dead actor, no
-            // g_activeRagdolls entry), the inner site never fired and the armed weights would
-            // survive into the NEXT actor's drive on this thread. Consume-or-disarm, always.
+
+            ArmIK::HeelDriveDone(deltaTime);
+
             ArmIK::ReDriveDisarm();
+
+            ArmIK::PassengerDriveDone();
             // PivGuard flag bracket: the pre-drive set PLANCK's pivot-collapse flag to 0 for a
             // PPB-skeleton actor; PLANCK consumed it inside the chained call. Restore the saved
             // global NOW so every other actor sees stock behaviour.
@@ -435,13 +498,64 @@ namespace Hooks {
 
     static void PostPhysicsDriverChainHook(RE::hkbRagdollDriver* driver, const void* context, void* inOut)
     {
-        if (s_chainedPostPhysics) s_chainedPostPhysics(driver, context, inOut);
+
+        float heelRetA  = 0.f;
+        bool  heelRetOn = false;
+        if (ArmIK::HeelRetLive()) {
+            try {
+                heelRetOn = ArmIK::HeelRetBefore(driver, inOut, heelRetA);
+            } catch (...) {
+                heelRetOn = false;
+            }
+        }
+
+        ArmIK::TurnMirrorVerdict tmVerdict{};
         try {
-            ArmIK::ApplyHeelPostFix(driver, inOut);
+            ArmIK::TurnMirrorPostBefore(driver, inOut, &tmVerdict);
+        } catch (...) {
+            tmVerdict.mask = 0;
+            static std::atomic<bool> warned4{ false };
+            if (!warned4.exchange(true, std::memory_order_relaxed))
+                logger::error("TurnMirrorPostBefore threw; contained (nothing is taken out this frame - the pose is as the chain leaves it).");
+        }
+        if (s_chainedPostPhysics) s_chainedPostPhysics(driver, context, inOut);
+
+        if (tmVerdict.mask) {
+            try {
+                ArmIK::TurnMirrorPostAfter(driver, inOut, tmVerdict);
+            } catch (...) {
+                static std::atomic<bool> warned5{ false };
+                if (!warned5.exchange(true, std::memory_order_relaxed))
+                    logger::error("TurnMirrorPostAfter threw; contained (that frame keeps the turn in her drawn pose once more - one frame).");
+            }
+        }
+        HopLog::NotePostPhysics();
+
+        if (ArmIK::SpineWatchPostWanted()) {
+            try {
+                ArmIK::SpineWatchPost(driver, inOut);
+            } catch (...) {
+                static std::atomic<bool> warned3{ false };
+                if (!warned3.exchange(true, std::memory_order_relaxed))
+                    logger::error("SpineWatchPost threw; contained (the watcher goes on, the pose is untouched).");
+            }
+        }
+
+        if (JitRec::On()) JitRec::PostOn(driver);
+        try {
+            ArmIK::ApplyHeelPostFix(driver, inOut, heelRetOn ? &heelRetA : nullptr);
         } catch (...) {
             static std::atomic<bool> warned{ false };
             if (!warned.exchange(true, std::memory_order_relaxed))
                 logger::error("ApplyHeelPostFix threw; suppressing future throws.");
+        }
+
+        try {
+            ArmIK::ApplyPoseSmoothPostFix(driver, inOut);
+        } catch (...) {
+            static std::atomic<bool> warned2{ false };
+            if (!warned2.exchange(true, std::memory_order_relaxed))
+                logger::error("ApplyPoseSmoothPostFix threw; suppressing future throws.");
         }
     }
 
@@ -506,35 +620,62 @@ namespace Hooks {
         check(0xB268DC, "hkbRagdollDriver::postPhysics?");
     }
 
-    // ── PHYSICS-STEP timing chain (0xDFB722) ─────────────────────────────────
-    // The 5-byte CALL to hkpWorld::stepDeltaTime(ahkpWorld*, float) inside bhkWorld::Update — the ONLY
-    // seam whose window contains the Havok step. HIGGS Write5Calls this exact site; PLANCK does not. A
-    // kDataLoaded write_call<5> reads the current rel32 (HIGGS's hook, sitting in a VirtualAlloc'd
-    // trampoline page) as `prev`, saves it, and lands on top; we time the chained call and forward its
-    // hkpStepResult. This measures `stepMs`, which is NOT the ship gate (that is the contact counter) —
-    // it is the frame-time confounder. The hkpStepResult return type is int32; forward it verbatim.
     using StepFn = std::int32_t(*)(void* ahkpWorld, float dt);
     static StepFn s_chainedStep = nullptr;
 
+    static std::int32_t StepChainHookBody(void* world, float dt);
+
     static std::int32_t StepChainHook(void* world, float dt)
+    {
+        MtpProbe::StepIn();
+        std::int32_t r;
+        if (!JitRec::On()) {
+            r = StepChainHookBody(world, dt);
+        } else {
+            JitRec::StepOn(world, dt, false);
+            r = StepChainHookBody(world, dt);
+            JitRec::StepOn(world, dt, true);
+        }
+        MtpProbe::StepOut();
+        return r;
+    }
+    static std::int32_t StepChainHookBody(void* world, float dt)
     {
         // Unconditional, ahead of the Diag gate: this is the ONLY place PPB can see the real
         // integration delta, and the hand-jitter diagnostic needs it even when Diag is disarmed.
         HandBox::NotePhysicsStepDt(dt);
         RagFrame::NoteStep();          // step counter for the RAGFRAME receipt
                                        // (relaxed atomic only — physics thread, T4)
-        if (!Diag::Armed() || !s_chainedStep)
+        HopLog::NoteStep(dt);
+        ::PhysSteps::NoteStep(dt);
+        RigWorld::SeatStepNote(world);
+
+        PpbBreast::PrivateWorld::NoteGameStep();
+
+        const bool lanes = FrameLanes::Installed();
+        const bool armed = Diag::Armed();
+
+        const bool meter = HavokMeter::On();
+        if (lanes) FrameLanes::NoteSeat(FrameLanes::kSeatStep);
+        if ((!armed && !lanes && !meter) || !s_chainedStep)
             return s_chainedStep ? s_chainedStep(world, dt) : 0;
 
         LARGE_INTEGER t0, t1;
         ::QueryPerformanceCounter(&t0);
         const std::int32_t r = s_chainedStep(world, dt);
         ::QueryPerformanceCounter(&t1);
+        if (meter) {
+
+            HavokMeter::NoteStep(t1.QuadPart - t0.QuadPart);
+            if (!armed && !lanes) return r;
+        }
         static const double kMsPerCount = [] {
             LARGE_INTEGER f; ::QueryPerformanceFrequency(&f);
             return 1000.0 / static_cast<double>(f.QuadPart);
         }();
-        Diag::OnPhysicsStep(static_cast<double>(t1.QuadPart - t0.QuadPart) * kMsPerCount);
+        const double stepMs = static_cast<double>(t1.QuadPart - t0.QuadPart) * kMsPerCount;
+        if (armed) Diag::OnPhysicsStep(stepMs);
+        if (lanes) FrameLanes::NoteStep(stepMs);
         return r;
     }
 
@@ -552,10 +693,140 @@ namespace Hooks {
         auto& tr = SKSE::GetTrampoline();
         const auto prev = tr.write_call<5>(site, reinterpret_cast<std::uintptr_t>(&StepChainHook));
         s_chainedStep = reinterpret_cast<StepFn>(prev);
+        HavokMeter::NoteStepHookInstalled();
         const std::string mod = ResolveModuleName(prev);
         logger::info("Installed PHYSICS-STEP chain hook at VR 0x{:X} (module+0x{:X}) — hkpWorld::stepDeltaTime. "
                      "Chained -> 0x{:X} [{}]. NOTE: HIGGS's hook lives in a VirtualAlloc'd trampoline page, so an "
                      "unnamed/odd module here is EXPECTED and is NOT a failure.", site, kVROffset, prev, mod);
+    }
+
+    using TimerFn = void (*)(void*, std::uintptr_t);
+    static TimerFn s_chainedTimer = nullptr;
+
+    static void TimerChainHook(void* a_timer, std::uintptr_t a_ms)
+    {
+        s_chainedTimer(a_timer, a_ms);
+        ::PhysSteps::AfterTimer();
+    }
+
+    void InstallTimerC3Hook()
+    {
+        constexpr std::uintptr_t kVROffset = PhysStepsRule::kRvaTimerCall;
+        const auto               base      = REL::Module::get().base();
+        const auto               site      = base + kVROffset;
+        const auto*              p         = reinterpret_cast<const std::uint8_t*>(site);
+        if (p[0] != 0xE8) {
+            const std::string why = fmt::format("0x5BBAB9 holds {:02X} {:02X} {:02X} {:02X} {:02X}, not a 5-byte CALL E8", p[0], p[1], p[2], p[3], p[4]);
+            ::PhysSteps::C3Installed(false, why.c_str());
+            logger::warn("PHYS STEPS C3: seat NOT INSTALLED - {} (a write_call there would corrupt the instruction) - physStepsThreeBelowFps has no effect "
+                         "on the game world: 2 steps at every frame rate (nov6c)", why);
+            return;
+        }
+        std::int32_t rel = 0;
+        std::memcpy(&rel, p + 1, sizeof rel);
+        const std::uintptr_t target = site + 5 + static_cast<std::intptr_t>(rel);
+        s_chainedTimer = reinterpret_cast<TimerFn>(target);
+        SKSE::AllocTrampoline(14);
+        auto&                tr   = SKSE::GetTrampoline();
+        const std::uintptr_t prev = tr.write_call<5>(site, reinterpret_cast<std::uintptr_t>(&TimerChainHook));
+        if (prev != target) s_chainedTimer = reinterpret_cast<TimerFn>(prev);
+        ::PhysSteps::C3Installed(true, nullptr);
+        const std::string mod  = ResolveModuleName(prev);
+        const bool        game = prev == base + PhysStepsRule::kRvaTimerFn;
+        logger::info("PHYS STEPS C3: seat INSTALLED at 0x5BBAB9 (module+0x{:X}; bytes E8 {:02X} {:02X} {:02X} {:02X} = CALL module+0x{:X}) - chained -> 0x{:X} [{}]: "
+                     "{}{} | physStepsThreeBelowFps {:g} now (a frame over 1 / it s of game time takes THREE steps; 0 = off = nov6c) | it writes the caps only "
+                     "while physSteps 2 holds the game world (every nov6c check passed: HIGGS absent / older than 1.10.4 / EnableHavokFix 0 / 0x5BBAEF not E9 / "
+                     "0xDFB3C0 patched = nothing written)",
+                     kVROffset, p[1], p[2], p[3], p[4], target - base, prev, mod,
+                     game ? "the game's own BSTimer::Update (module+0xC42520) - no other mod on this call before PPB"
+                          : "NOT the game's function: another mod chained this call before PPB (Community Shaders carries this RVA) - PPB chains on top, its call "
+                            "(and the game's under it) runs first, then PPB reads the frame time",
+                     prev != target ? fmt::format(" (!! the patch returned 0x{:X}, the bytes said 0x{:X}: the forward goes to what the patch returned)", prev, target)
+                                    : std::string(),
+                     ObjectHold::PhysStepsThreeBelowFps());
+    }
+
+    using SeatFn = void (*)(void*);
+    static SeatFn s_chainedSeat = nullptr;
+
+    static void SecondSeatChainHook(void* a_hitJobs)
+    {
+        s_chainedSeat(a_hitJobs);
+        RigWorld::SeatA();
+    }
+
+    static bool ReadableBytes(std::uintptr_t a_at, std::size_t a_n)
+    {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!::VirtualQuery(reinterpret_cast<const void*>(a_at), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+        constexpr DWORD kRead = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (!(mbi.Protect & kRead)) return false;
+        return a_at + a_n <= reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+
+    static std::string ChainedModuleOf(std::uintptr_t a_target, std::uintptr_t& a_hop)
+    {
+        a_hop = 0;
+        const std::string mod = ResolveModuleName(a_target);
+        if (mod != "<unknown-module>" || !ReadableBytes(a_target, 6)) return mod;
+        const auto* p = reinterpret_cast<const std::uint8_t*>(a_target);
+        std::int32_t rel = 0;
+        if (p[0] == 0xFF && p[1] == 0x25) {
+            std::memcpy(&rel, p + 2, sizeof rel);
+            const std::uintptr_t slot = a_target + 6 + static_cast<std::intptr_t>(rel);
+            if (ReadableBytes(slot, 8)) std::memcpy(&a_hop, reinterpret_cast<const void*>(slot), sizeof a_hop);
+        } else if (p[0] == 0xE9) {
+            std::memcpy(&rel, p + 1, sizeof rel);
+            a_hop = a_target + 5 + static_cast<std::intptr_t>(rel);
+        }
+        return a_hop ? ResolveModuleName(a_hop) : mod;
+    }
+
+    void InstallSecondSeatHook()
+    {
+        constexpr std::uintptr_t kVROffset = 0x6497E4;
+        constexpr std::uintptr_t kGameFn   = 0x75AC20;
+        const auto               base      = REL::Module::get().base();
+        const auto               site      = base + kVROffset;
+        const auto*              p         = reinterpret_cast<const std::uint8_t*>(site);
+        if (p[0] != 0xE8) {
+            const std::string why = fmt::format("0x6497E4 holds {:02X} {:02X} {:02X} {:02X} {:02X}, not a 5-byte CALL E8 - NOT installed (a write_call there would "
+                                                "corrupt the instruction)", p[0], p[1], p[2], p[3], p[4]);
+            RigWorld::SeatInstalled(false, why);
+            logger::error("SECOND SEAT: NOT INSTALLED - {} | PPB.ini [Diagnostics] bSecondSeat=1 asked for it; every seat key (pcwSeatLog / pcwSeatSpinUs / "
+                          "pcwSeatRoom) reads REFUSED and every frame runs today's path", why);
+            return;
+        }
+        std::int32_t rel = 0;
+        std::memcpy(&rel, p + 1, sizeof rel);
+        const std::uintptr_t target = site + 5 + static_cast<std::intptr_t>(rel);
+        s_chainedSeat = reinterpret_cast<SeatFn>(target);
+        SKSE::AllocTrampoline(14);
+        auto&                tr   = SKSE::GetTrampoline();
+        const std::uintptr_t prev = tr.write_call<5>(site, reinterpret_cast<std::uintptr_t>(&SecondSeatChainHook));
+        if (prev != target) s_chainedSeat = reinterpret_cast<SeatFn>(prev);
+        std::uintptr_t    hop    = 0;
+        const std::string mod    = ChainedModuleOf(prev, hop);
+        const bool        game   = prev == base + kGameFn;
+        const bool        planck = IsPlanckModule(mod);
+        const bool        pLoad  = ::GetModuleHandleA("activeragdoll.dll") != nullptr;
+        const std::string verdict =
+            game ? fmt::format("the game's own ProcessHavokHitJobs (module+0x75AC20): no other mod on this call before PPB (activeragdoll.dll {})",
+                               pLoad ? "IS loaded but did not chain it" : "not loaded")
+            : planck ? std::string("PLANCK (activeragdoll.dll) CONFIRMED downstream - the order each frame: the game's hit jobs, PLANCK's per-frame tick, THEN "
+                                   "PPB's seat")
+                     : fmt::format("NOT the game's function and not activeragdoll.dll - another mod chained this call before PPB (activeragdoll.dll {}); PPB chains "
+                                   "on top: what was there runs first, then PPB's seat",
+                                   pLoad ? "IS loaded" : "not loaded");
+        const std::string text = fmt::format("chained -> 0x{:X}{} [{}]: {}", prev, hop ? fmt::format(" (a jump thunk -> 0x{:X})", hop) : std::string(), mod, verdict);
+        RigWorld::SeatInstalled(true, text);
+        logger::info("SECOND SEAT: INSTALLED at 0x{:X} (module+0x{:X}; bytes E8 {:02X} {:02X} {:02X} {:02X} = CALL module+0x{:X}) - {}{} | PPB.ini [Diagnostics] "
+                     "bSecondSeat=1 (read once, here); the seat works only while pcwSeatLog / pcwSeatSpinUs / pcwSeatRoom is above 0 (compiled 0: one relaxed load "
+                     "per frame) | at the seat: reads of the game and PPB's own numbers only - no node, game-world or private-world write",
+                     site, kVROffset, p[1], p[2], p[3], p[4], target - base, text,
+                     prev != target ? fmt::format(" (!! the patch returned 0x{:X}, the bytes said 0x{:X}: the forward goes to what the patch returned)", prev, target)
+                                    : std::string());
     }
 
 }  // namespace Hooks

@@ -1,3 +1,4 @@
+// Diag.cpp - diagnostics
 #include "PCH.h"
 #include "Diag.h"
 #include "Tuning.h"       // ObjectHold::LodSpikeEnabled
@@ -5,6 +6,8 @@
 #include "PPBHook.h"      // ArmIK::GetPoseConformStats / ResetPoseConformStats — the conform cost line
 #include "HiggsInterface.h"
 #include "HandBox.h"       // HandBox::BoxPartLive — the finger boxes' live sub-layer part (one relaxed integer load; collision-thread safe)
+#include "HopLog.h"
+#include "CapsuleDescriptor.h"
 
 #include "RE/H/hkpWorld.h"
 #include "RE/H/hkpContactListener.h"
@@ -124,6 +127,7 @@ namespace {
     //  ARM STATE
     // ========================================================================
     std::atomic<bool> g_armed{ false };
+    std::atomic<bool> g_benchOwns{ false };
 
     // ========================================================================
     //  1) PHYSICS-STEP TIMER
@@ -139,9 +143,15 @@ namespace {
     std::atomic<std::uint64_t> g_stepsPerFrame[6];   // 0,1,2,3,4,5+
     bool g_frameCbRegistered = false;
 
-    // ========================================================================
-    //  2) CONTACT COUNTER — fixed-table, lock-free, read-only
-    // ========================================================================
+    std::atomic<std::uint64_t> g_benchMaxMicros{ 0 };
+    struct BenchBase {
+        std::uint64_t steps{ 0 }, sumMicros{ 0 }, frames{ 0 }, spf[6]{}, hist[kStepBuckets + 1]{};
+        std::uint64_t contactPoints{ 0 }, newPoints{ 0 }, added{ 0 }, removed{ 0 }, dropped{ 0 };
+    };
+    BenchBase g_benchBase;
+
+    constexpr std::uint32_t kChildKeyMax   = 48;
+    constexpr int           kChildBitWords = static_cast<int>((kChildKeyMax * kChildKeyMax + 63) / 64);
     struct PairSlot {
         std::atomic<std::uint64_t> key{ 0 };        // 0 = free
         const void*   bodyA{ nullptr };
@@ -154,7 +164,7 @@ namespace {
         std::atomic<std::int32_t>  maxLive{ 0 };    // session max instantaneous points (UB or exact)
         std::atomic<std::int32_t>  maxChildPairs{ 0 };
         std::atomic<bool>          maxFromExact{ false };
-        std::atomic<std::uint64_t> childBits[9];    // 24*24 = 576 bits
+        std::atomic<std::uint64_t> childBits[kChildBitWords];
     };
     constexpr int kNumSlots = 1024;
     constexpr int kProbe    = 8;
@@ -210,13 +220,17 @@ namespace {
     inline void SetChildBit(PairSlot& s, std::uint32_t ci, std::uint32_t cj) {
         std::uint32_t a = (ci == 0xFFFFFFFFu) ? 0u : ci;
         std::uint32_t b = (cj == 0xFFFFFFFFu) ? 0u : cj;
-        if (a >= 24 || b >= 24) { g_childKeyOverflow.fetch_add(1, std::memory_order_relaxed); if (a >= 24) a = 23; if (b >= 24) b = 23; }
-        const std::uint32_t bit  = a * 24u + b;         // 0..575
+        if (a >= kChildKeyMax || b >= kChildKeyMax) {
+            g_childKeyOverflow.fetch_add(1, std::memory_order_relaxed);
+            if (a >= kChildKeyMax) a = kChildKeyMax - 1;
+            if (b >= kChildKeyMax) b = kChildKeyMax - 1;
+        }
+        const std::uint32_t bit  = a * kChildKeyMax + b;
         const std::uint64_t mask = 1ull << (bit & 63u);
         const std::uint64_t old  = s.childBits[bit >> 6].fetch_or(mask, std::memory_order_relaxed);
         if (!(old & mask)) {
             std::int32_t cnt = 0;
-            for (int w = 0; w < 9; ++w) cnt += (std::int32_t)std::popcount(s.childBits[w].load(std::memory_order_relaxed));
+            for (int w = 0; w < kChildBitWords; ++w) cnt += (std::int32_t)std::popcount(s.childBits[w].load(std::memory_order_relaxed));
             std::int32_t prev = s.maxChildPairs.load(std::memory_order_relaxed);
             while (cnt > prev && !s.maxChildPairs.compare_exchange_weak(prev, cnt, std::memory_order_relaxed)) {}
         }
@@ -283,6 +297,7 @@ namespace {
         std::atomic<std::uint32_t>  child{ 0 };
         std::atomic<std::uint32_t>  part{ 0 };
         std::atomic<std::uint32_t>  src{ 0 };
+        std::atomic<std::uint32_t>  away{ 0 };
         std::atomic<std::uint32_t>  stamp{ 0 };   // publish counter; 0 = empty
     };
     constexpr int kHandHits = Diag::kHandContactRing;
@@ -299,7 +314,7 @@ namespace {
     std::atomic<std::uint32_t> g_handStamps{ 0 };
 
     inline void NoteHandContact(std::uintptr_t npc, std::uintptr_t player, std::uint32_t child,
-                                std::uint32_t part, std::uint32_t src)
+                                std::uint32_t part, std::uint32_t src, std::uint32_t away)
     {
         const std::uintptr_t key = npc ^ (player << 1) ^ (player >> 3);
         // dedupe: the same pair, still unconsumed by the main thread -> nothing new to say
@@ -314,6 +329,7 @@ namespace {
         h.child.store(child, std::memory_order_relaxed);
         h.part.store(part, std::memory_order_relaxed);
         h.src.store(src, std::memory_order_relaxed);
+        h.away.store(away, std::memory_order_relaxed);
         h.stamp.store(i + 1, std::memory_order_release);
         g_handLastKey.store(key, std::memory_order_relaxed);
         g_handLastIdx.store(i + 1, std::memory_order_relaxed);
@@ -340,6 +356,32 @@ namespace {
         // is not on the driven roster is dropped by name at the resolve, with a receipt.
         const std::uint32_t l = f & 0x7Fu;
         return l == 8u || l == 32u || l == 33u;                      // BIPED / DEADBIP / BIPED_NO_CC
+    }
+
+    struct NpcPairHit {
+        std::atomic<std::uintptr_t> a{ 0 }, b{ 0 };
+        std::atomic<std::uint32_t>  fa{ 0 }, fb{ 0 };
+        std::atomic<std::uint32_t>  kind{ 0 };
+        std::atomic<std::uint32_t>  stamp{ 0 };        // publish counter; 0 = empty
+    };
+    constexpr int               kNpcPairHits = Diag::kNpcPairRing;
+    NpcPairHit                  g_npcPairHits[kNpcPairHits];
+    std::atomic<std::uint32_t>  g_npcPairWrite{ 0 };
+
+    inline void NoteNpcPair(const void* a_a, const void* a_b, std::uint32_t a_fa, std::uint32_t a_fb, std::uint32_t a_kind)
+    {
+        if (!a_a || !a_b || !FilterIsNpcRagdoll(a_fa) || !FilterIsNpcRagdoll(a_fb)) return;
+        const std::uint32_t ga = FilterGroup(a_fa), gb = FilterGroup(a_fb);
+        if (ga == gb) return;
+        const bool          sw = gb < ga;
+        const std::uint32_t i  = g_npcPairWrite.fetch_add(1, std::memory_order_relaxed);
+        NpcPairHit&         h  = g_npcPairHits[i % kNpcPairHits];
+        h.a.store(reinterpret_cast<std::uintptr_t>(sw ? a_b : a_a), std::memory_order_relaxed);
+        h.b.store(reinterpret_cast<std::uintptr_t>(sw ? a_a : a_b), std::memory_order_relaxed);
+        h.fa.store(sw ? a_fb : a_fa, std::memory_order_relaxed);
+        h.fb.store(sw ? a_fa : a_fb, std::memory_order_relaxed);
+        h.kind.store(a_kind, std::memory_order_relaxed);
+        h.stamp.store(i + 1, std::memory_order_release);
     }
 
     struct PpbContactCounter : RE::hkpContactListener {
@@ -433,10 +475,14 @@ namespace {
                         const std::uint32_t  src  = (part != 3u && part != 5u) ? 2u   // not HIGGS's parts = one of our boxes
                                                   : ((pp == w0h || pp == w1h) ? 1u : 0u);
                         auto* nkeys = e.GetShapeKeys(1 - pIdx);
-                        NoteHandContact(np, pp, nkeys ? nkeys[0] : 0xFFFFFFFFu, part, src);
+
+                        NoteHandContact(np, pp, nkeys ? nkeys[0] : 0xFFFFFFFFu, part, src, HandBox::AwayMaskLive());
                     }
                 }
             }
+
+            if (HopLog::g_count.load(std::memory_order_relaxed) && e.bodies[0] && e.bodies[1])
+                NoteNpcPair(e.bodies[0], e.bodies[1], FilterOf(e.bodies[0]), FilterOf(e.bodies[1]), 0u);
 
             if (!g_armed.load(std::memory_order_relaxed)) return;
             RecordThread();
@@ -477,6 +523,9 @@ namespace {
         }
 
         void CollisionAddedCallback(const RE::hkpCollisionEvent& e) override {
+
+            if (HopLog::g_count.load(std::memory_order_relaxed) && e.bodies[0] && e.bodies[1])
+                NoteNpcPair(e.bodies[0], e.bodies[1], FilterOf(e.bodies[0]), FilterOf(e.bodies[1]), 1u);
             if (!g_armed.load(std::memory_order_relaxed)) return;
             g_collisionsAdded.fetch_add(1, std::memory_order_relaxed);
             const void* a = e.bodies[0]; const void* b = e.bodies[1];
@@ -489,10 +538,13 @@ namespace {
             // new manifold instance -> reset the live counters (keep the session maxes)
             s->newPoints.store(0, std::memory_order_relaxed);
             s->walk.store(0, std::memory_order_relaxed);
-            for (int w = 0; w < 9; ++w) s->childBits[w].store(0, std::memory_order_relaxed);
+            for (int w = 0; w < kChildBitWords; ++w) s->childBits[w].store(0, std::memory_order_relaxed);
         }
 
         void CollisionRemovedCallback(const RE::hkpCollisionEvent& e) override {
+
+            if (HopLog::g_count.load(std::memory_order_relaxed) && e.bodies[0] && e.bodies[1])
+                NoteNpcPair(e.bodies[0], e.bodies[1], FilterOf(e.bodies[0]), FilterOf(e.bodies[1]), 2u);
             if (!g_armed.load(std::memory_order_relaxed)) return;
             g_collisionsRemoved.fetch_add(1, std::memory_order_relaxed);
             const void* a = e.bodies[0]; const void* b = e.bodies[1];
@@ -501,7 +553,7 @@ namespace {
             PairSlot* s = FindSlot(a, b, 0, 0);
             if (!s) return;
             s->newPoints.store(0, std::memory_order_relaxed);
-            for (int w = 0; w < 9; ++w) s->childBits[w].store(0, std::memory_order_relaxed);
+            for (int w = 0; w < kChildBitWords; ++w) s->childBits[w].store(0, std::memory_order_relaxed);
         }
     };
     PpbContactCounter g_ctc;
@@ -591,9 +643,22 @@ namespace {
         }
     }
 
-    // ========================================================================
-    //  4) RUNTIME CAPSULE CENSUS
-    // ========================================================================
+    const CapsuleDescriptor::FamilyDesc* DiagFamilyOf(RE::Actor* actor)
+    {
+        bool unk = false;
+        const CapsuleDescriptor::FamilyDesc* fd = CapsuleDescriptor::NewFamilyOf(actor, &unk);
+        return (fd || unk) ? fd : CapsuleDescriptor::PeekLegacyFamilyOf(actor);
+    }
+
+    void ChildRoleText(const CapsuleDescriptor::FamilyDesc* fd, int slot, bool left, int child, char* out, std::size_t cap)
+    {
+        out[0] = '\0';
+        const CapsuleDescriptor::ChildDesc* cd = fd ? CapsuleDescriptor::ChildIn(fd, slot, left, child) : nullptr;
+        if (!cd) return;
+        const char* role = cd->role == CapsuleDescriptor::Role::None ? "-" : CapsuleDescriptor::RoleName(cd->role);
+        std::snprintf(out, cap, " [%s %s '%s']", fd->key, role ? role : "?", cd->name ? cd->name : "");
+    }
+
     void DumpCensus(RE::Actor* actor) {
         if (!actor) { logger::info("Diag CENSUS: no actor selected — census skipped"); return; }
         const std::uint32_t id = actor->GetFormID();
@@ -602,7 +667,10 @@ namespace {
         logger::info("================ Diag CENSUS {:08X} \"{}\" ================", id, nm);
 
         int bodies = 0, lists = 0, singleCaps = 0, listChildCaps = 0, totalCaps = 0;
-        for (const char* node : kNode18) {
+        const CapsuleDescriptor::FamilyDesc* fam = DiagFamilyOf(actor);
+        static constexpr int kSlotOf18[18] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 8, 9, 10 };
+        for (int k18 = 0; k18 < 18; ++k18) {
+            const char* node = kNode18[k18];
             BodyRes r = ResolveBody(actor, node);
             if (!r.rb || !r.shape) { logger::info("Diag CENSUS {:08X} '{}': no rigid body/shape", id, node); continue; }
             ++bodies;
@@ -625,7 +693,9 @@ namespace {
                              FilterPart(filt), PartName(FilterPart(filt)), FilterGroup(filt), FilterLayer(filt),
                              FilterNoColl(filt) ? " NOCOLL" : "", mt, cpcd, nsk,
                              bvd.numChildShapeAabbs, bvd.capacityChildShapeAabbs);
-                for (std::int32_t i = 0; i < n && i < 32; ++i) {
+                for (std::int32_t i = 0; i < n && i < static_cast<std::int32_t>(kChildKeyMax); ++i) {
+                    char roleTxt[96];
+                    ChildRoleText(fam, kSlotOf18[k18], k18 >= 12, i, roleTxt, sizeof roleTxt);
                     const RE::hkpShape* ch = list->childInfo[i].shape;
                     const std::uint32_t cfi = list->childInfo[i].collisionFilterInfo.filter;
                     if (ch && ch->type == RE::hkpShapeType::kCapsule) {
@@ -635,11 +705,11 @@ namespace {
                         _mm_store_ps(vb, cap->vertexB.quad);
                         ++listChildCaps; ++totalCaps;
                         logger::info("Diag CENSUS {:08X}   '{}' child {}: CAPSULE A=[{:.2f} {:.2f} {:.2f}] "
-                                     "B=[{:.2f} {:.2f} {:.2f}] r={:.2f}u childFilter=0x{:08X}",
+                                     "B=[{:.2f} {:.2f} {:.2f}] r={:.2f}u childFilter=0x{:08X}{}",
                                      id, node, i,
                                      va[0]*kHavokToSkyrim, va[1]*kHavokToSkyrim, va[2]*kHavokToSkyrim,
                                      vb[0]*kHavokToSkyrim, vb[1]*kHavokToSkyrim, vb[2]*kHavokToSkyrim,
-                                     cap->radius*kHavokToSkyrim, cfi);
+                                     cap->radius*kHavokToSkyrim, cfi, roleTxt);
                     } else {
                         logger::info("Diag CENSUS {:08X}   '{}' child {}: type {} (not a capsule) childFilter=0x{:08X}",
                                      id, node, i, ch ? (int)ch->type : -1, cfi);
@@ -663,9 +733,18 @@ namespace {
                              "cpCallbackDelay={} numShapeKeys={}", id, node, stype, filt, mt, cpcd, nsk);
             }
         }
+
+        int famLists = 0, famSingle = 0, famChildren = 0;
+        for (int s = 0; fam && s < 12; ++s)
+            for (int side = 0; side < 2; ++side) {
+                const CapsuleDescriptor::SlotDesc& d = side ? fam->slotsL[s] : fam->slots[s];
+                if (d.shape == CapsuleDescriptor::SlotShape::List) { ++famLists; famChildren += d.count; }
+                else if (d.shape == CapsuleDescriptor::SlotShape::Capsule) ++famSingle;
+            }
         logger::info("Diag CENSUS {:08X} TOTALS: {} ragdoll bodies, {} lists, {} single capsules, {} list-child capsules, "
-                     "{} total capsules on bodies. (Static NIF says 18 bodies / 11 lists / 7 single / 37 children.)",
-                     id, bodies, lists, singleCaps, listChildCaps, totalCaps);
+                     "{} total capsules on bodies. (Her capsule family {}: {} lists / {} single / {} list children.)",
+                     id, bodies, lists, singleCaps, listChildCaps, totalCaps,
+                     fam ? fam->key : "<none resolved>", famLists, famSingle, famChildren);
         logger::info("Diag CENSUS {:08X} NOTE: the cpCallbackDelay above settles R1 — if it is 65535 the contact "
                      "callback fires only on NEW points, so maxPointsInOnePair is an UPPER BOUND (safe direction). "
                      "Run `perf` on a SECOND NPC and compare list pointers to check per-actor shape ownership.", id);
@@ -761,7 +840,8 @@ namespace {
                      col->boundingVolumeData.numChildShapeAabbs, col->boundingVolumeData.capacityChildShapeAabbs);
 
         int changed = 0;
-        for (std::int32_t i = 0; i < n && i < 256; ++i) {
+
+        for (std::int32_t i = 0; i < n && i < 32; ++i) {
             const bool wantDisabled = ((mask >> i) & 1u) != 0;    // mask = desired DISABLED set; 0 -> re-enable all
             if (wantDisabled) { if (DisableChildInline(list, (std::uint32_t)i)) ++changed; }
             else              { if (EnableChildInline(list, col, (std::uint32_t)i)) ++changed; }
@@ -778,6 +858,15 @@ namespace {
                      "event on this body should now carry a disabled shapeKey.",
                      formId, slot, kSlotName[slot], mask, list->GetNumChildShapes(), list->numDisabledChildren,
                      list->enabledChildren[0], changed);
+
+        if (const CapsuleDescriptor::FamilyDesc* fam = DiagFamilyOf(actor)) {
+            for (std::int32_t i = 0; i < n && i < 32; ++i) {
+                if (!((mask >> i) & 1u)) continue;
+                char roleTxt[96];
+                ChildRoleText(fam, slot, false, i, roleTxt, sizeof roleTxt);
+                logger::info("capdis APPLY {:08X} slot {} child {} disabled{}", formId, slot, i, roleTxt);
+            }
+        }
     }
 
     // ========================================================================
@@ -789,7 +878,7 @@ namespace {
             s.bodyA = nullptr; s.bodyB = nullptr; s.filterA = 0; s.filterB = 0;
             s.newPoints.store(0); s.exact.store(0); s.walk.store(0);
             s.maxLive.store(0); s.maxChildPairs.store(0); s.maxFromExact.store(false);
-            for (int w = 0; w < 9; ++w) s.childBits[w].store(0);
+            for (int w = 0; w < kChildBitWords; ++w) s.childBits[w].store(0);
         }
         g_contactPointEvents = 0; g_newPointEvents = 0; g_fullManifoldWalks = 0;
         g_collisionsAdded = 0; g_collisionsRemoved = 0; g_droppedEvents = 0; g_childKeyOverflow = 0;
@@ -1015,10 +1104,39 @@ namespace Diag {
             out[n].child      = h.child.load(std::memory_order_relaxed);
             out[n].part       = (int)h.part.load(std::memory_order_relaxed);
             out[n].src        = (int)h.src.load(std::memory_order_relaxed);
+            out[n].awayMask   = h.away.load(std::memory_order_relaxed);
             ++n;
         }
         s_read = w;
         g_handReadPub.store(w, std::memory_order_release);   // the collision thread may stamp the pair again
+        return n;
+    }
+
+    int DrainNpcPairs(NpcPairEvent* out, int max, std::uint32_t& a_lost)
+    {
+        static std::uint32_t s_read = 0;
+        a_lost = 0;
+        const std::uint32_t w = g_npcPairWrite.load(std::memory_order_acquire);
+        if (w == s_read) return 0;
+        if (w - s_read > (std::uint32_t)kNpcPairHits) {
+            a_lost += w - s_read - (std::uint32_t)kNpcPairHits;
+            s_read = w - (std::uint32_t)kNpcPairHits;
+        }
+        int n = 0;
+        for (std::uint32_t i = s_read; i != w; ++i) {
+            const NpcPairHit& h = g_npcPairHits[i % kNpcPairHits];
+            if (n >= max || h.stamp.load(std::memory_order_acquire) != i + 1) { ++a_lost; continue; }
+            NpcPairEvent& e = out[n];
+            e.bodyA = reinterpret_cast<void*>(h.a.load(std::memory_order_relaxed));
+            e.bodyB = reinterpret_cast<void*>(h.b.load(std::memory_order_relaxed));
+            e.fa    = h.fa.load(std::memory_order_relaxed);
+            e.fb    = h.fb.load(std::memory_order_relaxed);
+            e.kind  = (int)h.kind.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (h.stamp.load(std::memory_order_relaxed) != i + 1) { ++a_lost; continue; }
+            ++n;
+        }
+        s_read = w;
         return n;
     }
 
@@ -1030,7 +1148,6 @@ namespace Diag {
         stamps  = g_handStamps.load(std::memory_order_relaxed);
     }
 
-
     bool Armed() { return g_armed.load(std::memory_order_relaxed); }
 
     void OnPhysicsStep(double stepMs) {
@@ -1041,6 +1158,8 @@ namespace Diag {
         g_stepSumMicros.fetch_add(micros, std::memory_order_relaxed);
         std::uint64_t prev = g_stepMaxMicros.load(std::memory_order_relaxed);
         while (micros > prev && !g_stepMaxMicros.compare_exchange_weak(prev, micros, std::memory_order_relaxed)) {}
+        std::uint64_t bprev = g_benchMaxMicros.load(std::memory_order_relaxed);
+        while (micros > bprev && !g_benchMaxMicros.compare_exchange_weak(bprev, micros, std::memory_order_relaxed)) {}
         int b = (int)(stepMs / kStepBucketMs);
         if (b < 0) b = 0; if (b > kStepBuckets) b = kStepBuckets;
         g_stepHist[b].fetch_add(1, std::memory_order_relaxed);
@@ -1066,6 +1185,71 @@ namespace Diag {
         logger::info("Diag: frame boundary wired to HIGGS AddPostVrikPostHiggsCallback (steps/frame live).");
     }
 
+    bool BenchOwns() { return g_benchOwns.load(std::memory_order_relaxed); }
+
+    bool BenchArm() {
+        if (g_benchOwns.load(std::memory_order_relaxed)) return true;
+        if (g_armed.load(std::memory_order_relaxed)) return false;
+        ResetCounters();
+        RegisterFrameCallback();          // retry: HIGGS may have arrived after kDataLoaded
+        g_benchMaxMicros.store(0, std::memory_order_relaxed);
+        g_benchOwns.store(true, std::memory_order_relaxed);
+        g_armed.store(true, std::memory_order_relaxed);
+        logger::info("========== PPB hsbperf: the step timer + contact counters are ARMED by the Havok breast bench ==========");
+        return true;
+    }
+
+    void BenchDisarm() {
+        if (!g_benchOwns.exchange(false, std::memory_order_relaxed)) return;
+        g_armed.store(false, std::memory_order_relaxed);
+        logger::info("========== PPB hsbperf: the step timer + contact counters are DISARMED ==========");
+    }
+
+    void BenchWindowStart() {
+        auto& b = g_benchBase;
+        b.steps     = g_stepCount.load(std::memory_order_relaxed);
+        b.sumMicros = g_stepSumMicros.load(std::memory_order_relaxed);
+        b.frames    = g_frameCount.load(std::memory_order_relaxed);
+        for (int i = 0; i < 6; ++i) b.spf[i] = g_stepsPerFrame[i].load(std::memory_order_relaxed);
+        for (int i = 0; i <= kStepBuckets; ++i) b.hist[i] = g_stepHist[i].load(std::memory_order_relaxed);
+        b.contactPoints = g_contactPointEvents.load(std::memory_order_relaxed);
+        b.newPoints     = g_newPointEvents.load(std::memory_order_relaxed);
+        b.added         = g_collisionsAdded.load(std::memory_order_relaxed);
+        b.removed       = g_collisionsRemoved.load(std::memory_order_relaxed);
+        b.dropped       = g_droppedEvents.load(std::memory_order_relaxed);
+        g_benchMaxMicros.store(0, std::memory_order_relaxed);
+    }
+
+    void BenchWindowRead(BenchNumbers& o) {
+        const auto& b = g_benchBase;
+        o = BenchNumbers{};
+        o.steps  = g_stepCount.load(std::memory_order_relaxed) - b.steps;
+        o.frames = g_frameCount.load(std::memory_order_relaxed) - b.frames;
+        for (int i = 0; i < 6; ++i) o.spf[i] = g_stepsPerFrame[i].load(std::memory_order_relaxed) - b.spf[i];
+        const std::uint64_t sum = g_stepSumMicros.load(std::memory_order_relaxed) - b.sumMicros;
+        o.meanMs = o.steps ? (double)sum / (double)o.steps / 1000.0 : 0.0;
+        o.maxMs  = (double)g_benchMaxMicros.load(std::memory_order_relaxed) / 1000.0;
+        static std::uint64_t h[kStepBuckets + 1];   // main thread only
+        std::uint64_t n = 0;
+        for (int i = 0; i <= kStepBuckets; ++i) { h[i] = g_stepHist[i].load(std::memory_order_relaxed) - b.hist[i]; n += h[i]; }
+        auto pct = [&](double p) -> double {
+            if (!n) return 0.0;
+            const std::uint64_t target = (std::uint64_t)((double)n * p);
+            std::uint64_t acc = 0;
+            for (int i = 0; i <= kStepBuckets; ++i) {
+                acc += h[i];
+                if (acc >= target) return (i >= kStepBuckets) ? (kStepBuckets * kStepBucketMs) : ((i + 1) * kStepBucketMs);
+            }
+            return o.maxMs;
+        };
+        o.p50 = pct(0.50); o.p95 = pct(0.95); o.p99 = pct(0.99);
+        o.contactPoints = g_contactPointEvents.load(std::memory_order_relaxed) - b.contactPoints;
+        o.newPoints     = g_newPointEvents.load(std::memory_order_relaxed) - b.newPoints;
+        o.added         = g_collisionsAdded.load(std::memory_order_relaxed) - b.added;
+        o.removed       = g_collisionsRemoved.load(std::memory_order_relaxed) - b.removed;
+        o.dropped       = g_droppedEvents.load(std::memory_order_relaxed) - b.dropped;
+    }
+
     void OnPreDrive(RE::Actor* actor) {
         // The listener must be live for the perf counters, for contact decimation, AND (2026-08-01)
         // for ENGINE-TRUTH WEAPON CONTACTS — which are a gameplay feature, not a diagnostic, so
@@ -1078,6 +1262,10 @@ namespace Diag {
     }
 
     void TogglePerf(RE::Actor* selected, char* out, std::size_t outSz) {
+        if (g_benchOwns.load(std::memory_order_relaxed)) {
+            std::snprintf(out, outSz, "PPB perf: the Havok breast bench (hsbperf) owns the step timer right now - wait for it to finish, or type 'hsbperf' to stop it.");
+            return;
+        }
         if (!g_armed.load(std::memory_order_relaxed)) {
             ResetCounters();
             RegisterFrameCallback();                       // retry: HIGGS may have arrived after kDataLoaded
@@ -1102,7 +1290,7 @@ namespace Diag {
 
     void CapDisRequest(RE::Actor* actor, int slot, std::uint32_t mask, char* out, std::size_t outSz) {
         if (!actor) { std::snprintf(out, outSz, "capdis: click an NPC in the console first, then: capdis <slot> <mask>"); return; }
-        if (slot < 0 || slot > 11) { std::snprintf(out, outSz, "capdis: slot must be 0..11 (8 = R Thigh, the deployed 6-child list)"); return; }
+        if (slot < 0 || slot > 11) { std::snprintf(out, outSz, "capdis: slot must be 0..11 (8 = R Thigh); the mask reaches children 0..31"); return; }
         if (!ObjectHold::LodSpikeEnabled()) {
             std::snprintf(out, outSz, "capdis: SAFETY GATE — set 'lodSpike 1' in PPB_tuning.txt first, then retry. Nothing recorded.");
             return;

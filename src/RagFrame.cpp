@@ -1,3 +1,4 @@
+// RagFrame.cpp - logs a ragdoll frame by frame
 #include "PCH.h"
 #include "RagFrame.h"
 #include "Tuning.h"
@@ -57,15 +58,11 @@ namespace {
         // needed together before "can she hit the ground yet" can be answered.
         bool         noCol = false;   // filter bit 14 — collision disabled
         bool         inWorld = false; // the body is actually in a Havok world
-        std::uint16_t group = 0;      // filter >> 16 — a re-layer can carry a group change too
-        // ⚠ MAGNITUDES ALONE CANNOT ANSWER THE QUESTION. The stage-1 pass criterion is "the
-        // pelvis DESCENDING from F1", and H10's signature is motion "aligned with the push" —
-        // both need a sign. |v| can never express either. z + vz are the cheapest pair that can.
+        std::uint16_t group = 0;
+
         float        z    = 0.f;      // world height, game units
-        float        vz   = 0.f;      // vertical velocity, game u/s (negative = falling)
-        // H10 names "gravity 0 in-step" as one of its three terms: PLANCK zeroes gravityFactor
-        // on all 18 bodies before every driven step and restores 1 after. Without this the
-        // receipt cannot see the term it exists to test.
+        float        vz   = 0.f;
+
         float        grav = -1.f;
     };
 
@@ -550,7 +547,6 @@ namespace RagFrame {
                      planck ? "  <-- FULL-STRENGTH while the engine flag is still false"
                             : "  (not a PLANCK hit)");
     }
-
 
     // ── THE HIT SINK (2026-09-03) — the H3 discriminator ────────────────────────────────────
     // H3 says the launch is PLANCK's melee impulse applied at FULL strength: its x0.3 reduction

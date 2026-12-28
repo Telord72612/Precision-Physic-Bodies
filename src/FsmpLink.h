@@ -1,17 +1,6 @@
+// FsmpLink.h - hands push SMP hair and tails (FSMP plugin interface) (declarations)
 #pragma once
 
-// ─────────────────────────────────────────────────────────────────────────
-// FsmpLink — STAGE 1 (2026-07-11): read-only handshake with the SMP engine's
-// plugin interface (FSMP 4.0.1 / SMP Flex 0.8.x — both ship hdt::PluginInterface).
-//
-// Registers SKSE-messaging listeners for BOTH known sender names at kPostLoad;
-// on MSG_STARTUP, version-gates (interface major must equal the compiled header's)
-// and, when accepted, attaches a PostStep listener that only counts objects.
-// ZERO Bullet-layout assumptions beyond btAlignedObjectArray's size field —
-// the whole point of stage 1 is to prove the handshake + event flow + threading
-// on the user's exact DLL before stage 2 (capsule-displacement -> applyForce)
-// touches any physics. See Report/PPB Module/14 §3 and the staged-build note.
-// ─────────────────────────────────────────────────────────────────────────
 namespace FsmpLink {
 
     // Call during SKSE kPostLoad (MUST precede the engine's kPostPostLoad dispatch).
@@ -67,4 +56,8 @@ namespace FsmpLink {
                                 // read dead). <=0.01 falls back to 0.4.
     };
     void PublishTargets(const PushTarget* t, int n);   // main thread, per frame
+
+    inline constexpr int kMaxShlongProbes = 160;
+    void PublishShlongProbes(const float (*a_posU)[3], int a_n);
+    bool ShlongProbeCounts(int a_i, std::uint32_t* a_dyn, std::uint32_t* a_kin);
 }

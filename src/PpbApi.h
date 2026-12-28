@@ -55,6 +55,10 @@ namespace PpbApi {
         // riding the grip of the hand holding her leg, "cervix -16.9u for 13.6s") is read as a
         // real contact.
         unsigned int grabActorId;
+
+        int mouthOk;
+
+        float sizeAvgU;
     };
     int CopyProbes(ProbeView* out, int max);
 
@@ -73,12 +77,6 @@ namespace PpbApi {
     // live in the DD-ZaZ add-on and reached this data across the API.
     int CopyContacts(PPBAPI::PpbTouchContact* out, int max);
 
-    // ── ENGINE-TRUTH HAND TOUCH (2026-09-07, user design — report 33 §8.3) ───────────────────
-    // Havok's own record that a player collider (HIGGS hand / weapon, PPB finger box) touched an
-    // NPC ragdoll body, resolved to (actor, slot, side, hand) EVERY FRAME — not at apiHz. The
-    // 4 Hz contact snapshot planted PushStep's hand-travel anchor up to 250 ms late; this is
-    // the clock the user asked for: "when the hand contact the collision capsule … start
-    // tracking". tS = steady_clock seconds (PushStep's NowS() clock). Main thread only.
     struct EngineTouch {
         std::uint32_t actorId;
         int    slot;      // 0..11 touch-API slot; PushStep maps (8, left) to its 108
@@ -96,10 +94,21 @@ namespace PpbApi {
     // the pointer is consumed by OnFrame later in the SAME frame, the g_gt.best pattern).
     void NoteDriven(RE::Actor* actor);
 
-    // ★★★ 2026-09-13: children (race Child flag) and mannequins (ManakinRace) are OUT of every interaction layer —
-    // no touch contacts, no push reactions, no gestures — whatever skeleton they ride. Cheap: one race flag read and,
-    // for non-child races, one cached EditorID compare.
     bool IsExcludedActor(RE::Actor* actor);
+
+    bool IsMannequinActor(RE::Actor* actor);
+
+    bool IsChildActor(RE::Actor* actor);
+
+    bool IsChildOrUnread(RE::Actor* actor);
+
+    bool StopsFluids(RE::Actor* actor);
+
+    const char* WhyNotAdult(RE::Actor* actor);
+
+    bool IsDrivenActor(RE::Actor* actor);
+
+    bool WordWatched(std::uint32_t actorFormId);
 
     // The tick: runs on the HIGGS PostVrikPostHiggs frame callback (main thread), throttled
     // to the apiHz knob. Scans, updates the contact table, fires mod events + callbacks,

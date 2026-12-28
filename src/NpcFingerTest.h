@@ -1,3 +1,4 @@
+// NpcFingerTest.h - touch chains on SMP hair and tails, the mouth gate, the older capsule names (declarations)
 #pragma once
 #include <cstdint>
 
@@ -58,19 +59,29 @@ namespace NpcFinger {
     // map — wraps the file-local ProposedPartName table. nullptr = unnamed/race-specific.
     // isMale=true applies the MALE index overrides (his COM/spine1 layouts diverged from the
     // female when capsules were shifted down to trim the tail — see MalePartNameOverride).
-    const char* PartName(int slot, int child, bool isMale = false, bool isBeast = false);
-    // WeaponPointU: world position (game units) of HIGGS's wielded-weapon collision body
-    // for that hand. false = no weapon body (nothing wielded / HIGGS absent).
+    const char* PartName(int slot, int child, bool isMale = false, bool isBeast = false,
+                         bool isWerewolf = false);
+
     bool WeaponPointU(bool left, float outU[3]);
     // Garment chord reads for the touch API. kind: 0 = tail (any live non-hair garment
     // rig), 1 = hair/wig. Returns the chord count of that actor's live rig of that kind
     // (0 = no such rig). GarmentChordU reads one chord's world capsule (game units).
     int  GarmentChords(std::uint32_t actorId, int kind);
+
+    int  GarmentTable(std::uint32_t actorId, int kind);
+
+    bool VanillaTailWorn(RE::Actor* actor);
     // ★ 2026-08-23 (VRTE change request §1): the erection level PPB is currently ASSERTING on
     // this actor, 0..genBendMax. Internal until now — the only emission was the SOSBend anim
     // event, which a consumer cannot observe. Returns -1 when he carries no GEN rig at all
     // (female / no schlong / dressed / rig budget), which the API reports as "unknown".
     int  GenLevelOf(std::uint32_t actorId);
+
+    int  PlayerGenLevel();
+
+    bool PlayerGenBendAfterFire();
+
+    void CumMouth(std::uint32_t a_fid, float a_open, float a_holdS, float a_closeS, bool a_jaw);
 
     // ★ 2026-08-23: bhkRigidBody::SetMotionType at the WRAPPER level (motion type + activation +
     // collision-filter update together; a raw field poke does none of the last two). Exposed so the
@@ -80,13 +91,6 @@ namespace NpcFinger {
     bool GarmentChordU(std::uint32_t actorId, int kind, int chord,
                        float aOutU[3], float bOutU[3], float* rOutU);
 
-    // MESH-BAND MARKERS (2026-07-18, Route B calibration): up to 7 visible GHOST capsules at
-    // the girth-defining vertices so the user verifies band placement by eye. Part-29 layer-56
-    // words — FilterDecision ignores every pair; keyframe-still via zero gravity + tiny mass.
-    // Main thread; the live world is resolved fresh from the actor each call.
-    // Sheathed-ghost-weapon pair rejection (2026-08-08): PpbApi feeds the weapon hkp bodies
-    // + sheathed state each tick; FilterDecision then Ignores (weapon x any PPB layer-56
-    // body) pairs while sheathed -- the layer HIGGS's own disable convention never covers.
     void NoteWeaponBodies(void* rHkp, void* lHkp, bool sheathed);
     void UpdateMeshMarkers(RE::Actor* actor, const float posU[][3], int count);
 

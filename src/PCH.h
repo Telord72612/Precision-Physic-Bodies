@@ -1,3 +1,4 @@
+// PCH.h - precompiled header
 #pragma once
 
 #include <SKSE/SKSE.h>

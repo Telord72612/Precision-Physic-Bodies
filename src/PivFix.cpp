@@ -1,31 +1,24 @@
-// ─────────────────────────────────────────────────────────────────────────
-// PivFix.cpp — Precision Physic Bodies' joint-pivot machinery (ported
-// verbatim from AIHands' PalmCollider.cpp PPB half, 2026-07-07 split).
-//
-// The visualizer's blue balls are constraint pivots stored TWICE (once per
-// connected body frame). This TU re-seats them deterministically (PivFixApply),
-// rides each shoulder's chest-side anchor on the live clavicle chain
-// (PivFollowShoulder, R + L since 2026-07-10), and exposes the stored pivots
-// to the capsule auto-fit (PivReadJointLocal).
-//
-// This is the ONLY TU that includes the Havok 2010.2 SDK (global-namespace
-// hkp* types). CMake scopes the SDK include path to this file; the PCH stays
-// active so RE::hkp* (namespaced) coexist with the SDK's unqualified hkp*.
-// The header exposes only void*/POD, so the rest of the plugin stays on RE::.
-// ─────────────────────────────────────────────────────────────────────────
-
+// PivFix.cpp - joint positions: the XP32 joints, the shoulder that follows the clavicle, the size check
 #include "PivFix.h"
 #include "Tuning.h"
+#include "HopLog.h"
 #include <set>
 #include <map>
 #include <mutex>
 #include "Interop.h"
 #include "DismemberGuard.h"  // PlanckGet/SetSetting — the PivGuard flag bracket (2026-07-29)   // Interop::IsActorGrabbedByPlayer / HasHiggs — the grab gate (2026-07-07)
+#include "EpochRule.h"
+#include "PassengerRule.h"
 
 // PPBHook.cpp's poseConformDump window epoch (0 = window closed) — gates the CLAVDUMP diagnostic.
 namespace ArmIK { std::uint32_t PoseConformDumpEpoch(); }
-// CapFix's latched measured TRUE scale (0 = unlatched -> leave joints alone). Phase-2 joint re-scale.
+namespace ArmIK { void SpineWatchEdge(std::uint32_t a_id, const char* a_why); }
+
 namespace GrabDiag { float MeasuredScaleOf(RE::Actor* actor); bool ActorCarriesBake(RE::Actor* actor); }
+
+namespace GrabDiag { RE::NiAVObject* FindBodyNode(RE::Actor* actor, const char* nodeName); void ForceReDress(std::uint32_t formId); }
+namespace ArmIK { bool FurnSitStateBusy(int a_sit); }
+namespace GrabDiag { bool IsWerewolfActor(RE::Actor* actor); bool IsBeastActorForNames(RE::Actor* actor); }
 
 // Windows.h (pulled via the PCH) defines NEAR/FAR as macros that collide with
 // SDK identifiers. Undef before the SDK headers (min/max are already disarmed by
@@ -71,13 +64,6 @@ namespace GrabDiag { float MeasuredScaleOf(RE::Actor* actor); bool ActorCarriesB
 
 namespace logger = SKSE::log;
 
-// ═════════════════════════════════════════════════════════════════════════
-// GLOBAL link-time stubs for SDK symbols whose real definitions live in the
-// engine binary (not in any .lib we link). These bridge SDK inline methods to
-// the engine impl via REL::Relocation, or provide a symbol the linker needs.
-// Ported verbatim from the old GrabConstraint.cpp (proven). hkReferencedObject
-// add/removeReference back hkRefPtr<T>::operator= (used by hkConstraintCinfo).
-// ═════════════════════════════════════════════════════════════════════════
 namespace {
     using _relVoidSelf = void(*)(const void* self);
     inline _relVoidSelf RelAddRef()    { static REL::Relocation<_relVoidSelf> fn{ REL::Offset(0xA01280) }; return fn.get(); }
@@ -156,7 +142,8 @@ namespace ObjectHold {
         RE::hkpRigidBody* PivFindBodyRE(RE::Actor* actor, const char* nodeName) {
             auto* root = actor->Get3D();
             if (!root) return nullptr;
-            auto* obj = root->GetObjectByName(nodeName);
+
+            auto* obj = GrabDiag::FindBodyNode(actor, nodeName);
             auto* node = obj ? obj->AsNode() : nullptr;
             if (!node) return nullptr;
             auto* colObj = node->collisionObject.get();
@@ -562,7 +549,8 @@ namespace ObjectHold {
     }
 
     // ── CLAVICLE-FOLLOW: per-frame chest-side shoulder anchor, either side (see PivFix.h) ──
-    void PivFollowShoulder(RE::Actor* actor, bool left, const char* armParentNode, const float refR[9], const float refT[3]) {
+    void PivFollowShoulder(RE::Actor* actor, bool left, const char* armParentNode, const float refR[9], const float refT[3],
+                           const float* aR9, const float* aT3) {
         if (!actor || g_tune.pivClavFollow <= 0.5f) return;
         // pivClavFollow gates ALONE (2026-07-10 fix). The old extra gate (pivShoulderEnable ||
         // pivAutoSeat) silently KILLED the follower when the ship bake retired PivFix (all enables
@@ -585,13 +573,22 @@ namespace ObjectHold {
 
         // Stored child pivot (the seated ball) in game units — the point the anchor must meet.
         const hkVector4 cl = tChild.getTranslation();
-        const float cu[3] = { cl(0) * kHavokToSkyrim, cl(1) * kHavokToSkyrim, cl(2) * kHavokToSkyrim };
+        const float cu0[3] = { cl(0) * kHavokToSkyrim, cl(1) * kHavokToSkyrim, cl(2) * kHavokToSkyrim };
+        const auto& w = parentObj->world;
+
+        float cu[3] = { cu0[0], cu0[1], cu0[2] };
+        if (aR9 && aT3) {
+            const float s  = (w.scale > 1e-3f) ? w.scale : 1.f;
+            const float bx = cu0[0] / s, by = cu0[1] / s, bz = cu0[2] / s;
+            cu[0] = aR9[0] * bx + aR9[1] * by + aR9[2] * bz + aT3[0];
+            cu[1] = aR9[3] * bx + aR9[4] * by + aR9[5] * bz + aT3[1];
+            cu[2] = aR9[6] * bx + aR9[7] * by + aR9[8] * bz + aT3[2];
+        }
         // ANIMATION-SIDE world position of that point: parentNode.world ∘ (refLocal ∘ childPivot).
         // The parent (clavicle chain) carries no ragdoll body — a pose-pure carrier, no feedback trap.
         const float lx = refR[0]*cu[0] + refR[1]*cu[1] + refR[2]*cu[2] + refT[0];
         const float ly = refR[3]*cu[0] + refR[4]*cu[1] + refR[5]*cu[2] + refT[1];
         const float lz = refR[6]*cu[0] + refR[7]*cu[1] + refR[8]*cu[2] + refT[2];
-        const auto& w = parentObj->world;
         const RE::NiPoint3 local{ lx, ly, lz };
         const RE::NiPoint3 P = w.translate + (w.rotate * local) * w.scale;
         // Write the chest-side anchor so it lands on P given where the chest body is RIGHT NOW.
@@ -621,11 +618,143 @@ namespace ObjectHold {
                     uaW = uaObj->world.translate;
                 const float dx = P.x - uaW.x, dy = P.y - uaW.y, dz = P.z - uaW.z;
                 logger::info("PCONF CLAVDUMP {}: P=[{:.2f} {:.2f} {:.2f}] uaBoneW=[{:.2f} {:.2f} {:.2f}] "
-                             "d=[{:.2f} {:.2f} {:.2f}] |d|={:.2f} carrier='{}' cu=[{:.2f} {:.2f} {:.2f}] (game u)",
+                             "d=[{:.2f} {:.2f} {:.2f}] |d|={:.2f} carrier='{}' cu=[{:.2f} {:.2f} {:.2f}] (game u){}",
                              left ? "L" : "R", P.x, P.y, P.z, uaW.x, uaW.y, uaW.z,
-                             dx, dy, dz, std::sqrt(dx*dx + dy*dy + dz*dz), armParentNode, cu[0], cu[1], cu[2]);
+                             dx, dy, dz, std::sqrt(dx*dx + dy*dy + dz*dz), armParentNode, cu[0], cu[1], cu[2],
+                             (aR9 && aT3) ? " [RT-family fix: cu = the body pivot mapped into the upper-arm NODE frame; "
+                                            "|d| should read ~0]" : "");
             }
         }
+    }
+
+    bool PivFollowShoulderKit(RE::Actor* actor, bool left, const char* armParentNode, const float refR[9], const float refT[3],
+                              const float* aR9, const float* aT3, const PivFollowKit& kit) {
+        if (!actor || g_tune.pivClavFollow <= 0.5f) return false;
+        auto* root = actor->Get3D();
+        if (!root) return false;
+        auto* parentObj = root->GetObjectByName(armParentNode);
+        if (!parentObj) return false;
+        auto* reChild = PivFindBodyRE(actor, left ? "NPC L UpperArm [LUar]" : "NPC R UpperArm [RUar]");
+        auto* reOther = PivFindBodyRE(actor, "NPC Spine2 [Spn2]");
+        if (!reChild || !reOther) return false;
+        auto* ci = PivFindJoint(reinterpret_cast<hkpEntity*>(reChild), reinterpret_cast<hkpEntity*>(reOther));
+        if (!ci) return false;
+        auto* atom = PivTransformsAtom(ci->getDataRw());
+        if (!atom) return false;
+        const bool childIsA = (ci->getEntityA() == reinterpret_cast<hkpEntity*>(reChild));
+        hkTransform& tChild = childIsA ? atom->m_transformA : atom->m_transformB;
+        hkTransform& tOther = childIsA ? atom->m_transformB : atom->m_transformA;
+
+        const hkVector4 cl = tChild.getTranslation();
+        const float cu0[3] = { cl(0) * kHavokToSkyrim, cl(1) * kHavokToSkyrim, cl(2) * kHavokToSkyrim };
+        const auto& w = parentObj->world;
+        float cu[3] = { cu0[0], cu0[1], cu0[2] };
+        if (aR9 && aT3) {
+            const float s  = (w.scale > 1e-3f) ? w.scale : 1.f;
+            const float bx = cu0[0] / s, by = cu0[1] / s, bz = cu0[2] / s;
+            cu[0] = aR9[0] * bx + aR9[1] * by + aR9[2] * bz + aT3[0];
+            cu[1] = aR9[3] * bx + aR9[4] * by + aR9[5] * bz + aT3[1];
+            cu[2] = aR9[6] * bx + aR9[7] * by + aR9[8] * bz + aT3[2];
+        }
+        const float lx = refR[0]*cu[0] + refR[1]*cu[1] + refR[2]*cu[2] + refT[0];
+        const float ly = refR[3]*cu[0] + refR[4]*cu[1] + refR[5]*cu[2] + refT[1];
+        const float lz = refR[6]*cu[0] + refR[7]*cu[1] + refR[8]*cu[2] + refT[2];
+        const RE::NiPoint3 local{ lx, ly, lz };
+
+        const RE::NiPoint3 P = w.translate + (w.rotate * local) * w.scale;
+        auto* rbOther = reinterpret_cast<hkpRigidBody*>(reOther);
+        const hkTransform& TO = rbOther->getTransform();
+        const hkRotation&  RO = TO.getRotation();
+        const float px = P.x * kSkyrimToHavok - TO.getTranslation()(0);
+        const float py = P.y * kSkyrimToHavok - TO.getTranslation()(1);
+        const float pz = P.z * kSkyrimToHavok - TO.getTranslation()(2);
+        const float today[3] = { RO(0,0)*px + RO(1,0)*py + RO(2,0)*pz,
+                                 RO(0,1)*px + RO(1,1)*py + RO(2,1)*pz,
+                                 RO(0,2)*px + RO(1,2)*py + RO(2,2)*pz };
+
+        const char* why = kit.s2Why;
+        float stable[3] = { 0.f, 0.f, 0.f };
+        bool  haveStable = false;
+        if (kit.mode == 1 && !why) {
+            if (!kit.s2Node || !kit.s2R9 || !kit.s2T3)
+                why = "no Spine2 mapper data";
+            else {
+                RE::NiPoint3 p = local;
+                const RE::NiAVObject* nd = parentObj;
+                bool reached = false;
+                for (int depth = 0; nd && depth < 10; ++depth) {
+                    if (nd == kit.s2Node) { reached = true; break; }
+                    const auto& Lc = nd->local;
+                    p = (Lc.rotate * p) * Lc.scale + Lc.translate;
+                    nd = nd->parent;
+                }
+                if (!reached)
+                    why = "the clavicle chain does not reach her Spine2 node within 10 nodes";
+                else {
+                    const float  s2 = kit.s2Node->world.scale;
+                    const float* Q  = kit.s2R9;
+                    const float  dx = p.x - kit.s2T3[0], dy = p.y - kit.s2T3[1], dz = p.z - kit.s2T3[2];
+                    stable[0] = (Q[0]*dx + Q[3]*dy + Q[6]*dz) * s2 * kSkyrimToHavok;
+                    stable[1] = (Q[1]*dx + Q[4]*dy + Q[7]*dz) * s2 * kSkyrimToHavok;
+                    stable[2] = (Q[2]*dx + Q[5]*dy + Q[8]*dz) * s2 * kSkyrimToHavok;
+                    haveStable = std::isfinite(stable[0]) && std::isfinite(stable[1]) && std::isfinite(stable[2]);
+                    if (!haveStable) why = "the frame-stable anchor is not a number";
+                }
+            }
+        }
+
+        const bool   useStable = kit.mode == 1 && haveStable;
+        const bool   writeNow  = useStable || kit.mode == 0 || kit.firstOfFrame;
+        const float* wv        = useStable ? stable : today;
+        if (writeNow) {
+            hkVector4 anchor;
+            anchor.set(wv[0], wv[1], wv[2]);
+            tOther.setTranslation(anchor);
+            if (kit.wroteOut) {
+                kit.wroteOut[0] = wv[0] * kHavokToSkyrim;
+                kit.wroteOut[1] = wv[1] * kHavokToSkyrim;
+                kit.wroteOut[2] = wv[2] * kHavokToSkyrim;
+                kit.wroteOut[3] = w.scale;
+            }
+        }
+        if (!kit.receipt) return false;
+
+        const float ddx = (wv[0] - today[0]) * kHavokToSkyrim, ddy = (wv[1] - today[1]) * kHavokToSkyrim, ddz = (wv[2] - today[2]) * kHavokToSkyrim;
+        const bool  noIn = kit.mode == 1 && !useStable;
+        logger::info("CLAVFOLLOW {:08X} '{}' mode {} side {}: new pivot vs today's step-1 value |d| = {:.2f} u (new [{:.2f} {:.2f} {:.2f}] "
+                     "today [{:.2f} {:.2f} {:.2f}] game u, her Spine2 body frame) - {}{}{}{}",
+                     kit.id, kit.name ? kit.name : "?", kit.mode, left ? "L" : "R", std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz),
+                     wv[0] * kHavokToSkyrim, wv[1] * kHavokToSkyrim, wv[2] * kHavokToSkyrim,
+                     today[0] * kHavokToSkyrim, today[1] * kHavokToSkyrim, today[2] * kHavokToSkyrim,
+                     useStable      ? "frame-stable: her clavicle chain's node locals + Spine2's aFromB, no body or world read, every drive"
+                     : kit.mode == 0 ? "today's formula, every drive"
+                                     : "today's formula, her first drive of a frame only",
+                     noIn ? " - mode 1 NOT available (" : "", noIn ? (why ? why : "?") : "", noIn ? ")" : "");
+        return true;
+    }
+
+    bool PivShoulderAnchorIO(RE::Actor* actor, bool left, float a_io[3], bool a_write) {
+        if (!actor || !a_io) return false;
+        auto* reChild = PivFindBodyRE(actor, left ? "NPC L UpperArm [LUar]" : "NPC R UpperArm [RUar]");
+        auto* reOther = PivFindBodyRE(actor, "NPC Spine2 [Spn2]");
+        if (!reChild || !reOther) return false;
+        auto* ci = PivFindJoint(reinterpret_cast<hkpEntity*>(reChild), reinterpret_cast<hkpEntity*>(reOther));
+        if (!ci) return false;
+        auto* atom = PivTransformsAtom(ci->getDataRw());
+        if (!atom) return false;
+        const bool   childIsA = (ci->getEntityA() == reinterpret_cast<hkpEntity*>(reChild));
+        hkTransform& tOther   = childIsA ? atom->m_transformB : atom->m_transformA;
+        if (a_write) {
+            hkVector4 v;
+            v.set(a_io[0], a_io[1], a_io[2]);
+            tOther.setTranslation(v);
+        } else {
+            const hkVector4 v = tOther.getTranslation();
+            a_io[0] = v(0);
+            a_io[1] = v(1);
+            a_io[2] = v(2);
+        }
+        return true;
     }
 
     // The held object's Havok body position in SKYRIM units (the 3-point heel tracker's ragdoll read).
@@ -669,7 +798,6 @@ namespace ObjectHold {
         std::unordered_map<std::uint32_t, std::array<hkpConstraintInstance*, 17>> g_descaled;
     }
 
-
     // ══ PIVGUARD (2026-07-29 v2 — the cycle-aware per-actor loosen split) ═══════════════════
     // GOAL: PLANCK's loosenRagdollConstraintPivots stays 1 GLOBALLY (the band-aid every
     // non-PPB skeleton needs), but PPB-skeleton actors run their drives under 0 — their
@@ -687,13 +815,33 @@ namespace ObjectHold {
     namespace {
         struct PivCap {
             const void* ragdoll = nullptr;
+            std::uint64_t epoch = 0;
             bool  have[17] = {};
             float a[17][4] = {}, b[17][4] = {};
             std::uint64_t lastCheckMs = 0;
             bool  announced = false;
+
+            bool  own[17] = {};
+            float ea[17][4] = {}, eb[17][4] = {};
+            bool  ownSaid = false;
+            std::uint32_t turnHeals = 0;
         };
         std::unordered_map<std::uint32_t, PivCap> g_pivCap;
         std::mutex g_pivCapMx;
+
+        std::atomic<int> g_pivTurnOwners{ 0 };
+        bool PivCapOwnsAny(const PivCap& c)
+        {
+            for (int j = 0; j < 17; ++j)
+                if (c.own[j]) return true;
+            return false;
+        }
+        int PivCapOwnCount(const PivCap& c)
+        {
+            int n = 0;
+            for (int j = 0; j < 17; ++j) n += c.own[j] ? 1 : 0;
+            return n;
+        }
 
         bool PivIsOnPPBSkeleton(RE::Actor* actor)
         {
@@ -719,13 +867,25 @@ namespace ObjectHold {
     void PivGuardClearScope()    { t_pgScoped = false; }
     void PivGuardInvalidate(std::uint32_t id)
     {
-        std::lock_guard<std::mutex> g(g_pivCapMx);
-        g_pivCap.erase(id);   // our own writer moved pivots — next drive re-captures the new truth
+        int ownedLost = 0;
+        {
+            std::lock_guard<std::mutex> g(g_pivCapMx);
+
+            if (auto it = g_pivCap.find(id); it != g_pivCap.end() && PivCapOwnsAny(it->second)) {
+                ownedLost = PivCapOwnCount(it->second);
+                g_pivTurnOwners.fetch_sub(1, std::memory_order_relaxed);
+            }
+            g_pivCap.erase(id);   // our own writer moved pivots — next drive re-captures the new truth
+        }
+        if (ownedLost)
+            logger::warn("TURNPIV {:08X}: PivGuard's capture was dropped while Part C held {} moved joint(s) - they were NOT restored first; the next "
+                         "capture takes their place as baked until her ragdoll is rebuilt", id, ownedLost);
     }
     void PivGuardClearOnLoad()
     {
         std::lock_guard<std::mutex> g(g_pivCapMx);
         g_pivCap.clear();
+        g_pivTurnOwners.store(0, std::memory_order_relaxed);
         t_pgScoped = false;
     }
 
@@ -758,6 +918,17 @@ namespace ObjectHold {
                              actor->GetFormID(), mdl ? mdl : "<null>");
             }
             return;
+        }
+
+        if (!ObjectHold::PoseConformKids()) {
+            auto* const kidBase = actor->GetActorBase();
+            auto* const kidRace = kidBase ? kidBase->GetRace() : nullptr;
+            if (kidRace && kidRace->IsChildRace()) {
+                if (diag && s_diagLeft.fetch_sub(1) > 0)
+                    logger::info("PIVGUARD diag {:08X}: CHILD, poseConformKids 0 -> no scoping, no capture, no heal (PLANCK's "
+                                 "global loosen applies to her)", actor->GetFormID());
+                return;
+            }
         }
 
         // ── COMBAT GATE (2026-08-03, pivGuardCombatLoose) ────────────────────────────────────
@@ -824,12 +995,20 @@ namespace ObjectHold {
             cp = &g_pivCap[id];
         }
         const std::uint64_t now = PivNowMs();
-        const bool fresh = (cp->ragdoll != ragdollInstance);
+
+        const std::uint64_t ep       = PpbEpoch::Of(id, actor->Get3D(), ragdollInstance, "PivGuard");
+        const bool          sameAddr = cp->ragdoll == ragdollInstance;
+        if (EpochRule::CaughtNote(sameAddr, cp->epoch, ep)) PpbEpoch::Caught("PivGuard's capture (PivCap)", id, ragdollInstance, cp->epoch, ep);
+        const bool fresh = !EpochRule::Same(sameAddr, cp->epoch, ep);
         if (!fresh && now - cp->lastCheckMs < 500) return;
         cp->lastCheckMs = now;
-        if (fresh) { *cp = PivCap{}; cp->ragdoll = ragdollInstance; cp->lastCheckMs = now; }
+        if (fresh) {
 
-        int healed = 0;
+            if (PivCapOwnsAny(*cp)) g_pivTurnOwners.fetch_sub(1, std::memory_order_relaxed);
+            *cp = PivCap{}; cp->ragdoll = ragdollInstance; cp->epoch = ep; cp->lastCheckMs = now;
+        }
+
+        int healed = 0, healedTurn = 0;
         for (int j = 0; j < 17; ++j) {
             if (j == 2 || j == 13) continue;                 // shoulders: clavicle-follow owns them
             auto* reChild = PivFindBodyRE(actor, kDChild[j]);
@@ -847,23 +1026,272 @@ namespace ObjectHold {
                 cp->have[j] = true;
                 continue;
             }
+
+            const float* tgA = cp->own[j] ? cp->ea[j] : cp->a[j];
+            const float* tgB = cp->own[j] ? cp->eb[j] : cp->b[j];
             bool off = false;
             for (int k = 0; k < 3; ++k)
-                if (std::fabs(ta(k) - cp->a[j][k]) > 0.0015f ||
-                    std::fabs(tb(k) - cp->b[j][k]) > 0.0015f) { off = true; break; }
+                if (std::fabs(ta(k) - tgA[k]) > 0.0015f ||
+                    std::fabs(tb(k) - tgB[k]) > 0.0015f) { off = true; break; }
             if (off) {
-                hkVector4 ra; ra.set(cp->a[j][0], cp->a[j][1], cp->a[j][2], 0.f);
-                hkVector4 rb; rb.set(cp->b[j][0], cp->b[j][1], cp->b[j][2], 0.f);
+                hkVector4 ra; ra.set(tgA[0], tgA[1], tgA[2], 0.f);
+                hkVector4 rb; rb.set(tgB[0], tgB[1], tgB[2], 0.f);
                 atom->m_transformA.setTranslation(ra);
                 atom->m_transformB.setTranslation(rb);
                 ++healed;
+                if (cp->own[j]) { ++healedTurn; ++cp->turnHeals; }
             }
         }
+        HopLog::NotePivCheck(healed);
+        healed -= healedTurn;
+
         if (healed && !cp->announced) {
             cp->announced = true;
             logger::info("PIVGUARD {:08X}: healed {} stranded pivot pair(s) back to captured baked "
                          "values (collapse leak caught)", id, healed);
         }
+    }
+
+    inline bool PivTurnMath(const float p[3], const PivTurnSpec& s, float pN[3], float D[3])
+    {
+        constexpr float kToU = 1.0f / 0.0142875f, kToM = 0.0142875f;
+        const float S     = (s.S > 1e-4f && std::isfinite(s.S)) ? s.S : 1.f;
+        const float pu[3] = { p[0] * kToU / S, p[1] * kToU / S, p[2] * kToU / S };
+        float       x[3], X[3], Xp[3], l[3], dpu[3];
+        for (int r = 0; r < 3; ++r) x[r] = s.Q[r * 3 + 0] * pu[0] + s.Q[r * 3 + 1] * pu[1] + s.Q[r * 3 + 2] * pu[2] + s.a[r];
+        for (int r = 0; r < 3; ++r) X[r] = s.Pt[r] + (s.PR[r * 3 + 0] * x[0] + s.PR[r * 3 + 1] * x[1] + s.PR[r * 3 + 2] * x[2]) * S;
+        for (int r = 0; r < 3; ++r) Xp[r] = s.Rw[r * 3 + 0] * X[0] + s.Rw[r * 3 + 1] * X[1] + s.Rw[r * 3 + 2] * X[2] + s.tw[r];
+        for (int r = 0; r < 3; ++r) D[r] = Xp[r] - X[r];
+        for (int r = 0; r < 3; ++r) l[r] = s.PR[0 * 3 + r] * D[0] + s.PR[1 * 3 + r] * D[1] + s.PR[2 * 3 + r] * D[2];
+        for (int r = 0; r < 3; ++r) dpu[r] = s.Q[0 * 3 + r] * l[0] + s.Q[1 * 3 + r] * l[1] + s.Q[2 * 3 + r] * l[2];
+        bool fin = true;
+        for (int r = 0; r < 3; ++r) {
+            pN[r] = p[r] + dpu[r] * kToM;
+            fin   = fin && std::isfinite(pN[r]) && std::isfinite(D[r]);
+        }
+        return fin;
+    }
+
+    static_assert(1.0f / 0.0142875f == kHavokToSkyrim && 0.0142875f == kSkyrimToHavok, "PivTurnMath's constants = this TU's");
+
+    namespace {
+
+        bool PivFixWouldWrite(std::uint32_t a_id, int a_j)
+        {
+            if (a_j < 0 || a_j > 10) return false;
+            float p[3];
+            if (PivFixSlot(a_j, p)) return true;
+            if (g_tune.pivAutoSeat > 0.5f)
+                if (auto it = s_piv.find(a_id); it != s_piv.end() && it->second.haveAuto[a_j]) return true;
+            return false;
+        }
+
+        bool PivTurnResolve(RE::Actor* a_actor, int a_j, hkpSetLocalTransformsConstraintAtom*& a_atom, bool& a_childIsA)
+        {
+            auto* reChild = PivFindBodyRE(a_actor, kDChild[a_j]);
+            auto* reOther = reChild ? PivFindBodyRE(a_actor, kDOther[a_j]) : nullptr;
+            if (!reChild || !reOther) return false;
+            auto*                  child = reinterpret_cast<hkpEntity*>(reChild);
+            hkpConstraintInstance* ci    = PivFindJoint(child, reinterpret_cast<hkpEntity*>(reOther));
+            if (!ci || !ci->getDataRw()) return false;
+            a_atom = PivTransformsAtom(ci->getDataRw());
+            if (!a_atom) return false;
+            a_childIsA = (ci->getEntityA() == child);
+            return true;
+        }
+
+        inline bool PivTurnBackOk(const float a_live[3], const float a_eP[4], float& a_offU)
+        {
+            bool  off = false;
+            float m   = 0.f;
+            for (int k = 0; k < 3; ++k) {
+                const float d = std::fabs(a_live[k] - a_eP[k]);
+                if (d > 0.0015f) off = true;
+                if (d > m) m = d;
+            }
+            a_offU = m * kHavokToSkyrim;
+            return !off;
+        }
+
+        enum : int { kPbWrote = 0, kPbNoJoint = 1, kPbStale = 2 };
+        int PivTurnWriteBack(RE::Actor* a_actor, PivCap& c, int a_j, bool a_sameInst, float& a_backU, float& a_offU)
+        {
+            a_backU = 0.f;
+            a_offU  = 0.f;
+            hkpSetLocalTransformsConstraintAtom* atom     = nullptr;
+            bool                                 childIsA = true;
+            if (!PivTurnResolve(a_actor, a_j, atom, childIsA)) return kPbNoJoint;
+            const float*    eP      = childIsA ? c.eb[a_j] : c.ea[a_j];
+            const hkVector4 lp      = (childIsA ? atom->m_transformB : atom->m_transformA).getTranslation();
+            const float     live[3] = { lp(0), lp(1), lp(2) };
+            const bool      same    = PivTurnBackOk(live, eP, a_offU);
+            if (!a_sameInst || !same) return kPbStale;
+            const float* bP = childIsA ? c.b[a_j] : c.a[a_j];
+            const float  dx = eP[0] - bP[0], dy = eP[1] - bP[1], dz = eP[2] - bP[2];
+            a_backU = std::sqrt(dx * dx + dy * dy + dz * dz) * kHavokToSkyrim;
+            hkVector4 ra; ra.set(c.a[a_j][0], c.a[a_j][1], c.a[a_j][2], 0.f);
+            hkVector4 rb; rb.set(c.b[a_j][0], c.b[a_j][1], c.b[a_j][2], 0.f);
+            atom->m_transformA.setTranslation(ra);
+            atom->m_transformB.setTranslation(rb);
+            return kPbWrote;
+        }
+
+        void PivTurnStaleAdd(std::string& a_s, int a_j, float a_offU)
+        {
+            a_s += fmt::format("{}{} {:.2f} u off", a_s.empty() ? "" : ", ", kDName[a_j], a_offU);
+        }
+    }
+
+    bool PivTurnAny() { return g_pivTurnOwners.load(std::memory_order_relaxed) > 0; }
+    bool PivTurnOwns(std::uint32_t id)
+    {
+        std::lock_guard<std::mutex> g(g_pivCapMx);
+        const auto it = g_pivCap.find(id);
+        return it != g_pivCap.end() && PivCapOwnsAny(it->second);
+    }
+    int PivTurnJointOf(const char* childNode)
+    {
+        if (!childNode) return -1;
+        for (int j = 0; j < 17; ++j)
+            if (std::strcmp(kDChild[j], childNode) == 0) return j;
+        return -1;
+    }
+    const char* PivTurnJointName(int joint) { return (joint >= 0 && joint < 17) ? kDName[joint] : "?"; }
+    const char* PivTurnParentNode(int joint) { return (joint >= 0 && joint < 17) ? kDOther[joint] : ""; }
+
+    void PivTurnDrive(RE::Actor* actor, const void* ragdollInstance, const PivTurnSpec* specs, int a_n, PivTurnOut* out, PivTurnTally& a_tally)
+    {
+        a_tally = PivTurnTally{};
+        if (!actor) return;
+        const std::uint32_t id = actor->GetFormID();
+        const std::uint64_t ep = PpbEpoch::Of(id, actor->Get3D(), ragdollInstance, "Part C");
+        std::string         holdLine;
+        std::string         staleJ;
+        int                 staleN    = 0;
+        bool                staleInst = false;
+        {
+            std::lock_guard<std::mutex> g(g_pivCapMx);
+            auto        it  = g_pivCap.find(id);
+            PivCap*     cp  = it != g_pivCap.end() ? &it->second : nullptr;
+            const bool  had = cp && PivCapOwnsAny(*cp);
+            std::uint32_t moved = 0;
+            for (int i = 0; i < a_n; ++i) {
+                PivTurnOut&        o = out[i];
+                const PivTurnSpec& s = specs[i];
+                o                    = PivTurnOut{};
+                const int j          = s.joint;
+                if (j < 0 || j >= 17) { o.st = kPtNoJoint; continue; }
+                if (j == 2 || j == 13) { o.st = kPtShoulder; continue; }
+                if (PivFixWouldWrite(id, j)) { o.st = kPtKnobJoint; continue; }
+                if (!cp || cp->ragdoll != ragdollInstance || cp->epoch != ep || !cp->have[j]) { o.st = kPtNoCapture; continue; }
+                hkpSetLocalTransformsConstraintAtom* atom     = nullptr;
+                bool                                 childIsA = true;
+                if (!PivTurnResolve(actor, j, atom, childIsA)) { o.st = kPtNoJoint; continue; }
+
+                const float* p = childIsA ? cp->b[j] : cp->a[j];
+                float        pN[3], D[3];
+                if (!PivTurnMath(p, s, pN, D)) { o.st = kPtNaN; continue; }
+                o.movedU = std::sqrt(D[0] * D[0] + D[1] * D[1] + D[2] * D[2]);
+                float* eP = childIsA ? cp->eb[j] : cp->ea[j];
+                if (cp->own[j]) {
+                    const float sx = pN[0] - eP[0], sy = pN[1] - eP[1], sz = pN[2] - eP[2];
+                    o.stepU = std::sqrt(sx * sx + sy * sy + sz * sz) * kHavokToSkyrim;
+                } else {
+                    o.stepU = o.movedU;
+                    o.fresh = true;
+                }
+                hkVector4 v; v.set(pN[0], pN[1], pN[2], 0.f);
+                (childIsA ? atom->m_transformB : atom->m_transformA).setTranslation(v);
+
+                for (int k = 0; k < 4; ++k) { cp->ea[j][k] = cp->a[j][k]; cp->eb[j][k] = cp->b[j][k]; }
+                for (int k = 0; k < 3; ++k) eP[k] = pN[k];
+                eP[3]      = 0.f;
+                cp->own[j] = true;
+                moved |= 1u << j;
+                o.st = kPtMoved;
+            }
+
+            if (cp) {
+                const bool sameInst = (cp->ragdoll == ragdollInstance) && cp->epoch == ep;
+                for (int j = 0; j < 17; ++j) {
+                    if (!cp->own[j] || ((moved >> j) & 1u)) continue;
+                    float     back = 0.f, offU = 0.f;
+                    const int wb   = PivTurnWriteBack(actor, *cp, j, sameInst, back, offU);
+                    if (wb == kPbWrote) {
+                        a_tally.restored |= 1u << j;
+                        a_tally.restoredU[j] = back;
+                    } else if (wb == kPbStale) {
+                        ++staleN;
+                        PivTurnStaleAdd(staleJ, j, offU);
+                        if (!sameInst) staleInst = true;
+                    } else
+                        a_tally.lost |= 1u << j;
+                    cp->own[j] = false;
+                }
+            }
+            const bool has = cp && PivCapOwnsAny(*cp);
+            if (has && !had) g_pivTurnOwners.fetch_add(1, std::memory_order_relaxed);
+            else if (!has && had) g_pivTurnOwners.fetch_sub(1, std::memory_order_relaxed);
+            if (cp) {
+                if (has && !cp->ownSaid) {
+                    cp->ownSaid = true;
+                    holdLine    = fmt::format("PIVGUARD {:08X}: holding {} joint(s) at Heels Fix's turned place (turnMirrorPivots) - heals toward that "
+                                              "value; the capture stays the baked truth", id, PivCapOwnCount(*cp));
+                } else if (!has)
+                    cp->ownSaid = false;
+                for (int j = 0; j < 17; ++j)
+                    if (cp->own[j]) a_tally.owned |= 1u << j;
+                a_tally.heals = cp->turnHeals;
+                cp->turnHeals = 0;
+            }
+        }
+        if (staleN)
+            logger::info("TURNPIV {:08X} STALE: {} owned joint(s) let go WITHOUT a write - {} | {}", id, staleN, staleJ,
+                         staleInst ? "her ragdoll is not the instance Part C moved (rebuilt while she was away, and her first drive on the new one "
+                                     "skipped PivGuard: in combat with a weapon drawn, planckLoosenOurs 0, or a child at poseConformKids 0) - the "
+                                     "new one is engine-baked: the old capture is NOT written into it; PivGuard captures it fresh at her first "
+                                     "scoped drive"
+                                   : "its live parent-side pivot is not the value Part C left there (beyond PivGuard's 0.0015 m: a ragdoll "
+                                     "rebuilt at the old address, or another writer moved it) - the capture is NOT written over it; PivGuard's "
+                                     "next check treats it as any other pivot");
+        if (!holdLine.empty()) logger::info("{}", holdLine);
+    }
+
+    int PivTurnRestore(RE::Actor* actor, float* a_maxU)
+    {
+        if (a_maxU) *a_maxU = 0.f;
+        if (!actor || !PivTurnAny()) return 0;
+        const std::uint32_t id = actor->GetFormID();
+        int         n = 0, staleN = 0;
+        std::string staleJ;
+        {
+            std::lock_guard<std::mutex> g(g_pivCapMx);
+            auto it = g_pivCap.find(id);
+            if (it == g_pivCap.end() || !PivCapOwnsAny(it->second)) return 0;
+            PivCap& c = it->second;
+            for (int j = 0; j < 17; ++j) {
+                if (!c.own[j]) continue;
+
+                float     back = 0.f, offU = 0.f;
+                const int wb   = PivTurnWriteBack(actor, c, j, true, back, offU);
+                if (wb == kPbWrote) {
+                    ++n;
+                    if (a_maxU && back > *a_maxU) *a_maxU = back;
+                } else if (wb == kPbStale) {
+                    ++staleN;
+                    PivTurnStaleAdd(staleJ, j, offU);
+                }
+                c.own[j] = false;
+            }
+            c.ownSaid = false;
+            g_pivTurnOwners.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (staleN)
+            logger::info("TURNPIV {:08X} STALE before a pivot scale: {} owned joint(s) let go WITHOUT a write - {} | its live parent-side pivot "
+                         "is not the value Part C left there (beyond PivGuard's 0.0015 m) - her ragdoll was rebuilt while she was away (the new one "
+                         "is engine-baked), or another writer moved it | the stored capture is NOT written into it; the scale works "
+                         "on the live values", id, staleN, staleJ);
+        return n;
     }
 
     void PivDescaleApply(RE::Actor* actor)
@@ -873,6 +1301,10 @@ namespace ObjectHold {
         if (!(scale > 0.01f) || std::fabs(scale - 1.f) < 0.002f) return;   // unit scale: nothing to undo
         const float inv = 1.f / scale;
         const std::uint32_t id = actor->GetFormID();
+
+        if (const int back = PivTurnRestore(actor); back > 0)
+            logger::info("TURNPIV DESCALE {:08X}: {} moved joint(s) restored before the descale's x{:.4f} write; they move again next drive from "
+                         "the new baked values", id, back, inv);
 
         auto& seen = g_descaled[id];                       // value-init on first touch (all nullptr)
         int fixedNow = 0;
@@ -967,6 +1399,7 @@ namespace ObjectHold {
         // the NEXT rebuild. Idle cost is one instance-pointer compare per ~1s. Phases: 0 IDLE, 1 SETTLE, 2 MEASURE.
         struct ReScaleState {
             hkpConstraintInstance* anchorInst = nullptr;             // spine0<->COM instance — the rebuild signal
+            std::uint64_t anchorEpoch = 0;
             bool  wasAttached = false;                               // ActorRagdollAttached edge (stand-up re-arm)
             int   phase = 0;                                         // 0 IDLE(done/unarmed) · 1 SETTLE · 2 MEASURE
             std::chrono::steady_clock::time_point idlePoll{};        // cheap ~1 Hz instance-watch while idle
@@ -974,16 +1407,24 @@ namespace ObjectHold {
             std::chrono::steady_clock::time_point lastRead{};        // last arc read (0.5 s cadence)
             std::chrono::steady_clock::time_point lastRetry{};       // last retry (5 s cadence)
             std::chrono::steady_clock::time_point stallLog{};        // last "why am I parked" receipt (5 s cadence)
-            bool  farAbandoned = false;   // mid-sequence distance abandon -> re-arm on APPROACH,
-                                          // not only on the next rebuild (2026-08-07 skull-2u-low)
+            bool  farAbandoned = false;
+
+            bool        parked  = false;
+            const char* parkWhy = "";
+
+            const void* lastWorld = nullptr;
             int   retryCount = 0;                                    // bounded 12 retries, then wait for next rebuild
-            float reads[5]{};                                        // the 5 havokArc samples
+            float reads[5]{};
+
+            float nreads[5]{};
             int   readN = 0;                                         // how many collected
-            std::chrono::steady_clock::time_point lastOk{};          // last SUCCESSFUL arc read — the 90 s
-                                                                     // unreadable give-up counts from here,
-                                                                     // NOT armedAt (review 2026-07-17: a
-                                                                     // walking/long-grabbed follower keeps
-                                                                     // making progress past 90 s of wall time)
+            std::chrono::steady_clock::time_point lastOk{};
+
+            float pendArc{ 0.f };
+            int   dirtyN{ 0 };
+            float dirtyWorst{ 0.f };
+            float cleanWorst{ 1.f };
+            bool  baseSaid{ false };
         };
         std::unordered_map<std::uint32_t, ReScaleState> s_rescale;
         // Arc trueScale (nodeArc / .nif scale-1 base) per NPC — pose-invariant, reference-free, untainted.
@@ -991,13 +1432,43 @@ namespace ObjectHold {
         // re-scale gives the joints (Option B, full scaling solution — joints + capsules in lock-step).
         std::unordered_map<std::uint32_t, float> s_arcTrueScale;
 
+        std::unordered_map<std::uint32_t, float> s_arcTrustScale;
+
+        std::unordered_set<std::uint32_t> s_kidModelRefused;
+
+#include "PivBaseArcs.inc"
+
+        std::unordered_map<std::uint32_t, float> s_arcNodeMeasured;
+
         inline float Dist3(const float a[3], const float b[3]) {
             const float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
             return std::sqrt(x*x + y*y + z*z);
         }
     }
 
-    void PivReScaleClearAll() { s_rescale.clear(); s_arcTrueScale.clear(); }
+    void PivReScaleClearAll() { s_rescale.clear(); s_arcTrueScale.clear(); s_arcTrustScale.clear(); s_kidModelRefused.clear(); s_arcNodeMeasured.clear(); }
+
+    static float PivBaseArcOf(RE::Actor* a_actor, const char** a_row, std::string* a_path)
+    {
+        *a_row = nullptr;
+        auto* base = a_actor ? a_actor->GetActorBase() : nullptr;
+        auto* race = base ? base->GetRace() : nullptr;
+        const char* mdl = race ? race->skeletonModels[base->IsFemale() ? RE::SEXES::kFemale : RE::SEXES::kMale].GetModel() : nullptr;
+        std::string p = "\\";
+        for (const char* c = mdl; c && *c; ++c) p.push_back(*c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(*c))));
+        if (a_path) *a_path = mdl ? mdl : "";
+        float       arc  = 48.045f;
+        std::size_t best = 0;
+        for (const auto& row : kPivBaseArcs) {
+            const std::size_t n = std::strlen(row.suffix);
+            if (n > best && p.size() >= n && p.compare(p.size() - n, n, row.suffix) == 0) {
+                best   = n;
+                arc    = row.arc;
+                *a_row = row.suffix;
+            }
+        }
+        return arc;
+    }
 
     // The arc trueScale (nodeArc / .nif scale-1 base) latched by PivScaleCorrect for this NPC — the
     // pose-invariant, reference-free true scale. Returns 0 until measured (a settled, in-range read).
@@ -1008,7 +1479,30 @@ namespace ObjectHold {
         return (it != s_arcTrueScale.end() && it->second > 0.3f && it->second < 3.f) ? it->second : 0.f;
     }
 
-    void PivScaleCorrect(RE::Actor* actor)
+    bool PivSpineWatchHavokArc(RE::Actor* actor, float& a_havokArc)
+    {
+        if (!actor) return false;
+        static const char* kArcNode[5]  = { "NPC Spine [Spn0]", "NPC Spine1 [Spn1]", "NPC Spine2 [Spn2]",
+                                            "NPC Neck [Neck]",  "NPC Head [Head]" };
+        static const char* kArcOther[5] = { "NPC COM [COM ]",   "NPC Spine [Spn0]", "NPC Spine1 [Spn1]",
+                                            "NPC Spine2 [Spn2]", "NPC Neck [Neck]" };
+        float pivP[5][3], dmy[3];
+        for (int i = 0; i < 5; ++i)
+            if (!ReadJointWorlds(actor, kArcNode[i], kArcOther[i], pivP[i], dmy, nullptr)) return false;
+        float ha = 0.f;
+        for (int i = 0; i < 4; ++i) ha += Dist3(pivP[i], pivP[i + 1]);
+        a_havokArc = ha;
+        return true;
+    }
+
+    int PivReScalePhaseOf(std::uint32_t a_id)
+    {
+        const auto it = s_rescale.find(a_id);
+        if (it == s_rescale.end()) return -1;
+        return it->second.parked ? -2 : it->second.phase;
+    }
+
+    void PivScaleCorrect(RE::Actor* actor, PivLatchNote* a_note)
     {
         if (CapFixGen() == 0 || !actor) return;
         if (g_tune.pivReScale < 0.5f) return;                        // master switch (off -> everyone untouched)
@@ -1042,8 +1536,33 @@ namespace ObjectHold {
         auto* root3d = actor->Get3D();
         if (!root3d) return;
         const std::uint32_t id = actor->GetFormID();
+
+        if (!s_kidModelRefused.empty()) {
+            const auto kmr = s_kidModelRefused.find(id);
+            if (kmr != s_kidModelRefused.end()) {
+                auto* const kmrBase = actor->GetActorBase();
+                auto* const kmrRace = kmrBase ? kmrBase->GetRace() : nullptr;
+                if (kmrRace && kmrRace->IsChildRace()) return;
+                s_kidModelRefused.erase(kmr);
+            }
+        }
         auto& st = s_rescale[id];
         const auto now = std::chrono::steady_clock::now();
+
+        const bool  baseOn  = PivReScaleBaseOn();
+        const char* baseRow = nullptr;
+        std::string basePath;
+        const float baseArc = baseOn ? PivBaseArcOf(actor, &baseRow, &basePath) : 48.045f;
+        if (a_note) { a_note->baseArc = baseArc; a_note->baseFile = baseOn && baseRow != nullptr; }
+        if (baseOn && !st.baseSaid) {
+            st.baseSaid = true;
+            float refSum = 0.f;
+            if (a_note && a_note->spineRefOk) for (int k = 0; k < 4; ++k) refSum += a_note->spineRef[k];
+            logger::info("PIVBASE {:08X} skeleton '{}' -> base {:.4f} u ({}) x GetScale {:.4f} = her model {:.3f} u -> her size x{:.4f} = GetScale from "
+                         "first sight (no wait); the measuring sequence is the CHECK | her animation skeleton's reference Spn1..Head lengths sum {}",
+                         id, basePath, baseArc, baseRow ? "her skeleton FILE, measured" : "no table row: the XP32 48.045", getScale, baseArc * getScale,
+                         getScale, refSum > 0.f ? fmt::format("{:.4f} u (no node scales composed)", refSum) : std::string("- (not read)"));
+        }
 
         // ── DISTANCE GATE + ABANDON (10 m ~= 700 game u): never process a far NPC (never the whole town);
         // if the player leaves mid-sequence, drop back to IDLE (re-arms on the next rebuild once back in range).
@@ -1081,6 +1600,13 @@ namespace ObjectHold {
             st.idlePoll = now;
         }
 
+        float ragBase = 0.f;
+        if (a_note && a_note->spineRefOk) for (int k = 0; k < 4; ++k) ragBase += a_note->spineRef[k];
+        const bool  ragDiffers = baseOn && baseRow != nullptr && ragBase > 1.f && baseArc > 1.f &&
+                                 std::fabs(ragBase / baseArc - 1.f) > PivLatchTolFrac();
+        const bool  ragOn      = ragDiffers && PivRagdollBaseOn();
+        const float ragRatio   = ragOn ? ragBase / baseArc : 1.f;
+
         // ── XP32 NODE reader (live world position). Used by the arc-sum measure below.
         auto nodePos = [&](const char* n, float o[3]) -> bool {
             auto* obj = root3d->GetObjectByName(n);
@@ -1089,15 +1615,6 @@ namespace ObjectHold {
             return true;
         };
 
-        // ── POST-CORRECTION SELF-VERIFY (2026-08-01, user-caught) ──────────────────────────────
-        // The PIVRESCALE receipt below reports the drive TARGET, not the outcome. The user had a
-        // head sitting ~3u low while that line read a perfectly clean x1.0521 / trueScale 0.9514 —
-        // i.e. the correction announced success and nobody ever measured the result. That is the
-        // ledger's oldest rule (measure the SETTLED bodies, never the command) being broken by the
-        // correction's own logging. So: ~1.5s after every re-scale, walk the head chain and report
-        // where each Havok pivot ACTUALLY landed relative to its XP32 bone, in game units.
-        //   H= is the head. ~0 = the ball is on the bone. A few units = the correction did not land,
-        //   and the size of H is the size of the user's visible error.
         {
             bool due = false;
             { std::lock_guard<std::mutex> gv(g_rsvMx);
@@ -1124,8 +1641,11 @@ namespace ObjectHold {
                 const float resid = (havokArcNow > 1e-4f) ? (nodeArcNow / havokArcNow) : -1.f;
                 logger::info("PIVVERIFY {:08X} 1.5s AFTER re-scale — ball-vs-bone(u): s0={:.2f} s1={:.2f} "
                              "s2={:.2f} neck={:.2f} HEAD={:.2f} | arc now node={:.2f} havok={:.2f} "
-                             "residual factor x{:.4f} (want x1.0000; HEAD is the user-visible error)",
-                             id, d[0], d[1], d[2], d[3], d[4], nodeArcNow, havokArcNow, resid);
+                             "residual factor x{:.4f} (want x{}; HEAD is the visible error)",
+                             id, d[0], d[1], d[2], d[3], d[4], nodeArcNow, havokArcNow, resid,
+                             ragOn ? fmt::format("{:.4f} = her drawn file base / her ragdoll's own base (pivRagdollBase 1, PIVRAGBASE): her balls sit off "
+                                                 "her drawn bones BY DESIGN", 1.f / ragRatio)
+                                   : std::string("1.0000"));
             }
         }
 
@@ -1138,6 +1658,9 @@ namespace ObjectHold {
         // phase for 15 MINUTES with measureArc failing silently every tick — zero receipts,
         // no give-up. Record WHAT failed so the log can say so.
         const char* arcWhyKind = "?"; const char* arcWhyBone = "";
+
+        const bool needClean = PivLatchCleanOn() && a_note && a_note->spineRefOk && s_arcTrustScale.find(id) == s_arcTrustScale.end();
+        float      cleanLast = 1.f, cleanR = 1.f;
         auto measureArc = [&](float& nodeArcOut, float& havokArcOut) -> bool {
             static const char* kArcNode[5]  = { "NPC Spine [Spn0]", "NPC Spine1 [Spn1]", "NPC Spine2 [Spn2]",
                                                 "NPC Neck [Neck]",  "NPC Head [Head]" };
@@ -1151,6 +1674,22 @@ namespace ObjectHold {
                     arcWhyKind = "joint"; arcWhyBone = kArcNode[i]; return false;
                 }
                 if (spdC > 40.f || spdO > 40.f) { arcWhyKind = "speed"; arcWhyBone = kArcNode[i]; return false; }
+            }
+
+            if (needClean) {
+                static const char* kCleanBone[4] = { "NPC Spine1 [Spn1]", "NPC Spine2 [Spn2]", "NPC Neck [Neck]", "NPC Head [Head]" };
+                float       worstD = -1.f, worstR = 1.f;
+                const char* worstB = kCleanBone[0];
+                for (int k = 0; k < 4; ++k) {
+                    auto* o = root3d->GetObjectByName(kCleanBone[k]);
+                    if (!o) { arcWhyKind = "node"; arcWhyBone = kCleanBone[k]; return false; }
+                    const float r = o->local.translate.Length() / a_note->spineRef[k];
+                    if (!std::isfinite(r)) { arcWhyKind = "pose"; arcWhyBone = kCleanBone[k]; cleanLast = r; return false; }
+                    const float d = std::fabs(r - 1.f);
+                    if (d > worstD) { worstD = d; worstR = r; worstB = kCleanBone[k]; }
+                }
+                if (!(worstD <= PivLatchCleanTol())) { arcWhyKind = "pose"; arcWhyBone = worstB; cleanLast = worstR; return false; }
+                cleanR = worstR;
             }
             float na = 0.f, ha = 0.f;
             for (int i = 0; i < 4; ++i) { na += Dist3(nodeP[i], nodeP[i + 1]); ha += Dist3(pivP[i], pivP[i + 1]); }
@@ -1166,12 +1705,43 @@ namespace ObjectHold {
         hkpConstraintInstance* anchorInst = (comB && spn0B)
             ? PivFindJoint(reinterpret_cast<hkpEntity*>(spn0B), reinterpret_cast<hkpEntity*>(comB)) : nullptr;
         const bool attached = ObjectHold::ActorRagdollAttached(actor);
-        if (anchorInst && (anchorInst != st.anchorInst || (attached && !st.wasAttached))) {
+
+        const void* curWorld = nullptr;
+        if (auto* cell = actor->GetParentCell()) curWorld = static_cast<const void*>(cell->GetbhkWorld());
+        const bool worldChanged = (curWorld && st.lastWorld && curWorld != st.lastWorld);
+        if (curWorld) st.lastWorld = curWorld;
+
+        const std::uint64_t rsEp    = PpbEpoch::Of(id, actor->Get3D(), nullptr, "ReScale");
+        const bool          rsSame  = anchorInst == st.anchorInst;
+        if (anchorInst && EpochRule::CaughtNote(rsSame, st.anchorEpoch, rsEp))
+            PpbEpoch::Caught("ReScale's rebuild signal (the spine0<->COM joint)", id, anchorInst, st.anchorEpoch, rsEp);
+        const bool          rsBuilt = anchorInst && !EpochRule::Same(rsSame, st.anchorEpoch, rsEp);
+        if (anchorInst && (rsBuilt || (attached && !st.wasAttached) || worldChanged)) {
+            const char* trig = rsBuilt ? "rebuild"
+                             : worldChanged                  ? "world change (cell transition)" : "stand-up";
             st.anchorInst = anchorInst;
+            st.anchorEpoch = rsEp;
             st.phase = 1; st.armedAt = now; st.retryCount = 0; st.readN = 0; st.lastRetry = {};
-            logger::info("PIVRESCALE {:08X} rebuild/stand-up detected -> ARM re-scale sequence", id);
+            st.parked = false; st.parkWhy = "";
+            logger::info("PIVRESCALE {:08X} {} detected -> ARM re-scale sequence", id, trig);
+
+            ArmIK::SpineWatchEdge(id, trig[0] == 'r' ? "edge:rebuild" : (trig[0] == 'w' ? "edge:world" : "edge:standup"));
+        } else if (anchorInst && st.parked && st.phase == 0) {
+
+            st.anchorInst = anchorInst;
+            st.anchorEpoch = rsEp;
+            float probeNode = 0.f, probeHavok = 0.f;
+            if (measureArc(probeNode, probeHavok)) {
+                const char* why = st.parkWhy;
+                st.phase = 1; st.armedAt = now; st.retryCount = 0; st.readN = 0; st.lastRetry = {};
+                st.parked = false; st.parkWhy = "";
+                logger::info("PIVRESCALE {:08X} parked ({}) -> the arc reads cleanly again "
+                             "(node={:.2f} havok={:.2f}) -> re-ARM re-scale sequence", id, why,
+                             probeNode, probeHavok);
+            }
         } else if (anchorInst) {
             st.anchorInst = anchorInst;                              // same instance -> keep the pointer fresh
+            st.anchorEpoch = rsEp;
         }
         st.wasAttached = attached;
         if (st.phase == 0) return;                                  // IDLE/done -> nothing but the compare above
@@ -1183,7 +1753,9 @@ namespace ObjectHold {
                 st.lastRetry = now;
                 if (++st.retryCount >= 12) {
                     st.phase = 0;
-                    logger::info("PIVRESCALE {:08X} gave up ({}) after 12 retries -> idle until next rebuild", id, why);
+                    st.parked = true; st.parkWhy = "12 retries";
+                    logger::info("PIVRESCALE {:08X} gave up ({}) after 12 retries -> PARKED (re-arms as soon as "
+                                 "the arc reads cleanly again, or on a rebuild / world change)", id, why);
                 }
             }
         };
@@ -1204,10 +1776,6 @@ namespace ObjectHold {
         // ── (B) SETTLE: 1.5 s after arming, before anything is measured (ragdoll still building/dropping).
         if (now - st.armedAt < std::chrono::milliseconds(1500)) return;
 
-        // ── (C) ANCHOR gate: the ragdoll must be CONNECTED + SETTLED. The spine0<->COM joint's two stored
-        // pivot COPIES coincide in world only when the constraint is satisfied — a RELATIVE check, so the
-        // heel-fix's COM lift never trips it (unlike a joint-vs-node position check would). Loosened / mid-drop
-        // -> copies apart -> retry (wait 5 s, up to 12x). This is the user's ".5u anchor" failsafe, heel-safe.
         if (!attached) { retry("ragdoll detached"); return; }
         float s0Child[3], s0Other[3];
         if (!ReadJointWorlds(actor, "NPC Spine [Spn0]", "NPC COM [COM ]", s0Child, s0Other, nullptr)) { retry("no anchor joint"); return; }
@@ -1221,6 +1789,17 @@ namespace ObjectHold {
             if (st.readN == 0 || now - st.lastRead >= std::chrono::milliseconds(500)) {
                 float na = 0.f, ha = 0.f;
                 if (!measureArc(na, ha)) {
+
+                    if (std::strcmp(arcWhyKind, "pose") == 0) {
+                        ++st.dirtyN;
+                        st.dirtyWorst = cleanLast;
+                        if (st.stallLog.time_since_epoch().count() == 0 || now - st.stallLog >= std::chrono::seconds(5)) {
+                            st.stallLog = now;
+                            logger::info("PIVRESCALE {:08X} WAITING for a clean frame: {} pose offset x{:.5f} of her skeleton's (tolerance {:.4f}) - "
+                                         "this read is skipped (her animation shortens the spine on this frame; U-IB)",
+                                         id, arcWhyBone, cleanLast, PivLatchCleanTol());
+                        }
+                    }
                     // Transiently not ready -> try again next frame — but NEVER silently forever:
                     // a PERSISTENT fail (2026-07-17: M'rissi hung here 15 min, zero receipts)
                     // gives up LOUDLY with the reason after 90 s WITHOUT A SINGLE successful
@@ -1228,11 +1807,15 @@ namespace ObjectHold {
                     // keep the sequence alive — review 2026-07-17). Re-arms on the next rebuild.
                     if (now - st.lastOk > std::chrono::seconds(90)) {
                         st.phase = 0;
-                        logger::info("PIVRESCALE {:08X} arc unreadable for 90 s ({} {}) -> idle until next rebuild",
+                        st.parked = true; st.parkWhy = "unreadable 90 s";
+                        logger::info("PIVRESCALE {:08X} arc unreadable for 90 s ({} {}) -> PARKED (re-arms as soon "
+                                     "as the arc reads cleanly again, or on a rebuild / world change)",
                                      id, arcWhyKind, arcWhyBone);
                     }
                     return;
                 }
+                if (needClean && (st.readN == 0 || std::fabs(cleanR - 1.f) > std::fabs(st.cleanWorst - 1.f))) st.cleanWorst = cleanR;
+                st.nreads[st.readN] = na;
                 st.reads[st.readN++] = ha;
                 st.lastRead = now;
                 st.lastOk   = now;
@@ -1247,27 +1830,187 @@ namespace ObjectHold {
         const float medHavokArc = tmp[2];
         if (spread > 0.5f) { logger::info("PIVRESCALE {:08X} arc UNSTABLE (spread={:.2f}u) -> retry", id, spread); retry("unstable arc"); return; }
 
-        // ── (E) APPLY the median. Publish trueScale (capsules ride it), then park to IDLE regardless of
-        // whether a write was needed — the next rebuild re-arms. factor == trueScale / build_scale.
-        float nodeArc = 0.f, dummyH = 0.f;
-        if (!measureArc(nodeArc, dummyH)) {
-            st.phase = 0;
-            logger::info("PIVRESCALE {:08X} arc re-read failed at APPLY ({} {}) -> idle until next rebuild",
-                         id, arcWhyKind, arcWhyBone);
-            return;
-        }
+        float ntmp[5];
+        for (int k = 0; k < 5; ++k) ntmp[k] = st.nreads[k];
+        for (int a = 1; a < 5; ++a) { const float v = ntmp[a]; int b = a - 1; while (b >= 0 && ntmp[b] > v) { ntmp[b + 1] = ntmp[b]; --b; } ntmp[b + 1] = v; }
+        const float medNodeArc = ntmp[2];
+
         constexpr float kBaseArc = 48.045f;                          // Spn0->Head arc @scale1 (XPMSSE .nif)
-        const float arcScale = nodeArc / kBaseArc;                   // the NPC's true scale (nodeArc / .nif base)
-        s_arcTrueScale[id] = arcScale;                               // publish for CapFix -> capsules ride the SAME scale
-        const float factor  = nodeArc / medHavokArc;                 // the correction (== trueScale/build_scale)
-        logger::info("PIVARC {:08X} nodeArc={:.3f} medHavokArc={:.3f} (spread={:.2f}) -> factor x{:.4f} trueScale={:.4f} (GetScale {:.4f})",
-                     id, nodeArc, medHavokArc, spread, factor, arcScale, getScale);
+
+        const float rootScaleNow = [&]() -> float {
+            auto* r3 = actor->Get3D();
+            const float s = r3 ? r3->world.scale : 0.f;
+            return (s > 0.05f && s < 20.f) ? s : getScale;
+        }();
+        auto trustIt = s_arcTrustScale.find(id);
+        bool trusted = (trustIt != s_arcTrustScale.end());
+        const float stored = trusted ? s_arcTrueScale[id] : 0.f;
+        if (trusted && !(stored > 0.3f && stored < 3.f)) trusted = false;
+        if (trusted) {
+            const float prev = trustIt->second;
+            const bool resized = (prev > 0.05f && rootScaleNow > 0.05f &&
+                                  std::fabs(rootScaleNow / prev - 1.f) > 0.01f);
+            const float baseUse = baseOn ? baseArc : kBaseArc;
+            const bool swapped = (std::fabs(medNodeArc / (stored * baseUse) - 1.f) > 0.05f);
+            if (resized || swapped) {
+                trusted = false;
+                logger::info("PIVRESCALE {:08X} trusted trueScale DROPPED ({}) -> re-measuring "
+                             "(rootScale {:.4f} -> {:.4f}, nodeArc stored {:.2f} vs measured {:.2f})",
+                             id, resized ? "she was resized" : "skeleton swapped",
+                             prev, rootScaleNow, stored * baseUse, medNodeArc);
+            }
+        }
+
+        float nodeArc;
+        bool  baseAgreed = false;
+        if (trusted) {
+            nodeArc = stored * kBaseArc;
+            if (baseOn) {
+                const auto mm = s_arcNodeMeasured.find(id);
+                nodeArc = mm != s_arcNodeMeasured.end() ? mm->second : stored * baseArc;
+            }
+        } else {
+
+            const int  lc      = baseOn ? 2 : PivLatchCheckMode();
+            const bool checkIt = baseOn ? (baseRow != nullptr || (!GrabDiag::IsWerewolfActor(actor) && !GrabDiag::IsBeastActorForNames(actor)))
+                                        : (lc >= 1 && !GrabDiag::IsWerewolfActor(actor) && !GrabDiag::IsBeastActorForNames(actor));
+            bool       adopted = false;
+            if (checkIt) {
+                const float model   = (baseOn ? baseArc : kBaseArc) * getScale;
+                const float tolU    = PivLatchTolFrac() * model;
+                const float prevArc = st.pendArc;
+                bool        ok      = std::fabs(medNodeArc - model) <= tolU;
+                if (lc == 2 && !ok && prevArc > 0.f && std::fabs(medNodeArc - prevArc) <= tolU) { ok = true; adopted = true; }
+                if (baseOn && ok && !adopted) baseAgreed = true;
+                if (baseOn && ok)
+                    logger::info("PIVCHECK {:08X} nodeArc {:.3f} u vs her model {:.3f} u (base {:.4f} {} x GetScale {:.4f}) -> {} {:+.2f} % (tolerance {:.2f} %){}",
+                                 id, medNodeArc, model, baseArc, baseRow ? "(file)" : "(XP32)", getScale, adopted ? "DIFFERS" : "AGREES",
+                                 100.f * (medNodeArc - model) / model, 100.f * PivLatchTolFrac(),
+                                 adopted ? fmt::format(" AGAIN (the last differing median {:.3f} u, this {:.3f} u: {:+.3f} u, within the tolerance = "
+                                                       "CONSISTENT) -> ADOPTED: her size x{:.4f} = nodeArc / base (a real resize) -> re-dress",
+                                                       prevArc, medNodeArc, medNodeArc - prevArc, medNodeArc / baseArc)
+                                         : fmt::format(" -> her size stays x{:.4f} = GetScale (the file one): nothing written, no re-dress", getScale));
+                if (!ok) {
+                    st.pendArc = medNodeArc;
+                    if (a_note) {
+                        a_note->refused     = true;
+                        a_note->medNodeArc  = medNodeArc;
+                        a_note->medHavokArc = medHavokArc;
+                        a_note->getScale    = getScale;
+                        a_note->rootScale   = rootScaleNow;
+                        a_note->cleanWorst  = st.cleanWorst;
+                        a_note->dirtyN      = st.dirtyN;
+                    }
+                    st.dirtyN = 0;
+
+                    auto* const kidBase = actor->GetActorBase();
+                    auto* const kidRace = kidBase ? kidBase->GetRace() : nullptr;
+                    if (kidRace && kidRace->IsChildRace()) {
+                        s_kidModelRefused.insert(id);
+                        st.phase = 0; st.readN = 0; st.parked = false; st.parkWhy = "";
+                        logger::info("PIVRESCALE {:08X} latch REFUSED (pivLatchCheck {}): a CHILD - median node arc {:.3f} u is {:+.3f} u ({:+.2f} %) "
+                                     "off the {} model {:.3f} u ({} x GetScale {:.4f}), tolerance {:.2f} % -> NOT re-armed this load (no "
+                                     "retry: her pivots stay as built, her capsules ride GetScale)",
+                                     id, lc, medNodeArc, medNodeArc - model, 100.f * (medNodeArc - model) / model, baseOn ? "her skeleton file's" : "human",
+                                     model, baseOn ? fmt::format("{:.4f}", baseArc) : std::string("48.045"), getScale, 100.f * PivLatchTolFrac());
+                        return;
+                    }
+                    char rep[96] = "";
+                    if (lc == 2) {
+                        if (prevArc > 0.f) std::snprintf(rep, sizeof rep, " / and not a repeat of %.3f", static_cast<double>(prevArc));
+                        else std::snprintf(rep, sizeof rep, " / and no earlier refused median to repeat");
+                    }
+                    if (baseOn)
+                        logger::info("PIVCHECK {:08X} nodeArc {:.3f} u vs her model {:.3f} u (base {:.4f} {} x GetScale {:.4f}) -> DIFFERS {:+.2f} % (tolerance "
+                                     "{:.2f} % = {:.3f} u){} -> retry (a median that repeats this one within the tolerance is ADOPTED - consistent)",
+                                     id, medNodeArc, model, baseArc, baseRow ? "(file)" : "(XP32)", getScale, 100.f * (medNodeArc - model) / model,
+                                     100.f * PivLatchTolFrac(), tolU, rep);
+                    else
+                    logger::info("PIVRESCALE {:08X} latch REFUSED (pivLatchCheck {}): median node arc {:.3f} u is {:+.3f} u ({:+.2f} %) off her model "
+                                 "{:.3f} u (48.045 x GetScale {:.4f}) - tolerance {:.2f} % ({:.3f} u){} -> retry",
+                                 id, lc, medNodeArc, medNodeArc - model, 100.f * (medNodeArc - model) / model, model, getScale,
+                                 100.f * PivLatchTolFrac(), tolU, rep);
+                    retry("node arc off the model");
+                    return;
+                }
+                st.pendArc = 0.f;
+            }
+            nodeArc = medNodeArc;
+            s_arcTrueScale[id]  = nodeArc / kBaseArc;
+            s_arcTrustScale[id] = rootScaleNow;
+            if (baseOn) {
+
+                s_arcTrueScale[id]    = baseAgreed ? getScale : nodeArc / baseArc;
+                s_arcNodeMeasured[id] = medNodeArc;
+                if (!checkIt)
+                    logger::info("PIVCHECK {:08X} not checked (a werewolf / beast skeleton with no table row) -> her size x{:.4f} = nodeArc {:.3f} / base {:.4f}",
+                                 id, s_arcTrueScale[id], medNodeArc, baseArc);
+            }
+
+            if (!baseAgreed) GrabDiag::ForceReDress(id);
+
+            if (a_note) {
+                a_note->latched     = true;
+                a_note->medNodeArc  = medNodeArc;
+                a_note->medHavokArc = medHavokArc;
+                a_note->getScale    = getScale;
+                a_note->rootScale   = rootScaleNow;
+                a_note->cleanWorst  = st.cleanWorst;
+                a_note->dirtyN      = st.dirtyN;
+            }
+            st.dirtyN = 0;
+            logger::info("PIVRESCALE {:08X} trueScale LATCHED x{:.4f} (median of 5 node reads {:.2f}u) "
+                         "— measured once, re-applied from here on", id, baseOn ? s_arcTrueScale[id] : nodeArc / kBaseArc, medNodeArc);
+        }
+        const float arcScale = baseOn ? s_arcTrueScale[id] : nodeArc / kBaseArc;
+
+        const float target  = ragOn ? nodeArc * ragRatio : nodeArc;
+        const float factor  = target / medHavokArc;                  // the correction (== trueScale/build_scale)
+        if (ragDiffers) {
+            const float t1  = nodeArc * (ragBase / baseArc);
+            const float f1  = t1 / medHavokArc;
+            const float f0  = nodeArc / medHavokArc;
+            const bool  no1 = std::fabs(t1 - medHavokArc) <= 0.5f || std::fabs(f1 - 1.f) < 0.002f;
+            logger::info("PIVRAGBASE {:08X} her ragdoll is built on her animation skeleton's Spn0..Head arc {:.4f} u, her drawn skeleton FILE's is {:.4f} u "
+                         "(x{:.4f}: beyond the {:.2f} % tolerance) | at pivRagdollBase 1 the joints' target = her measured scale x{:.4f} (nodeArc {:.3f} / "
+                         "her file base) x her ragdoll's base = {:.3f} u vs havok {:.3f} u -> x{:.4f} ({}) | at 0 (B54) = her drawn nodeArc -> x{:.4f} | "
+                         "pivRagdollBase {} -> {}",
+                         id, ragBase, baseArc, ragBase / baseArc, 100.f * PivLatchTolFrac(), nodeArc / baseArc, nodeArc, t1, medHavokArc, f1,
+                         no1 ? "nothing to write: her ragdoll is as built for her size" : "a genuine mis-build: corrected toward her ragdoll's own base",
+                         f0, ragOn ? 1 : 0, ragOn ? "her ragdoll's OWN base" : "B54's target (her drawn nodes)");
+        }
+        logger::info("PIVARC {:08X} nodeArc={:.3f}{} medHavokArc={:.3f} (spread={:.2f}) -> factor x{:.4f} trueScale={:.4f} (GetScale {:.4f}){}",
+                     id, nodeArc, trusted ? " [trusted]" : " [latched]", medHavokArc, spread, factor, arcScale, getScale,
+                     ragOn ? fmt::format(" | target {:.3f} u = her ragdoll's own base x her scale (PIVRAGBASE)", target) : std::string());
         st.phase = 0;                                               // DONE -> idle until the next rebuild
-        if (std::fabs(nodeArc - medHavokArc) <= 0.5f) return;       // already correct (any scale) -> zero writes
+        if (std::fabs(target - medHavokArc) <= 0.5f) return;
         if (!(factor > 0.3f && factor < 3.f)) return;               // implausible -> never write garbage
         if (std::fabs(factor - 1.f) < 0.002f) return;               // nothing meaningful to scale
         if (g_tune.pivReScaleApply < 0.5f) return;                  // diagnostic mode: measure + log, don't write
 
+        {
+            int resolvable = 0;
+            const char* firstMissing = nullptr;
+            for (int j = 0; j < 17; ++j) {
+                auto* rc = PivFindBodyRE(actor, kDChild[j]);
+                auto* ro = rc ? PivFindBodyRE(actor, kDOther[j]) : nullptr;
+                if (rc && ro && PivFindJoint(reinterpret_cast<hkpEntity*>(rc), reinterpret_cast<hkpEntity*>(ro))) ++resolvable;
+                else if (!firstMissing) firstMissing = kDName[j];
+            }
+            if (resolvable != 17) {
+                logger::warn("PIVRESCALE {:08X} factor x{:.4f} REFUSED — only {}/17 joints resolve (first missing: '{}'); a "
+                             "partial re-scale would leave those limbs at the engine's build scale (lopsided). Zero writes.",
+                             id, factor, resolvable, firstMissing ? firstMissing : "?");
+                return;
+            }
+        }
+
+        {
+            float backMax = 0.f;
+            if (const int back = PivTurnRestore(actor, &backMax); back > 0)
+                logger::info("TURNPIV RESCALE {:08X}: {} moved joint(s) restored (up to {:.2f} u) before ReScale's x{:.4f} write; they move again next "
+                             "drive from the new baked values", id, back, backMax, factor);
+        }
         int scaledNow = 0;
         for (int j = 0; j < 17; ++j) {                               // all 12 joints, L+R (the 17-entry table)
             auto* reChild = PivFindBodyRE(actor, kDChild[j]);
@@ -1290,43 +2033,22 @@ namespace ObjectHold {
         }
         if (scaledNow)
             logger::info("PIVRESCALE {:08X} MIS-SCALED (nodeArc={:.2f} medHavokArc={:.2f}) -> UNIFORM x{:.4f} "
-                         "trueScale={:.4f} on {} constraint(s), both copies, L+R",
-                         id, nodeArc, medHavokArc, factor, arcScale, scaledNow);
-            // ── SELF-VERIFY (2026-08-01, user-caught) ───────────────────────────────────
-            // "ReScale fired" is NOT "the result is right". This receipt reports the drive
-            // TARGET; the user had a head 3u low with this exact line reading a clean
-            // x1.0521 / trueScale 0.9514. That is the ledger's oldest rule (measure the
-            // SETTLED bodies, never the command) being violated by the correction's own
-            // logging. Arm a PIVTRACK audit ~1.5s later — long enough for the PD drive to
-            // settle — so every re-scale states its OUTCOME, per joint, in game units.
-            // H= is the head. Non-zero after a correction means the correction did not land.
+                         "trueScale={:.4f} on {} constraint(s), both copies, L+R{}",
+                         id, nodeArc, medHavokArc, factor, arcScale, scaledNow,
+                         ragOn ? fmt::format(" | target {:.2f} u = her ragdoll's own base x her scale (PIVRAGBASE)", target) : std::string());
+
             { std::lock_guard<std::mutex> gv(g_rsvMx); g_rescaleVerifyAt[id] = RsvNowMs() + 1500; }
     }
 
-    // ── JOINT TRACK (2026-07-10 — the actor-scale audit, console `jtrack`, READ-ONLY) ─────────────
-    // For EVERY ragdoll joint, measure where the Havok constraint pivot actually sits in the world
-    // versus where its XP32 bone node is. Writes NOTHING to any constraint (no heal, no descale, no
-    // arming) — pure measurement to settle whether a scaled actor's pivots drift with distance from
-    // the root (the engine pivot×GetScale bug PivDescaleApply targets). Same 17 joints (left side
-    // included) PivDescaleApply sweeps, via the shared kDChild/kDOther/kDName tables.
-    // HEAD-GAP SAMPLER (2026-07-13, the user's head-trim design): the head joint's
-    // pivot-vs-node Z gap, game units — one joint's worth of the jtrack math, exported
-    // so the root conform can trim its captured constant by the MEASURED head error.
-    // RAGDOLL-ATTACHED gate (2026-07-13, the furniture-poisoning fix): FALSE while the
-    // actor sits/sleeps/uses furniture or is in a ragdoll state — PLANCK loosens the
-    // ragdoll from the skeleton there ("green" bodies), so ANY measurement taken is
-    // garbage and must not latch. All samplers (measured-scale, root capture, head
-    // trim) gate on this and RE-MEASURE on the stand-up transition.
-    bool ActorRagdollAttached(RE::Actor* actor)
+    bool ActorRagdollAttached(RE::Actor* actor, bool a_legacyFurn)
     {
+        const bool legacy = a_legacyFurn || !CalibFurnSitStateOn();
         if (!actor) return false;
         if (actor->IsInRagdollState()) return false;
         if (auto* st = actor->AsActorState()) {
-            if (st->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal) return false;
-            // 2026-07-13 conflict-forecast additions (Report 17A-20/21, same flags word):
-            // kGetUp flips IsInRagdollState false while the body is still mid-get-up —
-            // without this the stood-up edge fires and captures get-up garbage; swimming
-            // holds a horizontal pose that can fill a whole 10-sample window.
+            if (legacy ? st->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal
+                       : ArmIK::FurnSitStateBusy(static_cast<int>(st->GetSitSleepState()))) return false;
+
             if (st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal) return false;
             if (st->IsSwimming()) return false;
         }
@@ -1336,8 +2058,35 @@ namespace ObjectHold {
         // (paralysis/capture/down-state mods do this) — engine bookkeeping still reads
         // attached, so the samplers would latch poisoned constants.
         if (!actor->IsAIEnabled()) return false;
-        if (actor->GetOccupiedFurniture()) return false;
+        if (legacy && actor->GetOccupiedFurniture()) return false;
         return true;
+    }
+
+    void PivJointCensus(void* const* a_bodies, int a_n, int& a_own, int& a_outside)
+    {
+        a_own = a_outside = 0;
+        if (!a_bodies || a_n <= 0) return;
+        auto hers = [&](const hkpEntity* a_e) {
+            for (int i = 0; i < a_n; ++i)
+                if (a_bodies[i] == static_cast<const void*>(a_e)) return true;
+            return false;
+        };
+        auto take = [&](hkpEntity* a_self, hkpConstraintInstance* a_ci, bool a_master) {
+            if (!a_ci) return;
+            hkpEntity* a = a_ci->getEntityA();
+            hkpEntity* b = a_ci->getEntityB();
+            hkpEntity* p = (a == a_self) ? b : a;
+            const int  k = PassengerRule::CensusOf(a_master, p != nullptr && hers(p));
+            if (k == PassengerRule::kCensusOwn) ++a_own;
+            else if (k == PassengerRule::kCensusOutside) ++a_outside;
+        };
+        for (int i = 0; i < a_n; ++i) {
+            auto* ent = static_cast<hkpEntity*>(static_cast<hkpRigidBody*>(a_bodies[i]));
+            if (!ent) continue;
+            auto* acc = static_cast<hkpEntityConstraintAccess*>(ent);
+            for (int k = 0; k < acc->m_constraintsMaster.getSize(); ++k) take(ent, acc->m_constraintsMaster[k].m_constraint, true);
+            for (int k = 0; k < acc->m_constraintsSlave.getSize(); ++k) take(ent, acc->m_constraintsSlave[k], false);
+        }
     }
 
     bool PivHeadGapZ(RE::Actor* actor, float& outZ)

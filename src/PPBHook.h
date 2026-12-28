@@ -1,12 +1,7 @@
+// PPBHook.h - the per-NPC work of one physics frame: heel follow, pose conform, drive weights, joint targets (declarations)
 #pragma once
 #include <cstdint>   // std::uint64_t — the pose-conform perf-stat surface
 
-// ============================================================================
-//  PPBHook — the per-actor pipeline that rides PPB's own 0xB266AB pre-drive
-//  chain hook, plus the heel-fix halves and the statue store. The namespace
-//  stays ArmIK (verbatim port from AIHands' ArmIK.cpp PPB segments) so every
-//  ported call site and log line survives the split unchanged.
-// ============================================================================
 namespace ArmIK {
 
     // The hook body: runs for EVERY driven non-player actor (no AIH graph-var gate).
@@ -22,6 +17,9 @@ namespace ArmIK {
     // Heel-fix per-thread drive bias for the CURRENT driveToPose (set by ApplyHeelFix inside
     // ApplyToPoseTrack; consumed by Hooks::InnerDriveChainHook while the outer frame is on the stack).
     float GetHeelDriveBias();
+
+    void HeelBiasUsed();
+    void HeelDriveDone(float a_deltaTime);
     bool  HeeledSticky(RE::Actor* actor);   // DEPRECATED 2026-08-29 (offset-is-the-state) — no runtime caller
     void  ClearHeeledSticky();
 
@@ -34,9 +32,66 @@ namespace ArmIK {
     void ResolveHeelsFix();
     bool HeelsFixHeeled(RE::Actor* actor);  // DEPRECATED — kept only for the startup info line
 
-    // The COMPENSATION half (v4): called from Hooks::PostPhysicsDriverChainHook AFTER downstream
-    // postPhysics has written the pose — subtracts heelZ from the root bone so the visual stays planted.
-    void ApplyHeelPostFix(RE::hkbRagdollDriver* driver, void* generatorOutputRaw);
+    void ApplyHeelPostFix(RE::hkbRagdollDriver* driver, void* generatorOutputRaw, const float* a_heelRetBefore = nullptr);
+
+    bool HeelRetLive();
+
+    bool HeelRetBefore(RE::hkbRagdollDriver* driver, const void* generatorOutputRaw, float& a_z);
+    void HeelRetOnFrame();
+    void ClearHeelRet();
+
+    void PassengerInstall();
+    void PassengerOnFrame();
+    void CacheRootSweep();
+    void PassengerMotionTick(RE::Actor* actor);
+    int  PassengerInnerBegin(void* controller);
+    void PassengerDriveDone();
+    bool PassengerFloorDrivenOnly(std::uint32_t a_id, int a_kind);
+    void PassengerNoteEquip(std::uint32_t a_id, std::uint32_t a_form, bool a_equipped, std::uint32_t a_slots);
+    void ClearPassengers();
+
+    void PassengerScanRequest(std::uint32_t a_id, std::string* a_reply);
+
+    void ApplyPoseSmoothPostFix(RE::hkbRagdollDriver* driver, void* generatorOutputRaw);
+
+    bool HeelGateFollows(float a_z);
+    bool HeelWorldScaleOf(const RE::NiAVObject* a_npcNode, const RE::NiAVObject* a_root, float& a_S);
+
+    bool HeelsFixPresent();
+    bool TurnMirrorWriteOn();
+    bool HfSignedEff();
+    bool HfScaledEff();
+
+    bool TurnMirrorPivotsOn();
+    bool TurnMirrorChopOn();
+    bool TurnMirrorLiftOn();
+    bool TurnMirrorPelvisWcOn();
+
+    bool TurnMirrorPelvisWcAny();
+    bool TurnMirrorPelvisWc(std::uint32_t a_id, const void* a_root3D, float a_Rw[9], float a_tw[3]);
+
+    void LogHeelsFixFeature();
+
+    bool TurnMirrorHfOn(std::uint32_t a_id, std::string* a_txt);
+
+    struct TurnMirrorVerdict {
+        std::uint32_t mask{ 0 };
+        int           ix[20]{};
+        float         q[20][4]{};
+        float         f{ 1.f };
+        std::uint32_t id{ 0 };
+    };
+    void TurnMirrorPostBefore(RE::hkbRagdollDriver* driver, void* generatorOutputRaw, TurnMirrorVerdict* a_verdict = nullptr);
+
+    void TurnMirrorPostAfter(RE::hkbRagdollDriver* driver, void* generatorOutputRaw, const TurnMirrorVerdict& a_verdict);
+
+    bool SpineWatchLive();
+    bool SpineWatchPostWanted();
+    void SpineWatchPost(RE::hkbRagdollDriver* driver, void* generatorOutputRaw);
+    void SpineWatchFrame();
+    void SpineWatchEdge(std::uint32_t a_id, const char* a_why);
+    void SpineWatchScriptStep();
+    void SpineWatchClearAll();
 
     // XP32 POSE-CONFORM (2026-07-10): consumed by Hooks::InnerDriveChainHook (0xA26C05) — overwrites
     // the ragdoll-local drive pose's per-bone TRANSLATIONS with the XP32-chain values parked in the
@@ -72,6 +127,8 @@ namespace ArmIK {
     // baseline. The travel sensor zeroes it at the instant of contact, which removes each joint's resting lag
     // without an EMA that could absorb the push. World units.
     bool GetPushGapRaw(std::uint32_t actorFormId, int slot, float outRaw[3]);
+
+    std::uint32_t GetWordGaps(std::uint32_t actorFormId, const int* a_keys, int a_n, float (*a_out)[3]);
     // ★ v29 FOOT TRIP CHANNEL: the foot NODE's height above the foot the ANIMATION wants this frame (world game units;
     // foot 0 = R, 1 = L). A stride moves both; a trip or a player lift moves only the node. Its own map - no touch slot,
     // so no push path reads it. false = not published or stale.
@@ -85,6 +142,11 @@ namespace ArmIK {
     enum : std::uint8_t { kFurnFree = 0, kFurnBusy = 1, kFurnLean = 2 };
     std::uint8_t PushFurnitureVerdict(RE::Actor* actor);
 
+    bool        FurnSitStateBusy(int a_sit);
+    const char* FurnSitStateName(int a_sit);
+
+    std::string LastIdleText(RE::Actor* a_actor);
+
     void GetPoseConformStats(std::uint64_t& fires, std::uint64_t& sumNs, std::uint64_t& maxNs);
     void ResetPoseConformStats();
 
@@ -95,8 +157,22 @@ namespace ArmIK {
     // Read-only statue-flag query (the `probe` command's statue context).
     bool IsStatueFlagged(std::uint32_t id);
 
-    // kPreLoadGame teardown: the Havok world + drivers are rebuilt across a load.
+    void  UprightGuardTick(RE::Actor* actor);
+
+    void  FollowRagGuardTick(RE::Actor* actor);
+
+    float UprightActorNow(RE::Actor* actor);
+
+    bool SetReDriveOverride(std::uint32_t actorFormId, const char* xp32NodeName, float weight);
+    bool GetReDriveOverride(std::uint32_t actorFormId, const char* xp32NodeName, float& outWeight);
+    void ClearReDriveOverride(std::uint32_t actorFormId);
+    void ClearReDriveOverrides();
+    int  ReDriveOverrideCount();
+
+    void ClearUprightState();
     void ClearBindRelCache();       // drop the per-driver bind-relation / clavicle-follow cache
     void ClearStatueSet();          // drop all statue flags
-    void ClearPoseConformCache();   // drop the per-actor node/ragdoll conform map (root + ragdoll pointers dangle)
+    void ClearPoseConformCache();
+
+    bool ConfAFromBOf(std::uint32_t a_actorFormId, const char* a_node, float a_R[9], float a_T[3]);
 }

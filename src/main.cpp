@@ -1,41 +1,84 @@
+// main.cpp - SKSE entry: load order of every install step, console commands, save and load
 #include "PCH.h"
+#include "SceneGate.h"
+#include "YoungRace.h"
 #include "Hooks.h"
+#include "EpochRule.h"
 #include "PPBHook.h"   // kPreLoadGame teardown: bind-rel cache + statue set
 #include "PivFix.h"    // kPreLoadGame teardown: per-actor pivot state
 #include "Tuning.h"    // ObjectHold::InitHeelFixDefault / ToggleHeelFix
 #include "DeviceGesture.h"
 #include "HoldPool.h"
+#include "HiggsDropTag.h"
 #include "OutfitGuard.h"   // Actor::HasOutfitItems guard — a hold-pool NPC is never re-issued her outfit (2026-09-06)
 #include "Ini.h"           // PPB.ini [Features] — the FOMOD feature switches (2026-09-11)
 #include "CapFix.h"    // CapFixConsole — the in-game hand-capsule editor
+#include "CapsuleDescriptor.h"
 #include "Natives.h"
+#include "HoldGuard.h"
+#include "PpbRestraintAPI.h"
+#include "Restraint.h"
 #include "PpbApi.h"     // public touch API: plugin-message listener + load teardown   // PPB_Native.SetStatuePose / SetHeelFix / ToggleHeelFix
 #include "PushStep.h"   // PushStep::ClearOnLoad — v11.1b: drop the engine hand-travel anchors across a load
+#include "PoseSmooth.h"
 #include "Interop.h"   // Interop::AcquireHiggs — the PivFix grab gate's HIGGS handshake
 #include "PerfSys.h"
 #include "RayTel.h"    // RayTel — kPreLoadGame counter reset (the vtable patch itself lives in the EXE image)
 #include "FsmpLink.h"   // SMP engine plugin-interface handshake (stage 1, 2026-07-11)   // PerfSys::RegisterHiggs / ClearOnLoad — the collision perf system
 #include "Probe.h"     // Probe::DumpActorState — the `probe` console command
 #include "Diag.h"      // Diag — the read-only perf/contact/census instrument (`perf` + `capdis`)
+#include "DressGate.h"
 #include "NpcFingerTest.h"  // NpcFinger — the `nfing` console command + kPreLoadGame teardown
+#include "butt/HavokButt.h"
+#include "lips/HavokLips.h"
+#include "pelvis/HavokPelvis.h"
+#include "tail/HavokTail.h"
+#include "shlong/HavokShlong.h"
+#include "OStrandsLink.h"
+#include "RmTagPin.h"
 #include "HandBox.h"
 #include "RagFrame.h"   // RAGFRAME onset receipt — kPreLoadGame teardown
 #include "DismemberGuard.h"  // DF/NGD ↔ PLANCK guard: death-grace ignore + head-clone exclusion (2026-07-26)
+#include "FrameLanes.h"
 #include "Orifice.h"    // Orifice::ClearOnLoad — restore every held bone ring before a load
 
 #include <Windows.h>  // GetModuleHandleA — sibling-mod presence checks for the trace
+#include "breast/Softbody.h"
+#include "breast/OwnSkin.h"
+#include "breast/SkinMesh.h"
+#include "breast/PrivateWorld.h"
+#include "PpbCheck.h"
+#include "GameFile.h"
+#include "SkelIniRule.h"
+#include "PcwCheck.h"
+#include "MtpProbe.h"
+#include "LegSet.h"
+#include "WcBody.h"
+#include "RigWorld.h"
+#include "TestSeq.h"
+#include "HavokMeter.h"
+#include "HopLog.h"
+#include "WeaponSwing.h"
+#include "AirMovers.h"
 #include <cstdio>     // snprintf — the environment fingerprint line
+#include <cstring>
+#include <intrin.h>
+#include <bit>
 #include <cstdlib>    // strtoul — PPB_skeletons.txt npcCap FormID parse
 #include <algorithm>  // std::find — npcName distinct-race collection
 #include <fstream>    // PPB_skeletons.txt reader
 #include <sstream>    // line tokenizer
 #include <string>
 #include <vector>     // npcName mapped-race list
+#include <array>
+#include <unordered_map>
+#include <filesystem>
+#include <system_error>
 
 namespace logger = SKSE::log;
 
 SKSEPluginInfo(
-    .Version              = { 2, 1, 1 },
+    .Version              = { 3, 0, 0 },
     .Name                 = "PPB",
     .Author               = "mad72",
     .StructCompatibility  = SKSE::StructCompatibility::Independent,
@@ -54,12 +97,54 @@ static void InitLogging()
     }
     *path /= "PPB.log";
 
+    std::string kept;
+    std::string shifted;
+    {
+
+        for (int i = 3; i >= 0; --i) {
+            const std::filesystem::path from = path->parent_path() / fmt::format("PPB.log{}", i);
+            const std::filesystem::path to   = path->parent_path() / fmt::format("PPB.log{}", i + 1);
+            std::error_code             e1;
+            if (!std::filesystem::exists(from, e1)) continue;
+            std::error_code e2;
+            std::filesystem::rename(from, to, e2);
+            if (e2) {
+                std::error_code e3;
+                std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, e3);
+                if (e3) shifted += fmt::format(" | PPB.log{} NOT kept as PPB.log{}: the rename failed ({}) and the copy failed ({})", i, i + 1,
+                                               e2.message(), e3.message());
+            }
+        }
+        std::error_code             ec;
+        const std::filesystem::path log0 = path->parent_path() / "PPB.log0";
+        if (!std::filesystem::exists(*path, ec))
+            kept = ec ? fmt::format("the previous session's PPB.log was NOT kept as PPB.log0: it could not be looked at ({})", ec.message())
+                      : std::string("the previous session's PPB.log was NOT kept as PPB.log0: there was none");
+        else {
+            const auto        bytes = std::filesystem::file_size(*path, ec);
+            const std::string size  = ec ? std::string("its size not read") : fmt::format("{} bytes", bytes);
+            std::error_code   ecRename;
+            std::filesystem::rename(*path, log0, ecRename);
+            if (!ecRename)
+                kept = fmt::format("the previous session's PPB.log was kept as PPB.log0 ({})", size);
+            else {
+                std::error_code ecCopy;
+                std::filesystem::copy_file(*path, log0, std::filesystem::copy_options::overwrite_existing, ecCopy);
+                kept = !ecCopy ? fmt::format("the previous session's PPB.log was kept as PPB.log0 ({}) - by a copy: the rename failed ({})", size,
+                                             ecRename.message())
+                               : fmt::format("the previous session's PPB.log was NOT kept as PPB.log0: the rename failed ({}) and the copy "
+                                             "failed ({})", ecRename.message(), ecCopy.message());
+            }
+        }
+    }
+
     auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path->string(), true);
     auto log  = std::make_shared<spdlog::logger>("PPB", sink);
     log->set_level(spdlog::level::info);
     log->flush_on(spdlog::level::info);
     spdlog::set_default_logger(std::move(log));
     spdlog::set_pattern("[%H:%M:%S.%e] [%l] %v");
+    spdlog::info("{} | the last 5 sessions are kept: PPB.log0 (the previous) ... PPB.log4 (the oldest){}", kept, shifted);
 }
 
 // ── Console command: HeelFix (alias hf) ──────────────────────────────────────
@@ -172,6 +257,228 @@ static bool ProbeConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::S
         const char* nm = (base && base->GetFullName()) ? base->GetFullName() : "<unnamed>";
         console->Print("PROBE %s (%08X) -> full state dumped to PPB.log", nm, actor->GetFormID());
     }
+    return true;
+}
+
+struct HcScanAsk {
+    std::uint32_t size;
+    std::uint32_t actorFormId;
+    std::uint32_t steps;
+    std::uint32_t flags;           // 0
+    char*         reply;
+    std::uint32_t replyCap;
+    std::uint32_t reserved;        // 0
+};
+static_assert(sizeof(HcScanAsk) == 32 && offsetof(HcScanAsk, steps) == 8 && offsetof(HcScanAsk, reply) == 16 && offsetof(HcScanAsk, replyCap) == 24,
+              "HcScanAsk = the Havok Converter's 32-byte layout (their letter sec. 2.1)");
+static const char* s_scanName = "scan";
+static bool ScanConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                            RE::TESObjectREFR* a_thisObj, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                            double&, std::uint32_t&)
+{
+    auto* actor   = StatueTargetActor(a_thisObj);
+    auto* console = RE::ConsoleLog::GetSingleton();
+    if (!actor) {
+        if (console) console->Print("PPB: no NPC selected - click one in the console first, then type '%s'.", s_scanName);
+        return true;
+    }
+
+    const std::uint32_t steps       = static_cast<std::uint32_t>(ObjectHold::ScanStepsCount());
+    char                hcLine[160] = "";
+    HcScanAsk           ask{ sizeof(HcScanAsk), actor->GetFormID(), steps, 0, hcLine, sizeof(hcLine), 0 };
+    const auto*         mi    = SKSE::GetMessagingInterface();
+    const bool          hcGot = mi && mi->Dispatch(0x43534348  , &ask, static_cast<std::uint32_t>(sizeof(ask)), "HavokConverter");
+    hcLine[sizeof(hcLine) - 1] = '\0';
+    const bool          record = ObjectHold::RigWorldOn();
+    RigWorld::ScanRwAsk(actor->GetFormID(), steps, hcLine, hcGot, record);
+    std::string reply;
+    ArmIK::PassengerScanRequest(actor->GetFormID(), &reply);
+    if (console) {
+        auto* base = actor->GetActorBase();
+        const char* nm = (base && base->GetFullName()) ? base->GetFullName() : "<unnamed>";
+        if (record)
+            console->Print("SCAN %s %08X: %s | her rig world: %u step(s) from PPB's next window - see PPB.log", nm, actor->GetFormID(), reply.c_str(), steps);
+        else
+            console->Print("SCAN %s %08X: %s | her rig world: none to record (rigWorld 0) - see PPB.log", nm, actor->GetFormID(), reply.c_str());
+        console->Print("SCAN %08X HavokConverter: %s", actor->GetFormID(),
+                       hcLine[0] ? hcLine : (hcGot ? "received the message, wrote no line" : "did not answer (older / absent)"));
+    }
+    return true;
+}
+
+static bool ConsoleNameTaken(const char* a_name)
+{
+    auto* cmds = RE::SCRIPT_FUNCTION::GetFirstConsoleCommand();
+    if (!cmds) return false;
+    for (std::uint16_t i = 0; i < RE::SCRIPT_FUNCTION::Commands::kConsoleCommandsEnd; ++i) {
+        const char* f = cmds[i].functionName;
+        const char* s = cmds[i].shortName;
+        if ((f && _stricmp(f, a_name) == 0) || (s && _stricmp(s, a_name) == 0)) return true;
+    }
+    return false;
+}
+
+static void ReleaseMovementDispatch(RE::Actor* actor, int mode, const char* verb)
+{
+    auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+    if (!vm) {
+        logger::info("RELEASE {:08X} {}: no VM — nothing dispatched", actor->GetFormID(), verb);
+        return;
+    }
+    auto* args = RE::MakeFunctionArguments(static_cast<std::int32_t>(actor->GetFormID()),
+                                           static_cast<std::int32_t>(mode));
+    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
+    vm->DispatchStaticCall("PPB_DeviceEquip", "ReleaseMovement", args, cb);
+    delete args;
+    logger::info("RELEASE {:08X} {} -> PPB_DeviceEquip.ReleaseMovement(mode {}) dispatched: {}. Watch whether "
+                 "she walks; `probe` her after. If THIS verb frees her, the leak is that hold.",
+                 actor->GetFormID(), verb, mode,
+                 mode == 1 ? "Actor.SetDontMove(false)" : "Actor.SetRestrained(false)");
+}
+
+static bool UnfreezeConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                                RE::TESObjectREFR* a_thisObj, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                                double&, std::uint32_t&)
+{
+    auto* actor = StatueTargetActor(a_thisObj);
+    auto* console = RE::ConsoleLog::GetSingleton();
+    if (!actor) {
+        if (console) console->Print("PPB: no NPC selected - click one in the console first, then type 'unfreeze'.");
+        return true;
+    }
+    ReleaseMovementDispatch(actor, 1, "unfreeze");
+    if (console) console->Print("PPB unfreeze %08X -> Actor.SetDontMove(false) dispatched. Does she walk now?", actor->GetFormID());
+    return true;
+}
+
+static bool UnrestrainConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                                  RE::TESObjectREFR* a_thisObj, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                                  double&, std::uint32_t&)
+{
+    auto* actor = StatueTargetActor(a_thisObj);
+    auto* console = RE::ConsoleLog::GetSingleton();
+    if (!actor) {
+        if (console) console->Print("PPB: no NPC selected - click one in the console first, then type 'unrestrain'.");
+        return true;
+    }
+    ReleaseMovementDispatch(actor, 2, "unrestrain");
+    if (console) console->Print("PPB unrestrain %08X -> Actor.SetRestrained(false) dispatched. Does she walk now?", actor->GetFormID());
+    return true;
+}
+
+static bool HsbConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                           RE::TESObjectREFR*, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                           double&, std::uint32_t&)
+{
+    const bool hidden = PpbBreast::Softbody::ToggleHidden();
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print(hidden ? "PPB: breast spheres HIDDEN - her spine2 breast capsules (C11/C12 + C19-C24) stay. Type 'hsb' again to bring the breasts back."
+                              : "PPB: breast spheres SHOWN - they are rebuilt within a second.");
+    return true;
+}
+
+static bool HsbPerfConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                               RE::TESObjectREFR*, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                               double&, std::uint32_t&)
+{
+    char msg[512] = {};
+    PpbBreast::Softbody::BenchToggle(msg, sizeof(msg));
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg);
+    return true;
+}
+
+static bool PcwTestConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                               RE::TESObjectREFR*, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                               double&, std::uint32_t&)
+{
+    char msg[512] = {};
+    TestSeq::ConsoleToggle(msg, sizeof(msg));
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg);
+    return true;
+}
+static bool PcwNextConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                               RE::TESObjectREFR*, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                               double&, std::uint32_t&)
+{
+    char msg[256] = {};
+    TestSeq::ConsoleNext(msg, sizeof(msg));
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg);
+    return true;
+}
+
+static RE::SCRIPT_PARAMETER kSdmPinParams[] = {
+    { "mode", RE::SCRIPT_PARAM_TYPE::kFloat, true },
+};
+static bool SdmPinConsoleExec(const RE::SCRIPT_PARAMETER* a_paramInfo, RE::SCRIPT_FUNCTION::ScriptData* a_scriptData,
+                              RE::TESObjectREFR* a_thisObj, RE::TESObjectREFR* a_containingObj, RE::Script* a_scriptObj,
+                              RE::ScriptLocals* a_locals, double&, std::uint32_t& a_opcodeOffsetPtr)
+{
+    constexpr float kUnset = 3.0e8f;
+    float fmode = kUnset;
+    RE::Script::ParseParameters(a_paramInfo, a_scriptData, a_opcodeOffsetPtr, a_thisObj, a_containingObj,
+                                a_scriptObj, a_locals, &fmode);
+    const int mode = (fmode < 1.0e8f) ? static_cast<int>(fmode + 0.5f) : 0;
+    const std::string msg = HoldGuard::DevPin(StatueTargetActor(a_thisObj), mode);
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg.c_str());
+    return true;
+}
+
+static bool HavokMsConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                               RE::TESObjectREFR*, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                               double&, std::uint32_t&)
+{
+    char msg[256] = {};
+    HavokMeter::ConsoleToggle(msg, sizeof(msg));
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg);
+    return true;
+}
+
+static bool JitRecConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                              RE::TESObjectREFR* a_thisObj, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                              double&, std::uint32_t&)
+{
+    char msg[1024] = {};
+    JitRec::ConsoleToggle(StatueTargetActor(a_thisObj), msg, sizeof(msg));
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg);
+    return true;
+}
+
+static bool TrkConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                           RE::TESObjectREFR*, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                           double&, std::uint32_t&)
+{
+    char msg[256] = {};
+    ObjectHold::WcGhostVizTrk(msg, sizeof(msg));
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg);
+    return true;
+}
+
+static bool PcwAbConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                             RE::TESObjectREFR*, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                             double&, std::uint32_t&)
+{
+    char msg[512] = {};
+    TestSeq::ConsoleAb(msg, sizeof(msg));
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg);
+    return true;
+}
+
+static bool PcwCheckConsoleExec(const RE::SCRIPT_PARAMETER*, RE::SCRIPT_FUNCTION::ScriptData*,
+                                RE::TESObjectREFR*, RE::TESObjectREFR*, RE::Script*, RE::ScriptLocals*,
+                                double&, std::uint32_t&)
+{
+    char msg[900] = {};
+    PcwCheck::ConsoleCheck(msg, sizeof(msg));
+    if (auto* console = RE::ConsoleLog::GetSingleton())
+        console->Print("%s", msg);
     return true;
 }
 
@@ -316,19 +623,26 @@ static void RegisterConsoleCommands()
         if (!done) logger::info("Console-command donors for 'probe' all missing - command unavailable.");
     }
 
-    if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand("TestSeenData")) {   // unused vanilla slot (po3 pattern)
-        cmd->functionName        = "HeelFix";
-        cmd->shortName           = "hf";
-        cmd->helpString          = "Toggle PPB heel fix (heeled NPCs' ragdolls raised to match their bodies)";
-        cmd->referenceFunction   = false;
-        cmd->SetParameters();                       // zero parameters
-        cmd->executeFunction     = &HeelFixConsoleExec;
-        cmd->conditionFunction   = nullptr;
-        cmd->editorFilter        = false;
-        cmd->invalidatesCellList = false;
-        logger::info("Console command registered: 'HeelFix' (alias 'hf') — type it in the console to toggle.");
-    } else {
-        logger::info("Console-command donor 'TestSeenData' NOT found — 'HeelFix' command unavailable.");
+    {
+        static const char* kHfDonors[] = { "TestSeenData", "CollisionMesh", "CellInfo", "Polygons", "FunctionToggleVolumetricLightingTemporalAccumulation" };
+        bool done = false;
+        for (const char* donor : kHfDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "HeelFix";
+                cmd->shortName           = "hf";
+                cmd->helpString          = "Toggle PPB heel fix (heeled NPCs' ragdolls raised to match their bodies)";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();                       // zero parameters
+                cmd->executeFunction     = &HeelFixConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'HeelFix' (alias 'hf') (on donor '{}') — type it in the console to toggle.", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::info("Console-command donors for 'HeelFix' all missing (TestSeenData, CollisionMesh, CellInfo, Polygons, FunctionToggleVolumetricLightingTemporalAccumulation) — 'HeelFix' command unavailable.");
     }
 
     if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand("DumpNiUpdates")) {  // second unused donor slot
@@ -449,35 +763,291 @@ static void RegisterConsoleCommands()
         if (!done) logger::info("Console-command donors for 'jtrack' all missing — joint-track command unavailable.");
     }
 
+    {
+        static const char* kUnfreezeDonors[] = { "StartTrackPlayerDoors", "ToggleTrijuice", "TestLocalMap" };
+        bool done = false;
+        for (const char* donor : kUnfreezeDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBUnfreeze";
+                cmd->shortName           = "unfreeze";
+                cmd->helpString          = "Select an NPC, then 'unfreeze' — release a leaked Actor.SetDontMove(true) on her (moonwalk test, report 45)";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();
+                cmd->executeFunction     = &UnfreezeConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'unfreeze' (on donor '{}') — select an NPC, type 'unfreeze' to call SetDontMove(false).", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::info("Console-command donors for 'unfreeze' all missing — command unavailable.");
+    }
+    {
+        static const char* kUnrestrainDonors[] = { "StopTrackPlayerDoors", "ShowRenderPasses", "TogglePathLine" };
+        bool done = false;
+        for (const char* donor : kUnrestrainDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBUnrestrain";
+                cmd->shortName           = "unrestrain";
+                cmd->helpString          = "Select an NPC, then 'unrestrain' — release a leaked Actor.SetRestrained(true) on her (moonwalk test, report 45)";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();
+                cmd->executeFunction     = &UnrestrainConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'unrestrain' (on donor '{}') — select an NPC, type 'unrestrain' to call SetRestrained(false).", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::info("Console-command donors for 'unrestrain' all missing — command unavailable.");
+    }
+
+    if (Ini::FeatureHavokBreast()) {
+        static const char* kHsbDonors[] = { "TestLocalMap", "ToggleTrijuice", "TogglePathLine", "ShowRenderPasses" };
+        bool done = false;
+        for (const char* donor : kHsbDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBHavokBreast";
+                cmd->shortName           = "hsb";
+                cmd->helpString          = "'hsb' - hide / show the Havok breast spheres; her spine2 breast capsules (C11/C12 + C19-C24) stay visible";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();
+                cmd->executeFunction     = &HsbConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'hsb' (on donor '{}') — type 'hsb' to hide / show the Havok breast spheres.", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::info("Console-command donors for 'hsb' all missing — command unavailable.");
+    }
+
+    if (Ini::FeatureHavokBreast() && Ini::GetBool("Diagnostics", "bBreastBench", false)) {
+        static const char* kHsbPerfDonors[] = { "DumpTexturePalette", "ToggleCellNode", "OutputAllocations", "ShowRenderPasses" };
+        bool done = false;
+        for (const char* donor : kHsbPerfDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBHavokBreastBench";
+                cmd->shortName           = "hsbperf";
+                cmd->helpString          = "'hsbperf' - run the self-running Havok breast bench (about 3.6 min, results in PPB_bench.log); again = stop";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();
+                cmd->executeFunction     = &HsbPerfConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'hsbperf' (on donor '{}') — the Havok breast bench (results in PPB_bench.log).", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::info("Console-command donors for 'hsbperf' all missing — command unavailable.");
+    }
+
+    if (Ini::GetBool("Diagnostics", "bTestSeq", false)) {
+        struct C { const char* fn; const char* sh; const char* help; RE::SCRIPT_FUNCTION::Execute_t* exec; const char* donors[4]; };
+        static const C kCmds[] = {
+            { "PPBTestSeq",     "pcwtest", "'pcwtest' - start the test script PPB.ini [Diagnostics] sTestSeqScript names; again = stop, every knob back",
+              &PcwTestConsoleExec, { "BeginTrace", "GetLegalDocs", "GetSubscribedList", "GetFollowedList" } },
+            { "PPBTestSeqNext", "pcwnext", "'pcwnext' - end the waiting step of the running test script now",
+              &PcwNextConsoleExec, { "RequestOTP", "IsLoggedIn", "BNetLogout", "ForceFileCache" } },
+        };
+        const char* got[2] = { nullptr, nullptr };
+        for (int i = 0; i < 2; ++i) {
+            for (const char* donor : kCmds[i].donors) {
+                if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                    cmd->functionName        = kCmds[i].fn;
+                    cmd->shortName           = kCmds[i].sh;
+                    cmd->helpString          = kCmds[i].help;
+                    cmd->referenceFunction   = false;
+                    cmd->SetParameters();
+                    cmd->executeFunction     = kCmds[i].exec;
+                    cmd->conditionFunction   = nullptr;
+                    cmd->editorFilter        = false;
+                    cmd->invalidatesCellList = false;
+                    logger::info("Console command registered: '{}' (on donor '{}') — the test sequencer (DEV; PPB.ini [Diagnostics] bTestSeq=1).",
+                                 kCmds[i].sh, donor);
+                    got[i] = donor;
+                    break;
+                }
+            }
+            if (!got[i]) logger::info("Console-command donors for '{}' all missing — command unavailable.", kCmds[i].sh);
+        }
+        TestSeq::Arm(got[0], got[1]);
+
+        {
+            static const char* kSdmPinDonors[] = { "BNetUnlinkAccount", "VerifyOTP", "BNetCreateAccount", "BuildBNetModArchive" };
+            bool done = false;
+            for (const char* donor : kSdmPinDonors) {
+                if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                    cmd->functionName        = "PPBSdmPin";
+                    cmd->shortName           = "sdmpin";
+                    cmd->helpString          = "DEV: select an NPC - 'sdmpin' = the engine's SetDontMove(true) pin (PPB's gate not asked); 'sdmpin 1' / 2 / 3 = Actor.SetDontMove / SetRestrained / SetUnconscious(true) through Papyrus";
+                    cmd->referenceFunction   = true;            // operates on the console-SELECTED reference
+                    cmd->SetParameters(kSdmPinParams);
+                    cmd->executeFunction     = &SdmPinConsoleExec;
+                    cmd->conditionFunction   = nullptr;
+                    cmd->editorFilter        = false;
+                    cmd->invalidatesCellList = false;
+                    logger::info("Console command registered: 'sdmpin' (on donor '{}') - DEV (PPB.ini [Diagnostics] bTestSeq=1): select an NPC, 'sdmpin' = the "
+                                 "engine's SetDontMove(true) pin, 'sdmpin 1' / 2 / 3 = SetDontMove / SetRestrained / SetUnconscious(true) through Papyrus.", donor);
+                    done = true;
+                    break;
+                }
+            }
+            if (!done) logger::info("Console-command donors for 'sdmpin' all missing - command unavailable.");
+        }
+    }
+
+    {
+        static const char* kHavokMsDonors[] = { "BNetLinkAccount", "BNetLoginSSO", "GetFollowedList", "GetSubscribedList" };
+        bool done = false;
+        for (const char* donor : kHavokMsDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBHavokMs";
+                cmd->shortName           = "havokms";
+                cmd->helpString          = "'havokms' - switch the Havok millisecond meter on / off (a line on the HUD and in PPB.log while it is on)";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();                       // zero parameters (the trf/trg recipe)
+                cmd->executeFunction     = &HavokMsConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'havokms' (on donor '{}') — type 'havokms' to switch the Havok millisecond meter on / off.", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::warn("Console-command donors for 'havokms' all missing — command unavailable.");
+    }
+
+    {
+        static const char* kPcwAbDonors[] = { "GetLegalDocs", "GetSubscribedList", "GetFollowedList", "BeginTrace" };
+        const char* got = nullptr;
+        for (const char* donor : kPcwAbDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBPcwAb";
+                cmd->shortName           = "pcwab";
+                cmd->helpString          = "'pcwab' - the PCW self-test (about 5 min at one spot: PCW on / off / on; the numbers in PPB.log); again = stop";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();                       // zero parameters (the trf/trg recipe)
+                cmd->executeFunction     = &PcwAbConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'pcwab' (on donor '{}') - the PCW self-test (PCWAB RESULT in PPB.log).", donor);
+                got = donor;
+                break;
+            }
+        }
+        if (!got) logger::warn("Console-command donors for 'pcwab' all missing - command unavailable.");
+        TestSeq::ArmAb(got);
+    }
+
+    {
+        static const char* kJitRecDonors[] = { "ToggleStippleFade", "ToggleLandFade", "ToggleStairsGeometry", "ToggleMaterialGeometry" };
+        bool done = false;
+        for (const char* donor : kJitRecDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBJitRec";
+                cmd->shortName           = "jitrec";
+                cmd->helpString          = "'jitrec' - record the selected (else nearest) driven NPC's chin - node and Havok body - every frame and step to a CSV beside PPB.log; again = stop";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();                       // zero parameters (the trf/trg recipe)
+                cmd->executeFunction     = &JitRecConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'jitrec' (on donor '{}') - the jitter recorder: type jitrec to start, again to stop (a CSV beside PPB.log).", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::warn("Console-command donors for 'jitrec' all missing - command unavailable.");
+    }
+
+    {
+        static const char* kTrkDonors[] = { "ToggleLensFlare", "ToggleFullScreenMotionBlur", "OutputLocalMapPictures", "UninstallMemoryTracker" };
+        bool done = false;
+        for (const char* donor : kTrkDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBWcGhosts";
+                cmd->shortName           = "trk";
+                cmd->helpString          = "'trk' - PPB's World Collider ghosts on / off (yellow in the Collision Visualizer: trd); held until trk again, a tuning-file change of wcGhostViz or the game closes";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();                       // zero parameters (the trf/trg recipe)
+                cmd->executeFunction     = &TrkConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'trk' (on donor '{}') - type trk to show / hide PPB's World Collider ghosts (yellow, layer 63; the "
+                             "Collision Visualizer's trd draws them); held in memory, the tuning file is never written.", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::warn("Console-command donors for 'trk' all missing - command unavailable (the tuning knob wcGhostViz still works).");
+    }
+
+    {
+        static const char* kScanDonors[] = { "Polygons", "FunctionToggleVolumetricLightingTemporalAccumulation", "CellInfo" };
+        const bool         taken         = ConsoleNameTaken("scan");
+        s_scanName                       = taken ? "pscan" : "scan";
+        bool done = false;
+        for (const char* donor : kScanDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBScan";
+                cmd->shortName           = s_scanName;
+                cmd->helpString          = "Select an NPC, then 'scan' - ONE SCAN block in PPB.log: her PLANCK passenger state, bodies, drives, heel, PCW floor, foot IK, the windmill measure";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();                       // zero parameters (the trf/trg recipe)
+                cmd->executeFunction     = &ScanConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: '{}' (on donor '{}') - select an NPC, type '{}': one SCAN block in PPB.log (her passenger / float state){}",
+                             s_scanName, donor, s_scanName, taken ? " | 'scan' already answers in the console (another plugin's): PPB's is 'pscan'" : "");
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::warn("Console-command donors for 'scan' all missing (Polygons, FunctionToggleVolumetricLightingTemporalAccumulation, CellInfo) - command unavailable.");
+    }
+
+    {
+        static const char* kPcwCheckDonors[] = { "OutputFixedStringTable", "SaveDebugTextPages", "ResetPerformanceTimers", "ForceOutOfMemory" };
+        bool done = false;
+        for (const char* donor : kPcwCheckDonors) {
+            if (auto* cmd = RE::SCRIPT_FUNCTION::LocateConsoleCommand(donor)) {
+                cmd->functionName        = "PPBPcwCheck";
+                cmd->shortName           = "pcwcheck";
+                cmd->helpString          = "'pcwcheck' - PPB's private physics: the last start check's answer, then a new check (about one second; it can crash the game if the last one did)";
+                cmd->referenceFunction   = false;
+                cmd->SetParameters();                       // zero parameters (the trf/trg recipe)
+                cmd->executeFunction     = &PcwCheckConsoleExec;
+                cmd->conditionFunction   = nullptr;
+                cmd->editorFilter        = false;
+                cmd->invalidatesCellList = false;
+                logger::info("Console command registered: 'pcwcheck' (on donor '{}') - the PCW's start check asked again (PCW CHECK in PPB.log).", donor);
+                done = true;
+                break;
+            }
+        }
+        if (!done) logger::warn("Console-command donors for 'pcwcheck' all missing - command unavailable.");
+    }
+
     // (Console donor recipe, for the record: arg'd commands need referenceFunction=true; zero-param
     // toggles must use referenceFunction=false — the ref+zero-param combo silently dies in the console
     // compiler (the trf/trg v1 lesson). PPB's donors: TestSeenData→hf, DumpNiUpdates→capfix. The trf/trg
     // visualizer toggles live in their own DLL on donors ToggleMagicStats/ToggleCombatStats — no collision.)
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════════════════
-// RUNTIME SKELETON MAP (2026-07-17, user design: "whenever a skeleton is given to an NPC by the
-// engine, if it's a different race, we override it with our own — no .esp dependence").
-//
-// Config: PPB_skeletons.txt (dev path first, USVFS fallback — the PPB_tuning resolve pattern).
-//   race  <RaceEditorID>  <path relative to Data\meshes\>     — repoint that race's FEMALE skeleton
-//   npcCap  <localHexID>:<Plugin.esp>  <slotName>  <childIdx>  ax ay az bx by bz r
-//                                                              — per-NPC capsule child override
-//
-// WHY IT WORKS: TESRace::skeletonModels[kFemale] (TESRace.h:317, the ANAM field) is the live
-// in-memory record the engine reads at EVERY actor 3D build; its TESModel has a first-class
-// virtual SetModel(). One write at kDataLoaded — after every plugin has resolved its winners,
-// before any 3D exists — and all subsequent skeleton loads for that race use OUR file. The
-// behavior graph is a SEPARATE field (TESRace.h:323), so animation is untouched. No plugin in
-// this load order writes skeleton paths at runtime (scoped 2026-07-17), so nothing fights us.
-// This replaces ESP race overrides (no masters, no winner-theft, works on custom follower races).
-// VERIFY on first use: the CapFix "N children live" log line names the loaded head child count.
-// ═══════════════════════════════════════════════════════════════════════════════════════════
-// ── OBODY PUSH RE-FIT (2026-07-18, Report 21): OBody fires the SKSE ModEvent "Obody_ApplyMorph"
-// (sender = the Actor) every time morphs are ACTUALLY applied — the cleanest re-fit moment (the
-// O-key picker, SPID-time generation, outfit refits). The sink runs on the Papyrus VM thread, so
-// it only queues the formID; CapFix's main-thread sweep drains it (re-latch -> re-dress). Ends
-// the manual bodyScaleDump-pulse era.
 class ObodyEventSink : public RE::BSTEventSink<SKSE::ModCallbackEvent> {
 public:
     RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* ev,
@@ -492,16 +1062,6 @@ public:
 };
 static ObodyEventSink g_obodySink;
 
-// ── EQUIP SINK (2026-09-03, user: "make sure if any NPC get undressed and OBody fire, that they
-// do get ReShape, that's super important") ──────────────────────────────────────────────────
-// The body-shape latch used to be invalidated by exactly ONE thing: OBody's Obody_ApplyMorph
-// ModEvent. Undressing an NPC changes which mesh is on top of her — and by user ruling the mesh
-// on top IS the surface we want (skin-tight armour measures as armour, and that is correct) —
-// so an equip or unequip of ARMOUR must re-measure her, whether or not OBody happens to fire.
-//   Routed through the same InvalidateBodyScale queue OBody uses: thread-safe by construction
-// (this sink runs on the game's event thread and must NEVER touch s_regionRatio directly), and
-// coalesced by the 1 Hz sweep. Rate-limited per actor: a full outfit swap fires 5-10 equip
-// events and one re-latch (~4 ms) is the whole point, not ten.
 class EquipEventSink : public RE::BSTEventSink<RE::TESEquipEvent> {
 public:
     RE::BSEventNotifyControl ProcessEvent(const RE::TESEquipEvent* ev,
@@ -510,10 +1070,17 @@ public:
         if (!ev || !ev->actor) return RE::BSEventNotifyControl::kContinue;
         auto* a = ev->actor->As<RE::Actor>();
         if (!a || a->IsPlayerRef()) return RE::BSEventNotifyControl::kContinue;
-        if (a->IsDead()) return RE::BSEventNotifyControl::kContinue;   // looting a corpse must not re-measure her
+
+        if (const auto l = a->GetLifeState();
+            l == RE::ACTOR_LIFE_STATE::kDead || l == RE::ACTOR_LIFE_STATE::kDying)
+            return RE::BSEventNotifyControl::kContinue;
         // only ARMOUR changes geometry; weapons, ammo, potions, spells change nothing we measure
         auto* armo = RE::TESForm::LookupByID<RE::TESObjectARMO>(ev->baseObject);
         if (!armo) return RE::BSEventNotifyControl::kContinue;
+
+        ArmIK::PassengerNoteEquip(a->GetFormID(), ev->baseObject, ev->equipped, static_cast<std::uint32_t>(armo->GetSlotMask().underlying()));
+
+        DressGate::NoteEquip(a->GetFormID());
         // ... and only armour that can cover a MEASURED surface. Rings, amulets, circlets,
         // shields and helmets change nothing ReShape reads; skipping them saves a 4 ms latch each.
         {
@@ -548,13 +1115,8 @@ private:
 };
 static EquipEventSink g_equipSink;
 
-// ── SCENE SINK (2026-08-03) — OStim / SexLab scene suspension ────────────────────────────────
-// Verified from source: HIGGS has NO scene gating (hand collision is disabled only for held
-// objects and two-handing, hand.cpp:658), and PLANCK's scene behaviour is incidental — its
-// Actor::SetPosition hook temp-ignores repositioned actors for 3-5 s, which scene alignment
-// happens to trigger repeatedly. So suppressing OUR hand colliders during a scene has to be ours.
-// OStim fires "ostim_start" / "ostim_end" as SKSE ModEvents (OStim Standalone Scripts/Source).
-// Note OStimVR ships its own DisablePLANCKduringScenes knob — that covers PLANCK, not us.
+static std::atomic<int>  g_sceneDepth{ 0 };
+static std::atomic<bool> g_sceneGateRecheckPending{ false };
 class SceneEventSink : public RE::BSTEventSink<SKSE::ModCallbackEvent> {
 public:
     RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* ev,
@@ -578,24 +1140,16 @@ public:
         // is in their own, or several NPC threads at once. With a bare boolean the FIRST scene to
         // end would restore everyone to dynamic while other scenes were still running, which is
         // exactly the broken-alignment bug again and would be maddening to reproduce.
-        static std::atomic<int> s_sceneDepth{ 0 };
         int depth;
-        if (start) depth = s_sceneDepth.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (start) depth = g_sceneDepth.fetch_add(1, std::memory_order_relaxed) + 1;
         else {
-            depth = s_sceneDepth.fetch_sub(1, std::memory_order_relaxed) - 1;
-            if (depth < 0) { depth = 0; s_sceneDepth.store(0, std::memory_order_relaxed); }  // unmatched end
+            depth = g_sceneDepth.fetch_sub(1, std::memory_order_relaxed) - 1;
+            if (depth < 0) { depth = 0; g_sceneDepth.store(0, std::memory_order_relaxed); }  // unmatched end
         }
         const bool active = depth > 0;
         HandBox::SetSceneSuspended(active);
-        // ★ 2026-08-25 CRASH FIX. The PLAYER is hard-excluded from the driven path (ApplyToPoseTrack
-        // returns on him — VRIK owns his arms), so his bodies never see the scene gate and must be
-        // driven from this edge. But THIS SINK RUNS ON THE MOD-EVENT THREAD, and the first version
-        // called straight into the gate from here — which under sceneMode 2 means engine physics
-        // calls (bhkRigidBody::SetMotionType touches motion, activation, the collision filter and
-        // the world) with no world lock and off the main thread. It CTD'd twice at `ostim_end`,
-        // identically, at `mov rcx, [rax+0x58]` with rax null.
-        // Queue only. The main-thread task does the work, under the world lock, with a null-world
-        // guard — the same discipline every other body-touching path in this codebase already uses.
+        SceneGate::NoteEdge(start, depth);
+
         if (auto* task = SKSE::GetTaskInterface())
             task->AddTask([]() {
                 if (auto* pc = RE::PlayerCharacter::GetSingleton())
@@ -611,6 +1165,20 @@ public:
 };
 static SceneEventSink g_sceneSink;
 
+static void SceneGateLoadFailsafe(const char* why)
+{
+    const int  prevDepth = g_sceneDepth.exchange(0, std::memory_order_relaxed);
+    const bool wasSusp   = HandBox::IsSceneSuspended();
+    if (prevDepth <= 0 && !wasSusp) return;
+    HandBox::SetSceneSuspended(false);
+    g_sceneGateRecheckPending.store(true, std::memory_order_relaxed);
+    SceneGate::NoteEdge(false, 0);
+    logger::info("SCENE: load fail-safe ({}) — scene counter was {} with hand colliders {} and no scene END seen "
+                 "(a load ends OStim/SexLab scenes without their end event) -> counter reset to 0, hand colliders "
+                 "RESTORED (recreated on the next frame)",
+                 why, prevDepth, wasSusp ? "SUSPENDED" : "not suspended");
+}
+
 static int SlotIndexByName(const std::string& s)
 {
     if (s == "hand")   return 0;
@@ -620,6 +1188,7 @@ static int SlotIndexByName(const std::string& s)
     if (s == "spine0") return 4;
     if (s == "spine1") return 5;
     if (s == "spine2") return 6;
+    if (s == "neck")   return 7;
     if (s == "thigh")  return 8;
     if (s == "calf")   return 9;
     if (s == "foot")   return 10;
@@ -627,22 +1196,6 @@ static int SlotIndexByName(const std::string& s)
     return -1;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
-// PPB_Skeletons_Added_Race.ini — USER-FACING SKELETON ASSIGNMENT (2026-07-21; renamed 2026-07-26,
-// the old PPB_Skeletons.ini name collided with the dev-tool PPB_skeletons.txt)
-// ══════════════════════════════════════════════════════════════════════════════════════════════
-// Neither SPID nor SkyPatcher can do this: SPID distributes FORMS (10 types, none is a skeleton)
-// and SkyPatcher's race patcher has no skeleton operation — it can only FILTER by the path
-// (filterByFemaleModelContains), which is the idea we borrowed here. The only mechanism that
-// works is our own kDataLoaded write to TESRace::skeletonModels[kFemale], so the ini is a config
-// layer over that, wearing SPID/SkyPatcher-style ergonomics so users already know the shape of it.
-//
-// Sections = the PPB skeleton to hand out (path under Data\meshes\). Entries:
-//   race = <EditorID> · npc = <local>|<Plugin.esp> · npcName = <full name>
-//   · femaleModelContains = <substring>
-// LAST MATCH WINS, so a broad catch-all can be narrowed by a later explicit race line.
-// No file = no writes = every race keeps its vanilla skeleton, and ActorCarriesBake then makes
-// PPB inert on them. That is the opt-out, and it costs nothing to implement — it is just absence.
 static void ApplySkeletonIni()
 {
     static const char* kPaths[] = {
@@ -666,6 +1219,15 @@ static void ApplySkeletonIni()
     if (!dh) { logger::info("SKELINI: no TESDataHandler — skipped."); return; }
     auto& races = dh->GetFormArray<RE::TESRace>();
 
+    std::unordered_map<const RE::TESRace*, std::array<std::string, 2>> ownSkel;
+    for (auto* rc : races) {
+        if (!rc) continue;
+        const char* m0 = rc->skeletonModels[RE::SEXES::kMale].GetModel();
+        const char* m1 = rc->skeletonModels[RE::SEXES::kFemale].GetModel();
+        ownSkel.emplace(rc, std::array<std::string, 2>{ std::string(m0 ? m0 : ""), std::string(m1 ? m1 : "") });
+    }
+    SkelIniRule::Gate skelGate;
+
     // ── MALE SUPPORT (2026-08-18) ────────────────────────────────────────────────────────
     // The skeleton is a per-SEX race field, so assigning a male skeleton is the same write on
     // the other index. Sex is inferred from the KEY used, which keeps every existing ini line
@@ -676,10 +1238,18 @@ static void ApplySkeletonIni()
     // refused by the `maleGeometry` gate (CapFix ActorCarriesBake) until a male neutral and male
     // UV landmarks exist — otherwise female-dialled knobs and the CBBE female UV atlas would be
     // written onto male bodies (doc 21 §5, the 2026-07-15 regression).
-    auto setSkelSex = [](RE::TESRace* rc, const std::string& path, RE::SEXES::SEX sex) -> const char* {
+    auto setSkelSex = [&skelGate, &ownSkel](RE::TESRace* rc, const std::string& path, RE::SEXES::SEX sex) -> const char* {
         if (!rc) return nullptr;
         auto& m = rc->skeletonModels[sex];
         static std::string before; before = m.GetModel() ? m.GetModel() : "";
+        if (skelGate.skip) {
+            const auto own = ownSkel.find(rc);
+            if (own == ownSkel.end()) return before.c_str();
+            m.SetModel(SkelIniRule::Target(skelGate, path, own->second[sex]).c_str());
+            const char* ed = rc->GetFormEditorID();
+            skelGate.Kept(ed && *ed ? std::string(ed) : fmt::format("{:08X}", rc->GetFormID()));
+            return before.c_str();
+        }
         m.SetModel(path.c_str());
         return before.c_str();
     };
@@ -690,17 +1260,11 @@ static void ApplySkeletonIni()
         for (auto& c : s) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
         return s;
     };
-    // ★★★ 2026-09-13 CHILDREN ARE FLAGGED OUT (user: "fix the children race to be flagged out. We will make a special
-    // skeleton for them"). Skyrim.esm's own child races point at the ADULT skeleton files (ImperialRaceChild 02C659 =
-    // Character Assets\skeleton.nif / Character Assets Female\skeleton_female.nif), so the model-path catch-alls below
-    // repointed every child race on any load order without a children overhaul — and a driven child got touch contacts,
-    // push/knockdown and the gesture layer. The dev load order hid it (RSChildren gives children their own files).
-    // Rule: the BROAD keys (femaleModelContains / maleModelContains / npc / npcName) never map a child race or the
-    // mannequin race. An EXPLICIT `race =` / `maleRace =` line naming one still applies — that is the door for the
-    // future child skeleton — but touch, push and gestures stay OFF for children regardless (PpbApi::IsExcludedActor).
+
     auto excludedRace = [](RE::TESRace* rc) -> bool {
         if (!rc) return true;
         if (rc->IsChildRace()) return true;                    // RACE_DATA::Flag::kChild
+        if (YoungRace::Is(rc)) return true;
         const char* ed = rc->GetFormEditorID();
         return ed && _stricmp(ed, "ManakinRace") == 0;
     };
@@ -719,15 +1283,18 @@ static void ApplySkeletonIni()
         if (line.front() == '[') {                       // ── section = target skeleton path
             const auto close = line.find(']');
             if (close == std::string::npos) { ++nBad; continue; }
+            if (const std::string done = skelGate.Close(); !done.empty()) logger::info("{}", done);
             section = line.substr(1, close - 1);
             ++nSec;
+
+            if (!skelGate.Enter(section, [](const std::string& a_path) { return GameFile::Has(a_path); })) {
+                logger::info("{}", SkelIniRule::HeadText(section));
+                continue;
+            }
             logger::info("SKELINI: section -> '{}'", section);
             continue;
         }
-        // ── GLOBAL SETTINGS (2026-08-01, user-requested) — valid BEFORE any [section] ─────
-        // The ini is the user-facing config file, so the user-facing debug switch belongs here
-        // rather than in the dev tuning file. Parsed before the section check so it can sit at
-        // the top of the file where a user will actually find it.
+
         {
             const auto eqg = line.find('=');
             if (eqg != std::string::npos) {
@@ -763,11 +1330,16 @@ static void ApplySkeletonIni()
         if (key == "race") {
             auto* rc = RE::TESForm::LookupByEditorID<RE::TESRace>(val);
             if (!rc) { logger::info("SKELINI:   race '{}' NOT FOUND — skipped", val); ++nBad; continue; }
+            if (rc->IsChildRace() || YoungRace::Is(rc)) {
+                logger::info("SKELINI:   race {} is a CHILD race — REFUSED: never an adult skeleton, not even by name", val);
+                ++nChildSkipped;
+                continue;
+            }
             if (excludedRace(rc))
-                logger::info("SKELINI:   race {} is a CHILD / mannequin race — mapped because it is named explicitly; "
+                logger::info("SKELINI:   race {} is a mannequin race — mapped because it is named explicitly; "
                              "touch, push and gestures stay OFF for it", val);
             const char* was = setSkel(rc, section);
-            logger::info("SKELINI:   race {} : '{}' -> section", val, was ? was : "?");
+            logger::info("SKELINI:   race {} : '{}' -> {}", val, was ? was : "?", SkelIniRule::Dest(skelGate));
             ++nApplied;
         } else if (key == "femaleModelContains") {
             const std::string needle = lower(val);
@@ -781,16 +1353,21 @@ static void ApplySkeletonIni()
                 setSkel(rc, section);
                 ++hit;
             }
-            logger::info("SKELINI:   femaleModelContains '{}' -> {} race(s) repointed", val, hit);
+            logger::info("SKELINI:   femaleModelContains '{}' -> {} race(s) {}", val, hit, SkelIniRule::Done(skelGate));
             nApplied += hit;
         } else if (key == "maleRace") {
             auto* rc = RE::TESForm::LookupByEditorID<RE::TESRace>(val);
             if (!rc) { logger::info("SKELINI:   maleRace '{}' NOT FOUND — skipped", val); ++nBad; continue; }
+            if (rc->IsChildRace() || YoungRace::Is(rc)) {
+                logger::info("SKELINI:   maleRace {} is a CHILD race — REFUSED: never an adult skeleton, not even by name", val);
+                ++nChildSkipped;
+                continue;
+            }
             if (excludedRace(rc))
-                logger::info("SKELINI:   maleRace {} is a CHILD / mannequin race — mapped because it is named explicitly; "
+                logger::info("SKELINI:   maleRace {} is a mannequin race — mapped because it is named explicitly; "
                              "touch, push and gestures stay OFF for it", val);
             const char* was = setSkelSex(rc, section, RE::SEXES::kMale);
-            logger::info("SKELINI:   maleRace {} : '{}' -> section (MALE slot)", val, was ? was : "?");
+            logger::info("SKELINI:   maleRace {} : '{}' -> {} (MALE slot)", val, was ? was : "?", SkelIniRule::Dest(skelGate));
             ++nApplied;
         } else if (key == "maleModelContains") {
             const std::string needle = lower(val);
@@ -804,7 +1381,26 @@ static void ApplySkeletonIni()
                 setSkelSex(rc, section, RE::SEXES::kMale);
                 ++hit;
             }
-            logger::info("SKELINI:   maleModelContains '{}' -> {} race(s) repointed (MALE slot)", val, hit);
+            logger::info("SKELINI:   maleModelContains '{}' -> {} race(s) {} (MALE slot)", val, hit, SkelIniRule::Done(skelGate));
+            nApplied += hit;
+        } else if (key == "childFemaleModelContains" || key == "childMaleModelContains") {
+
+            const bool male = key == "childMaleModelContains";
+            const auto sex = male ? RE::SEXES::kMale : RE::SEXES::kFemale;
+            const std::string needle = lower(val);
+            int hit = 0;
+            for (auto* rc : races) {
+                if (!rc || !rc->IsChildRace()) continue;
+                const char* cur = rc->skeletonModels[sex].GetModel();
+                if (!cur || !*cur) continue;
+                if (lower(cur).find(needle) == std::string::npos) continue;
+                const char* ed = rc->GetFormEditorID();
+                const char* was = setSkelSex(rc, section, sex);
+                logger::info("SKELINI:   {} child race {} ({:08X}) : '{}' -> {} ({} slot)", key, ed && *ed ? ed : "?",
+                             rc->GetFormID(), was ? was : "?", SkelIniRule::Dest(skelGate), male ? "MALE" : "FEMALE");
+                ++hit;
+            }
+            logger::info("SKELINI:   {} '{}' -> {} child race(s) {} ({} slot)", key, val, hit, SkelIniRule::Done(skelGate), male ? "MALE" : "FEMALE");
             nApplied += hit;
         } else if (key == "npc") {
             // A skeleton is a RACE-level field — an NPC cannot carry her own without an exclusive
@@ -830,9 +1426,9 @@ static void ApplySkeletonIni()
             for (auto* other : dh->GetFormArray<RE::TESNPC>())
                 if (other && other->GetRace() == rc) ++shared;
             setSkel(rc, section);
-            logger::info("SKELINI:   npc {} -> mapping her race '{}' (SHARED by {} NPC(s) — "
-                         "they all get this skeleton)", val,
-                         rc->GetFormEditorID() ? rc->GetFormEditorID() : "?", shared);
+            logger::info("SKELINI:   npc {} -> {} '{}' (SHARED by {} NPC(s) — "
+                         "they all {})", val, SkelIniRule::HerRace(skelGate),
+                         rc->GetFormEditorID() ? rc->GetFormEditorID() : "?", shared, SkelIniRule::TheyAll(skelGate));
             ++nApplied;
         } else if (key == "npcName") {
             // BY-NAME assignment (2026-07-26, user request): users know "Lydia", not FormIDs.
@@ -857,9 +1453,9 @@ static void ApplySkeletonIni()
                 for (auto* other : dh->GetFormArray<RE::TESNPC>())
                     if (other && other->GetRace() == rc) ++shared;
                 setSkel(rc, section);
-                logger::info("SKELINI:   npcName '{}' -> mapping race '{}' (SHARED by {} NPC(s) — "
-                             "they all get this skeleton)", val,
-                             rc->GetFormEditorID() ? rc->GetFormEditorID() : "?", shared);
+                logger::info("SKELINI:   npcName '{}' -> {} '{}' (SHARED by {} NPC(s) — "
+                             "they all {})", val, SkelIniRule::TheRace(skelGate),
+                             rc->GetFormEditorID() ? rc->GetFormEditorID() : "?", shared, SkelIniRule::TheyAll(skelGate));
                 ++nApplied;
             }
             if (!hits) {
@@ -872,8 +1468,11 @@ static void ApplySkeletonIni()
             }
         } else { ++nBad; continue; }
     }
+    if (const std::string done = skelGate.Close(); !done.empty()) logger::info("{}", done);
     logger::info("SKELINI: '{}' — {} section(s), {} race assignment(s), {} bad line(s), {} child/mannequin race "
-                 "match(es) skipped.", used, nSec, nApplied, nBad, nChildSkipped);
+                 "match(es) skipped.", used, nSec, nApplied - skelGate.writes, nBad, nChildSkipped);
+    if (!skelGate.skipped.empty()) logger::info("{}", SkelIniRule::SummaryText(skelGate));
+    PpbCheck::NoteSkelSkipped(skelGate.skipped);
 }
 
 static void ApplySkeletonMap()
@@ -892,8 +1491,9 @@ static void ApplySkeletonMap()
     if (!used) { logger::info("SKELMAP: no PPB_skeletons.txt — runtime skeleton map inactive."); return; }
 
     ObjectHold::ClearNpcCapOverrides();
+    ObjectHold::ClearNpcSkipMesh();
     ObjectHold::SetSculptTarget("", -1);             // gate defaults OFF each parse
-    int nRace = 0, nNpc = 0, nBad = 0;
+    int nRace = 0, nNpc = 0, nNpcRole = 0, nSkip = 0, nBad = 0;
     std::string line;
     while (std::getline(f, line)) {
         if (const auto h = line.find('#'); h != std::string::npos) line.erase(h);
@@ -985,10 +1585,38 @@ static void ApplySkeletonMap()
             std::string tok;
             while (!endsWithExt(ref) && (ls >> tok)) ref += " " + tok;
             if (!endsWithExt(ref)) { ++nBad; continue; }
-            if (!(ls >> slotName >> child >> a[0] >> a[1] >> a[2] >> b[0] >> b[1] >> b[2] >> r)) { ++nBad; continue; }
+
+            std::string childTok;
+            if (!(ls >> slotName >> childTok >> a[0] >> a[1] >> a[2] >> b[0] >> b[1] >> b[2] >> r)) { ++nBad; continue; }
             const auto colon = ref.find(':');
             const int  slot  = SlotIndexByName(slotName);
             if (colon == std::string::npos || slot < 0) { ++nBad; continue; }
+            bool isIndex = !childTok.empty() && childTok.size() < 4;
+            for (const char ch : childTok)
+                if (ch < '0' || ch > '9') { isIndex = false; break; }
+            CapsuleDescriptor::Role role = CapsuleDescriptor::Role::None;
+            if (isIndex) {
+                child = std::atoi(childTok.c_str());
+            } else {
+                role = CapsuleDescriptor::RoleByName(childTok.c_str());
+                int  rs = -1, rc = -1, nFam = 0;
+                bool rl = false;
+                const bool addr = role != CapsuleDescriptor::Role::None &&
+                                  CapsuleDescriptor::RoleAddressNew(role, rs, rl, rc, &nFam);
+                const char* why = role == CapsuleDescriptor::Role::None
+                                      ? "is neither a child index nor a capsule role name (descriptor/role_enum.json)"
+                                  : !addr ? (nFam ? "sits at different list places in the rebuilt skeletons (a descriptor defect)"
+                                                  : "is in no rebuilt skeleton's ragdoll lists (a Havok body-part capsule is no npcCap target)")
+                                  : rs != slot ? "lives on another slot (its role's own slot is printed)"
+                                  : rl ? "is a LEFT-body role: write the RIGHT role (capMirrorL mirrors R -> L)"
+                                       : nullptr;
+                if (why) {
+                    logger::info("SKELMAP: npcCap '{}' {} '{}' {}{} — line skipped.", ref, slotName, childTok, why,
+                                 (addr && rs != slot) ? fmt::format(" [slot {}]", rs) : std::string());
+                    ++nBad; continue;
+                }
+                child = rc;
+            }
             const std::uint32_t local = std::strtoul(ref.substr(0, colon).c_str(), nullptr, 16);
             auto* dh   = RE::TESDataHandler::GetSingleton();
             auto* form = dh ? dh->LookupForm(local, ref.substr(colon + 1)) : nullptr;
@@ -996,9 +1624,51 @@ static void ApplySkeletonMap()
                 logger::info("SKELMAP: npcCap ref '{}' did not resolve — line skipped.", ref);
                 ++nBad; continue;
             }
-            ObjectHold::AddNpcCapOverride(form->GetFormID(), slot, child, a, b, r);
-            logger::info("SKELMAP: npcCap {:08X} ({}) {}.C{} r={:.2f}", form->GetFormID(), ref, slotName, child, r);
+            if (isIndex) {
+                ObjectHold::AddNpcCapOverride(form->GetFormID(), slot, child, a, b, r);
+                logger::info("SKELMAP: npcCap {:08X} ({}) {}.C{} r={:.2f} (index form: legacy skeletons)", form->GetFormID(), ref,
+                             slotName, child, r);
+            } else {
+                ObjectHold::AddNpcCapRoleOverride(form->GetFormID(), slot, static_cast<std::uint16_t>(role), a, b, r);
+                logger::info("SKELMAP: npcCap {:08X} ({}) {}.{} r={:.2f} (role form: rebuilt skeletons, = {}.C{} there)",
+                             form->GetFormID(), ref, slotName, CapsuleDescriptor::RoleName(role), r, slotName, child);
+                ++nNpcRole;
+            }
             ++nNpc;
+        } else if (kind == "npcSkipMesh") {
+
+            std::string ref;
+            if (!(ls >> ref)) { ++nBad; continue; }
+            auto endsWithExt = [](const std::string& s) {
+                if (s.size() < 4) return false;
+                auto lc = [](char c) { return (c >= 'A' && c <= 'Z') ? char(c + 32) : c; };
+                return lc(s[s.size() - 4]) == '.' && lc(s[s.size() - 3]) == 'e' &&
+                       lc(s[s.size() - 2]) == 's' &&
+                       (lc(s[s.size() - 1]) == 'p' || lc(s[s.size() - 1]) == 'm' || lc(s[s.size() - 1]) == 'l');
+            };
+            std::string tok;
+            while (!endsWithExt(ref) && (ls >> tok)) ref += " " + tok;
+            if (!endsWithExt(ref)) { ++nBad; continue; }
+            std::string prefix;
+            std::getline(ls, prefix);
+            const auto pb = prefix.find_first_not_of(" \t\r");
+            if (pb == std::string::npos) { ++nBad; continue; }
+            const auto pe = prefix.find_last_not_of(" \t\r");
+            prefix = prefix.substr(pb, pe - pb + 1);
+            const auto colon = ref.find(':');
+            if (colon == std::string::npos) { ++nBad; continue; }
+            const std::uint32_t local = std::strtoul(ref.substr(0, colon).c_str(), nullptr, 16);
+            auto* dh  = RE::TESDataHandler::GetSingleton();
+            auto* npc = dh ? dh->LookupForm<RE::TESNPC>(local, ref.substr(colon + 1)) : nullptr;
+            if (!npc) {
+                logger::info("SKELMAP: npcSkipMesh '{}' is not an NPC record in the load order — line skipped.", ref);
+                ++nBad; continue;
+            }
+            ObjectHold::AddNpcSkipMesh(npc->GetFormID(), prefix.c_str());
+            logger::info("SKELMAP: npcSkipMesh {:08X} ('{}', {}) — shapes starting with '{}' are never MEASURED on her "
+                         "(ReShape + the Havok breast fit; the breast output is unchanged)",
+                         npc->GetFormID(), npc->GetName() ? npc->GetName() : "", ref, prefix);
+            ++nSkip;
         } else {
             ++nBad;
         }
@@ -1021,9 +1691,171 @@ static void ApplySkeletonMap()
                          "this session (typo'd filename?)");
         else
             logger::info("SKELMAP: sculpt gate covers {} race(s).", matched);
+    } else {
+
+        logger::info("SKELMAP: no sculpt gate - NO cap* capsule knob reaches any actor (knobs are sculpting-skeleton-only); every "
+                     "NPC wears her baked skeleton + ReScale + ReShape. npcCap lines still apply.");
     }
-    logger::info("SKELMAP: '{}' applied — {} race repoint(s), {} npcCap override(s), {} bad line(s).",
-                 used, nRace, nNpc, nBad);
+    logger::info("SKELMAP: '{}' applied — {} race repoint(s), {} npcCap override(s) ({} by role), {} npcSkipMesh line(s), {} bad line(s).",
+                 used, nRace, nNpc, nNpcRole, nSkip, nBad);
+}
+
+static void LogCpu()
+{
+    char brand[49] = {};
+    int  r[4]      = {};
+    __cpuid(r, static_cast<int>(0x80000000u));
+    if (static_cast<unsigned>(r[0]) >= 0x80000004u)
+        for (int i = 0; i < 3; ++i) {
+            __cpuid(r, static_cast<int>(0x80000002u) + i);
+            std::memcpy(brand + 16 * i, r, 16);
+        }
+    std::string model = brand;
+    while (!model.empty() && model.front() == ' ') model.erase(model.begin());
+    while (!model.empty() && model.back() == ' ') model.pop_back();
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
+    std::vector<std::uint8_t> buf(len ? len : 1);
+    int cores = 0, lps = 0, smtCores = 0, groups = 0;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> l3;
+    int effCount[256] = {};
+    std::vector<std::pair<int, int>> effOfLp;
+    if (len && GetLogicalProcessorInformationEx(RelationAll, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+        for (DWORD off = 0; off + 8 <= len;) {
+            auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+            if (!e->Size || off + e->Size > len) break;
+            if (e->Relationship == RelationProcessorCore) {
+                ++cores;
+                for (WORD g = 0; g < e->Processor.GroupCount; ++g) lps += std::popcount(static_cast<std::uint64_t>(e->Processor.GroupMask[g].Mask));
+                if (e->Processor.Flags & LTP_PC_SMT) ++smtCores;
+                ++effCount[e->Processor.EfficiencyClass];
+                if (e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0 && e->Processor.GroupMask[0].Mask)
+                    effOfLp.emplace_back(std::countr_zero(static_cast<std::uint64_t>(e->Processor.GroupMask[0].Mask)), e->Processor.EfficiencyClass);
+            } else if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+                l3.emplace_back(e->Cache.GroupMask.Group == 0 ? static_cast<std::uint64_t>(e->Cache.GroupMask.Mask) : 0ull, e->Cache.CacheSize);
+            } else if (e->Relationship == RelationGroup) {
+                groups = e->Group.ActiveGroupCount;
+            }
+            off += e->Size;
+        }
+    }
+    std::string l3t;
+    for (const auto& [m, sz] : l3) {
+        int c = 0;
+        for (const auto& [lp, ec] : effOfLp) c += ((m >> lp) & 1ull) ? 1 : 0;
+        l3t += fmt::format("{}{} MB ({} cores)", l3t.empty() ? "" : " + ", sz / (1024u * 1024u), c);
+    }
+    std::string types;
+    int classes = 0, lowest = -1;
+    for (int c = 0; c < 256; ++c)
+        if (effCount[c]) {
+            ++classes;
+            if (lowest < 0) lowest = c;
+            types += fmt::format("{}class {}: {} core(s)", types.empty() ? "" : ", ", c, effCount[c]);
+        }
+    std::string place;
+    const std::vector<int> wl = PpbBreast::PrivateWorld::PlacementPreview(place);
+
+    const float thr  = ObjectHold::EarlyReadKnob("sbPrivThreads", 0.f);
+    const int   nThr = PpbBreast::PrivateWorld::WorkerThreads(thr);
+    int onLow = 0;
+    if (classes >= 2 && !wl.empty())
+        for (int i = 0; i < nThr; ++i)
+            for (const auto& [l, ec] : effOfLp)
+                if (l == wl[static_cast<std::size_t>(i) % wl.size()] && ec == lowest) ++onLow;
+    std::uint32_t build = 0;
+    if (auto* nt = ::GetModuleHandleA("ntdll.dll"))
+        if (auto* rgv = reinterpret_cast<LONG(WINAPI*)(PRTL_OSVERSIONINFOW)>(::GetProcAddress(nt, "RtlGetVersion"))) {
+            RTL_OSVERSIONINFOW v{};
+            v.dwOSVersionInfoSize = sizeof v;
+            if (rgv(&v) == 0) build = v.dwBuildNumber;
+        }
+    logger::info("PPB CPU: '{}' | {} physical core(s), {} logical processor(s), SMT {} | L3: {} | core types: {}{} | processor group(s): {} | PCW worker "
+                 "threads (started when a first private world is made): {}, placed {}{} | Windows build {}",
+                 model.empty() ? std::string("unknown") : model, cores, lps, smtCores ? "on" : "off", l3t.empty() ? std::string("none read") : l3t,
+                 types.empty() ? std::string("unknown") : types, classes >= 2 ? " (two or more kinds: a performance / efficiency CPU)" : " (one kind)",
+                 groups, PpbBreast::PrivateWorld::WorkerThreadsWhy(thr), place.empty() ? std::string("?") : place,
+                 classes >= 2 ? fmt::format(" - {} of the {} worker(s) would sit on efficiency cores", onLow, nThr) : std::string(), build);
+}
+
+namespace MtNgMsg {
+    bool        g_loaded  = false;
+    std::string g_version = "version not readable (no SKSEPlugin_Version record)";
+    bool        g_below   = false;
+    bool        g_ge120   = false;
+    void Detect()
+    {
+        HMODULE h = ::GetModuleHandleA("MultithreadedPhysicsNG.dll");
+        if (!h) return;
+        g_loaded = true;
+        MtpProbe::g_armed = true;
+        if (const auto* d = reinterpret_cast<const std::uint32_t*>(::GetProcAddress(h, "SKSEPlugin_Version"))) {
+            const std::uint32_t dv = d[0], pv = d[1];
+            if (dv >= 1 && dv <= 8 && pv != 0) {
+                const unsigned ma = pv >> 24, mi = (pv >> 16) & 0xFFu, pa = (pv >> 4) & 0xFFFu, bu = pv & 0xFu;
+                g_version = bu ? fmt::format("version {}.{}.{}.{}", ma, mi, pa, bu) : fmt::format("version {}.{}.{}", ma, mi, pa);
+                g_below   = ma < 1 || (ma == 1 && (mi < 1 || (mi == 1 && pa < 4)));
+                g_ge120   = ma > 1 || (ma == 1 && mi >= 2);
+            }
+        }
+        std::uint64_t size = 0;
+        char          path[MAX_PATH]{};
+        if (::GetModuleFileNameA(h, path, MAX_PATH)) {
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (::GetFileAttributesExA(path, GetFileExInfoStandard, &fad))
+                size = (static_cast<std::uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        }
+        std::uint32_t stamp = 0;
+        auto*         base  = reinterpret_cast<const std::uint8_t*>(h);
+        auto*         dos   = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) stamp = nt->FileHeader.TimeDateStamp;
+        }
+        logger::info("Environment: Multithreaded Physics NG (MultithreadedPhysicsNG.dll) = loaded, {}{} | {} bytes, linkstamp 0x{:08X} | PPB's private worlds are "
+                     "not compatible with Multithreaded Physics NG (kDataLoaded says what that means this session)",
+                     g_version, g_below ? " - below 1.1.4: its author fixed freezes in 1.1.4 (one names PLANCK); update it" : "", size, stamp);
+    }
+    void AtDataLoaded()
+    {
+
+        const bool keyOn   = ObjectHold::PcwWithMtpOn();
+        const bool coexist = keyOn && g_ge120;
+        PpbBreast::PrivateWorld::SetMtpCoexist(coexist);
+        std::string why;
+        const bool  imageOk = PpbBreast::PrivateWorld::ImageCheck(&why);
+        const std::string ver = g_version + (g_below ? " - below 1.1.4: its author fixed freezes in 1.1.4 (one names PLANCK); update it" : "");
+        std::uintptr_t stub = 0, hook = 0;
+        const int      path = PpbBreast::PrivateWorld::MtpPath(&stub, &hook, nullptr);
+        if (coexist && imageOk && path == 1) {
+            const auto mod = reinterpret_cast<std::uintptr_t>(::GetModuleHandleA("MultithreadedPhysicsNG.dll"));
+            logger::info("MULTITHREADED PHYSICS NG: Multithreaded Physics NG is active ({}) and pcwWithMtp 1: PPB's private worlds run BESIDE it - the engine "
+                         "worker's router call at module+0xE966C1 leads to its hook (stub 0x{:X} -> MultithreadedPhysicsNG.dll+0x{:X}), accepted; the router "
+                         "constructor proven by its own first 15 bytes and the game's thread object's call (module+0xE4DC37); every private world is built as "
+                         "simulation type 2 (the game's settings read its type 3). The on-screen line follows at the first load", ver, stub,
+                         (mod && hook > mod) ? hook - mod : hook);
+            logger::info("PPB FEATURES: Multithreaded Physics NG = ACTIVE ({}) | PPB's private worlds (the PCW and the Havok breast's own world) = ON BESIDE it "
+                         "(pcwWithMtp 1) | its MTP STEP (10 s) line says how many of the game's Havok steps ran on several threads", ver);
+            RigWorld::MtNgArm(false, ver, why, true);
+            return;
+        }
+        if (keyOn)
+            logger::warn("MULTITHREADED PHYSICS NG: pcwWithMtp 1 is NOT used this session - {}",
+                         !g_ge120 ? std::string("its version is below 1.2.0 or not readable (before 1.2.0 it locks every contact callback of every physics world)")
+                         : !imageOk ? "PPB's image check refused: " + why
+                                    : std::string("its router redirect is not in place (did it switch itself off at its load? its MultithreadedPhysicsNG.log "
+                                                  "says why) - PPB's private worlds are decided as without the key"));
+        if (!imageOk)
+            logger::warn("MULTITHREADED PHYSICS NG: Multithreaded Physics NG is active: PPB's private worlds are off this session - hair, cloth and breast physics "
+                         "run in the game's world ({}; PPB's image check refuses them: {}). PPB's private worlds are not compatible with Multithreaded Physics "
+                         "NG; PPB changes nothing of that mod. The on-screen line follows at the first load", ver, why);
+        logger::info("PPB FEATURES: Multithreaded Physics NG = ACTIVE ({}) | PPB's private worlds (the PCW and the Havok breast's own world) = {} | PPB's private "
+                     "worlds are not compatible with Multithreaded Physics NG",
+                     ver, imageOk ? "checked at the first private world (the game's simulation type: 3 = OFF for the session; PPB's image check passes with this "
+                                    "version)"
+                                  : "OFF this session - hair, cloth and breast physics run in the game's world");
+        RigWorld::MtNgArm(!imageOk, ver, why, false);
+    }
 }
 
 // Report which sibling mods PPB cooperates with are actually loaded, so the
@@ -1066,6 +1898,8 @@ static void LogEnvironment()
     };
     logger::info("Environment fingerprints: PLANCK={}  HIGGS={}  CBPC={}  FSMP(hdtSMP64.dll)={}",
                  detail("activeragdoll.dll"), detail("higgs_vr.dll"), detail("cbp.dll"), detail("hdtSMP64.dll"));
+    LogCpu();
+    MtNgMsg::Detect();
 }
 
 static void OnAnyPluginMessage(SKSE::MessagingInterface::Message* msg);   // defined below
@@ -1082,6 +1916,8 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
                          msg->sender ? msg->sender : "<null>", msg->type,
                          msg->data ? "present" : "null");
     }
+
+    if (msg) TestSeq::OnSkseMessage(msg->type);
     switch (msg->type) {
     case SKSE::MessagingInterface::kPostLoad:
         logger::info("PostLoad.");
@@ -1104,6 +1940,10 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
         DismemberGuard::AcquirePlanck();  // PLANCK ignore-API handshake (idempotent; retried at kDataLoaded)
         break;
 
+    case SKSE::MessagingInterface::kInputLoaded:
+        RmTagPin::AtInputLoaded(ObjectHold::EarlyReadKnob("rmTagPin", 1.f));
+        break;
+
     case SKSE::MessagingInterface::kDataLoaded:
         // Install the chain-over hook at VR 0xB266AB — the CALL inside
         // BShkbAnimationGraph::UpdateAnimation to hkbRagdollDriver::driveToPose.
@@ -1115,6 +1955,8 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
         // target and we land ON TOP of the chain. Our hook runs first, then
         // tail-calls the saved head.
         logger::info("DataLoaded - installing PPB chain hooks.");
+        PpbCheck::NoteTables(CapsuleDescriptor::SelfCheck());
+        WcBody::DataSelfCheck();
         Hooks::InstallPreDriveHook();
         // READ-ONLY check of the post-physics seam address (no patch). See ADDR-CHECK lines.
         Hooks::VerifyPostPhysicsAddresses();
@@ -1127,15 +1969,29 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
         // Diagnostic (2026-07-08): the physics-step timer. Chains ON TOP of HIGGS at 0xDFB722 with a
         // mandatory p[0]!=0xE8 self-abort — feeds Diag's step ms only while `perf` is armed. Read-only.
         Hooks::InstallPhysicsStepHook();
+
+        Hooks::InstallTimerC3Hook();
+
+        FrameLanes::Install();
+
+        if (Ini::GetBool("Diagnostics", "bSecondSeat", true)) Hooks::InstallSecondSeatHook();
+
+        GrabDiag::PrivateShapesInstall();
         Hooks::InstallPushWalkHook();      // PushWalk: pressure-driven planner-direct-control stepping
+        ArmIK::PassengerInstall();
         Hooks::InstallMoveParamsHooks();   // v7: commanded walk speed becomes ACTUAL speed (PLANCK's params override)
         Interop::ApplyHiggsPokeFix("kDataLoaded");   // hand stays OPEN near grabbables (knob higgsPokeFix)
-        RegisterConsoleCommands();  // 'HeelFix' / 'hf' + 'CapFix' / 'capfix' + 'statue' + 'probe' + 'perf' + 'capdis' + 'nfing' + 'jtrack'
+        PpbCheck::RegisterConsole();
+        RegisterConsoleCommands();
+
+        HoldGuard::Install();
         // RUNTIME SKELETON MAP (2026-07-17): repoint race female skeletons + load per-NPC capsule
         // overrides from PPB_skeletons.txt. Runs at kDataLoaded — every plugin's record winners are
         // final, no actor 3D exists yet, and nothing else in this load order writes skeleton paths.
+        YoungRace::BuildAtLoad();
         ApplySkeletonIni();   // user-facing skeleton assignment (runs FIRST)
             ApplySkeletonMap();
+        YoungRace::OnSkeletonsMapped();
         if (auto* mcSrc = SKSE::GetModCallbackEventSource()) {
             mcSrc->AddEventSink(&g_obodySink);   // OBody push re-fit (Obody_ApplyMorph)
             mcSrc->AddEventSink(&g_sceneSink);   // OStim/SexLab scene suspension (ostim_start/ostim_end)
@@ -1152,8 +2008,13 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
         // which is best simply not present when the feature is not shipped. (HoldPool::Hold()
         // already answers false when the pool was never resolved, so nothing downstream breaks.)
         if (Ini::FeatureEquipGestures()) {
-            HoldPool::Install();    // resolve PPB_HoldPoolQuest (inert with one log line until the ESP record exists)
-            OutfitGuard::Install(); // hook Actor::HasOutfitItems (runtime prologue check; fail closed)
+            HoldPool::Install();
+
+            if (Ini::FeatureOutfitGuard())
+                OutfitGuard::Install(); // hook Actor::HasOutfitItems (runtime prologue check; fail closed)
+            else
+                logger::info("[FEATURES] OutfitGuard OFF (PPB_Options.ini bOutfitGuard=0) - no HasOutfitItems detour; an NPC a gesture dressed "
+                             "or stripped follows the engine's own outfit rules (the hold pool still keeps a gesture-dressed generic persistent).");
         } else {
             logger::info("[FEATURES] equip gestures OFF - HoldPool and OutfitGuard not installed "
                          "(no quest resolve, no HasOutfitItems detour).");
@@ -1165,10 +2026,21 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
         Diag::RegisterFrameCallback();  // wire the perf steps/frame boundary to HIGGS (idempotent; retried on perf-arm)
         ObjectHold::InitHeelFixDefault();  // startup state from the tuning file (heelFix 1 = auto-on for all NPCs)
         ArmIK::ResolveHeelsFix();          // Heels Fix (HeelsFix.esp) is the sole heel authority — resolve its spell now (no-op if absent)
+        ArmIK::LogHeelsFixFeature();
+
+        {
+            const bool  censusHook = Ini::GetBool("Diagnostics", "bSkinCensusHook", false);
+            const bool  ownSkin    = PpbBreast::OwnSkin::Install();
+            std::string slot;
+            const bool  gtBones    = PpbBreast::OwnSkin::GtBonesRead();
+            const bool  hooked     = PpbBreast::SkinMesh::InstallLoadHook(censusHook, ownSkin || gtBones, &slot);
+            if (ownSkin) PpbBreast::OwnSkin::LogOn(hooked, slot.c_str());
+        }
         DismemberGuard::AcquirePlanck();   // retry (PLANCK registers its listener during its own load)
         DismemberGuard::AcquireDfNgd();    // DF + NGD plugin APIs (retried at kPostLoadGame below)
         DismemberGuard::Install();         // TESDeathEvent sink + DF ProcessDismemberment defer-hook
         RagFrame::Install();            // TESHitEvent sink — the H3 discriminator (read-only)
+        PpbAir::InstallHitSink();
         DeviceGesture::Install();          // hand-gesture device layer (moved from the DD-ZaZ add-on)
         // ★ 2026-09-11 THE FEATURE RECEIPT. "Off" has to be OBSERVABLE, not assumed — the failure
         // mode for a feature switch is always something that runs anyway, and silence proves
@@ -1189,11 +2061,77 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
                          !ePush ? ", moot: push is off" : ((fFeet && !eFeet) ? ", but the tuning knob pushStepLiftRag is 0" : ""),
                          fEquip ? "ON" : "OFF", fEquip ? 1 : 0);
             // 2.2.0: the three push sub-choices (moot when push is off)
-            logger::info("PPB FEATURES: push walk = {} [bPushWalk]  |  push stumble = {} [bPushStumble]  |  "
-                         "shove knockdown = {} [bShoveRagdoll]{}",
+            logger::info("PPB FEATURES: push, she steps back = {} [bPushWalk]  |  shove, she stumbles = {} [bPushStumble]  |  "
+                         "trip, she falls down = {} [bShoveRagdoll]{}",
                          Ini::FeaturePushWalk() ? "ON" : "OFF", Ini::FeaturePushStumble() ? "ON" : "OFF",
                          Ini::FeatureShoveRagdoll() ? "ON" : "OFF", ePush ? "" : "  (moot: push is off)");
+
+            {
+                const bool  fGuard = Ini::FeatureSetDontMoveGuard();
+                const bool  rGuard = Restraint::GuardRequired();
+                const bool  eGuard = ObjectHold::HoldGuardOn();
+                const float gMode  = ObjectHold::HoldGuardMode();
+                char req[160] = "";
+                if (rGuard) std::snprintf(req, sizeof req, ", REQUIRED by '%s'", Restraint::GuardRequester());
+                logger::info("PPB FEATURES: SetDontMove guard = {}  [PPB.ini bSetDontMoveGuard={}{}{}]{}  |  SetRestrained "
+                             "is never refused  |  every pin and every release is announced either way",
+                             eGuard ? "ON" : "OFF", fGuard ? 1 : 0, req,
+                             ((fGuard || rGuard) && !eGuard) ? ", but the tuning knob holdGuard is 0" : "",
+                             !eGuard ? "" : (gMode >= 3.f ? "  |  refuses SetDontMove (holdGuard 3/4)"
+                                                          : "  |  legacy defer/drop mode (holdGuard 1-2)"));
+            }
+
+            logger::info("PPB FEATURES: Havok breast = {}  [PPB_Options.ini bHavokBreast={}]  |  OutfitGuard = {}  [PPB_Options.ini bOutfitGuard={}{}]",
+                         Ini::FeatureHavokBreast() ? "ON" : "OFF", Ini::FeatureHavokBreast() ? 1 : 0,
+                         (fEquip && Ini::FeatureOutfitGuard() && ObjectHold::OutfitGuardOn()) ? "ON" : "OFF", Ini::FeatureOutfitGuard() ? 1 : 0,
+                         !fEquip ? ", moot: equip gestures are off" : ((Ini::FeatureOutfitGuard() && !ObjectHold::OutfitGuardOn()) ? ", but the tuning knob outfitGuard is 0" : ""));
+
+            {
+                const bool  fTail = Ini::FeatureHavokTail();
+                const float ht    = ObjectHold::g_tune.htEnabled;
+                const bool  kTail = !((ht - ht) == 0.f) || ht >= 0.5f;
+                logger::info("PPB FEATURES: Havok tail = {}  [PPB_Options.ini bHavokTail={}{}]  |  off = her tail stays animated, keeps its World "
+                             "Collider and rig table 5's touch chords",
+                             (fTail && kTail) ? "ON" : "OFF", fTail ? 1 : 0, (fTail && !kTail) ? ", but the tuning knob htEnabled is 0" : "");
+            }
+
+            {
+                const bool  fOpen = Ini::FeatureHavokOpenings();
+                const float pv    = ObjectHold::g_tune.pelvHavok;
+                const bool  kOpen = !((pv - pv) == 0.f) || pv >= 0.5f;
+                logger::info("PPB FEATURES: Havok openings = {}  [PPB_Options.ini bHavokOpenings={}{}]  |  independent of the Havok breast; off = Orifice / CBPC / FSMP keep "
+                             "every woman's openings (B101) and no opening bone is added at load",
+                             (fOpen && kOpen) ? "ON" : "OFF", fOpen ? 1 : 0, (fOpen && !kOpen) ? ", but the tuning knob pelvHavok is 0" : "");
+            }
+            PpbStrands::OnDataLoaded();
+
+            {
+                const bool eyeOn = ObjectHold::EyeTouchOn(), gz = ObjectHold::GhostZonesEnabled();
+
+                const int wallM = ObjectHold::LipCornerWallMode();
+                logger::info("PPB FEATURES: Havok Face: eye touch {} [PPB_tuning.txt eyeTouch{}] - adults, the mouth gate's tracked NPC; rod r {:.2f} halfW {:.2f} "
+                             "dx {:+.2f} u; close {:.0f}/s [eyeCloseRate] + Mfg Fix NG's speed-0 call at each take {} [eyeMfgInstant] | the mouth: ENTER corner slack {:.2f} u "
+                             "[PPB_tuning.txt mouthEnterCornerU; 0 = the raw corners] on the 5 families with the thin mouth corners | the lips: the corner wall {} "
+                             "[PPB_tuning.txt lipCornerWall] | each finger its own touch {} [PPB_tuning.txt lipOwnTouch] | the lips on {} [PPB_tuning.txt sbOwnLips, read at launch]", (eyeOn && gz) ? "ON (PPB skeletons only)" : "OFF", !eyeOn ? " 0" : (!gz ? ", but ghostZones is 0" : ""),
+                             ObjectHold::EyeSensorR(), ObjectHold::EyeHalfW(), ObjectHold::EyeDx(), ObjectHold::EyeCloseRate(), ObjectHold::EyeMfgInstantOn() ? "ON" : "OFF",
+                             ObjectHold::MouthEnterCornerU(),
+                             wallM == 3 ? "3 (THE MIX, B95 lane L: the corners at her MouthCorner capsule's outer side + the cheek bones at its middle; the cheek bones need lipCornerFadePastU 2)"
+                                        : (wallM == 2 ? "2 (at her MouthCorner capsule's middle)" : (wallM == 1 ? "1 (at her MouthCorner capsule's outer side)" : "0 (off)")),
+
+                             ObjectHold::LipOwnTouchOn() ? "ON (B96 lane L2: a lip is pushed only by a finger that came into it)" : "OFF (B95: one contact per lip)",
+                             ObjectHold::SbOwnLipsLevel() >= 2 ? "every adult woman's FaceGen head on a PPB race (sbOwnLips 2)"
+                                                               : (ObjectHold::SbOwnLipsLevel() == 1 ? "PPB.ini [OwnLips] heads only (sbOwnLips 1)" : "nobody (sbOwnLips 0)"));
+            }
+            LegSet::LogFeatures();
+            WcBody::LogFeatures();
+            DressGate::LogFeatures();
+            RigWorld::LogFeatures();
+            RigWorld::LogPcwSetup();
+            if (MtNgMsg::g_loaded) MtNgMsg::AtDataLoaded();
         }
+        PcwCheck::Arm();
+        PpbCheck::AtDataLoaded();
+        PerfSys::WatchdogStart();
         logger::info("PPB init complete. Watching for first driveToPose fire "
                      "(expect FIRST-FIRE, then HEELFIX/CapFix/PivFix lines near any humanoid NPC).");
         break;
@@ -1205,53 +2143,95 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
         // Re-assert the HIGGS poke fix: HIGGS re-reads higgs_vr.ini on a settings reload, which
         // would silently restore the finger-close anim mid-session and make poking stop working
         // after a load. Idempotent — no-ops (and stays silent) when the value is already ours.
+        PpbCheck::AtLoadDone();
         Interop::ApplyHiggsPokeFix("kPostLoadGame");
+        PpbBreast::OwnSkin::RefreshSet("kPostLoadGame");
+        Interop::HiggsMinPhysFpsOnLoad();
         HandBox::MarkSessionReloaded();   // AUTO userData-null arms after the first load (safe boot)
         DeviceGesture::Install();         // retry: idempotent, and HIGGS may not have been
                                           // acquired yet at kDataLoaded on a slow load order
         HoldPool::Resync();               // the alias fills are save state — rebuild the pool's receipts from them
+        GrabDiag::DiskPreRead("load screen");
+
+        if (g_sceneGateRecheckPending.exchange(false, std::memory_order_relaxed))
+            if (auto* task = SKSE::GetTaskInterface())
+                task->AddTask([]() {
+                    if (auto* pc = RE::PlayerCharacter::GetSingleton())
+                        GrabDiag::SceneCollisionGate(pc, pc->GetFormID());
+                });
         break;
 
     case SKSE::MessagingInterface::kNewGame:
         DismemberGuard::AcquireDfNgd();   // same API retry on a fresh game
+        PpbBreast::OwnSkin::RefreshSet("kNewGame");
+        GrabDiag::DiskPreRead("new game");
+        PpbCheck::AtLoadDone();
         Interop::ApplyHiggsPokeFix("kNewGame");
-        // 2026-07-13 review LOW: New Game does NOT fire kPreLoadGame, so without this the
-        // FormID-keyed latches from a save played earlier this session survive into the
-        // new game — a persistent/recycled FormID then wears the previous save's measured
-        // scale for the full re-measure window. Same teardown; the body-removal clears are
-        // no-ops at the menu (no live world/bodies) and forget their stale pointers safely.
+        Interop::HiggsMinPhysFpsOnLoad();
+
         [[fallthrough]];
     case SKSE::MessagingInterface::kPreLoadGame:
-        // The Havok world is torn down + rebuilt across a load. Drop every cached
-        // pointer into it (constraint instances, drivers) so we never touch a
-        // freed world after the load.
-        // ⛔ 2026-08-27: the gesture layer holds ObjectRefHandles and raw base-object pointers
-        // (held device, pending grab, pending eject, the plug pull, the undress pair) into the
-        // world this teardown is about to rebuild. The add-on cleared these on every load
-        // boundary - "gestures never survive a load boundary" - and the move must not lose that.
+
+        FrameLanes::HeldLoadSeat(true);
+        PpbCheck::AtLoadBegin();
+        PcwCheck::NoteLoad();
+        RigWorld::SeatLoad();
+        FrameLanes::RefLoadSeat();
+
         DeviceGesture::Reset();
+        HiggsDropTag::ClearOnLoad();
         HoldPool::ClearOnLoad();        // pool receipts are FormID-keyed and recycle across saves; the engine map is re-read at kPostLoadGame
         ObjectHold::PivFixClearAll();   // per-actor pivot state (sticky auto-seats included)
         ObjectHold::PivDescaleClearAll();  // descaled-instance pointers dangle across loads
         ObjectHold::PivReScaleClearAll();  // re-scale scaled-instance pointers dangle across loads too
+        ArmIK::ClearUprightState();
+        ArmIK::ClearReDriveOverrides();
+        HoldGuard::ClearOnLoad();
         ArmIK::ClearBindRelCache();     // per-driver bind-relation / clavicle-follow cache
         ArmIK::ClearHeeledSticky();     // heel sticky gate — FormIDs recycle across saves
+        ArmIK::ClearHeelRet();
+        ArmIK::ClearPassengers();
         ArmIK::ClearStatueSet();        // statue flags don't survive a load
+        PpbEpoch::ClearOnLoad();
         ArmIK::ClearPoseConformCache(); // pose-conform node/ragdoll map (root + ragdoll pointers dangle across a load)
+        ArmIK::SpineWatchClearAll();
+        JitRec::StopOnLoad();
         Diag::ClearOnLoad();            // drop the cached Havok world (rebuilt across a load) + any pending spike
         PerfSys::ClearOnLoad();         // wipe per-actor LOD state (fresh bodies reload from the NIF fully enabled)
         RayTel::ClearOnLoad();          // zero the raycast-telemetry window (rates across a load are meaningless)
         NpcFinger::ClearOnLoad();       // remove the finger-test capsules while the world is still alive, drop the pin
         PpbApi::ClearOnLoad();          // drop live touch contacts (no End events across a load)
+        CapsuleDescriptor::ForgetAll();
+
+        PpbStrands::ClearOnLoad();
+        PpbButt::ClearOnLoad();
+        PpbLips::ClearOnLoad();
+        PpbPelvis::ClearOnLoad();
+        RigWorld::ClearOnLoad();
+        PpbBreast::Softbody::ReleaseAll(true, "a game is being loaded");
+        PpbBreast::Softbody::OnGameReset();
+        LegSet::ClearOnLoad();
+        WcBody::ClearOnLoad();
+        PpbWeapon::ClearOnLoad();
+        PpbTail::ClearOnLoad();
+        PpbShlong::ClearOnLoad();
+        if (msg->type == SKSE::MessagingInterface::kPreLoadGame)
+            PpbShlong::ReadSavedSwaps(static_cast<const char*>(msg->data), msg->dataLen);
+        PpbAir::ClearOnLoad();
         PushStep::ClearOnLoad();        // v11.1b: drop the engine hand-travel anchors (FormID-keyed)
         Orifice::ClearOnLoad();         // ★ restore every armed bone ring FIRST (the 3D is still
                                         //   alive at PRE-load — this is the last moment a restore
                                         //   can land), then drop the FormID-keyed rest captures
         HandBox::ClearOnLoad();         // remove the hand boxes + drop slab baselines (HIGGS rebuilds its bodies)
-        RagFrame::ClearOnLoad();        // drop the onset ring + disarm (FormIDs are recycled across saves)
+        SceneGateLoadFailsafe(msg->type == SKSE::MessagingInterface::kNewGame ? "kNewGame" : "kPreLoadGame");
+        RagFrame::ClearOnLoad();       // drop the onset ring + disarm (FormIDs are recycled across saves)
+        PoseSmooth::ClearOnLoad();
         GrabDiag::CapFixClearOnLoad();  // FormID-keyed latches (measured effScale + identities) must not cross saves
+        DressGate::ClearOnLoad();
+        SceneGate::ClearOnLoad();
         DismemberGuard::ClearOnLoad();  // actor handles + PLANCK-ignore bookkeeping don't survive a load
         ObjectHold::PivGuardClearOnLoad();  // pivot captures are per ragdoll instance — none survive a load
+        FrameLanes::HeldLoadSeat(false);
         break;
 
     default:
@@ -1272,6 +2252,23 @@ static void OnAnyPluginMessage(SKSE::MessagingInterface::Message* msg)
 {
     FsmpLink::HandleEngineMessage(msg);   // the SMP engine's MSG_STARTUP (interface 1 and 2)
     PpbApi::OnPluginMessage(msg);         // kGetTouchInterface requests from API consumers
+    LegSet::OnPluginMessage(msg);
+    RigWorld::OnPluginMessage(msg);
+
+    if (msg && msg->type == PPBRESTRAINT::RequireGuardMessage::kRequireGuard) {
+        const auto* m   = static_cast<const PPBRESTRAINT::RequireGuardMessage*>(msg->data);
+        const bool  ok  = m && msg->dataLen >= sizeof(PPBRESTRAINT::RequireGuardMessage) && m->version >= 1;
+        char who[96];
+        std::snprintf(who, sizeof who, "%s (plugin %s)",
+                      (ok && m->requester && *m->requester) ? m->requester : "?", msg->sender ? msg->sender : "?");
+        const bool was = Restraint::GuardRequired();
+        Restraint::RequireGuard(who);
+        if (!was)
+            logger::info("RESTRAINT: the SetDontMove guard is REQUIRED by '{}' — it is ON from now on, whatever PPB.ini "
+                         "bSetDontMoveGuard says{} (the tuning dial holdGuard 0 still switches it off; see the "
+                         "'PPB FEATURES: SetDontMove guard' receipt).", Restraint::GuardRequester(),
+                         ok ? "" : "  [⚠ malformed message: short payload or version 0 — honoured anyway]");
+    }
 }
 
 SKSEPluginLoad(const SKSE::LoadInterface* skse)
@@ -1280,7 +2277,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     SKSE::Init(skse);
 
     logger::info("==================================================");
-    logger::info("PPB v2.2.0 (Precision Physic Bodies) loaded.");
+    logger::info("PPB v3.0.0 (Precision Physic Bodies) loaded.");
     if (auto dir = SKSE::log::log_directory()) {
         logger::info("Log file: {}\\PPB.log", dir->string());
     }
@@ -1319,6 +2316,14 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
         // wildcard has claimed our slot, and whichever ran first silently owned the sender.
         // OnAnyPluginMessage is now the single owner and fans out. Kept only for its receipts.
         FsmpLink::Register();
+    }
+
+    if (auto* ser = SKSE::GetSerializationInterface()) {
+        ser->SetUniqueID('PPBB');
+        ser->SetSaveCallback(PpbBreast::Softbody::Save);
+        ser->SetLoadCallback(PpbBreast::Softbody::Load);
+        ser->SetRevertCallback(PpbBreast::Softbody::Revert);
+        logger::info("Co-save registered ('PPBB': the Havok breast's marker-spell ledger)");
     }
 
     // Papyrus bridge: PPB_Native.SetStatuePose (the A-pose statue spell backend) +

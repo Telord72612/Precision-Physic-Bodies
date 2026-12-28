@@ -1,3 +1,4 @@
+// DeviceGesture.cpp - equip, undress and plug gestures
 #include "PCH.h"
 #include "DeviceGesture.h"
 #include "OutfitTag.h"
@@ -8,15 +9,34 @@
 #include "HiggsInterface.h"
 #include "Interop.h"   // Interop::GetHiggs - PPB's ONE shared HIGGS handshake
 #include "Ini.h"       // PPB.ini - the general settings file (born for bSlotOccupiedRefuse)
+#include "UserSettings.h"
 #include "VrteDdzGateAPI.h"   // the DD/ZaZ AddOn's clothing-gate vtable (green-lit 2026-08-30)
+#include "PerfSys.h"
+#include "CapFix.h"
+#include "CapsuleDescriptor.h"
+#include "DressGate.h"
+#include "Tuning.h"
+#include "EquipZoneRule.h"
+#include "EquipMeshRule.h"
+#include "GameFile.h"
+#include "TestSeq.h"
+#include "HandBox.h"
+#include <chrono>
 
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <filesystem>
 
 namespace logger = SKSE::log;
+
+namespace WcBody { bool PostFitJob(std::function<void()> a_job, std::function<void()> a_onFault); }
 
 namespace {
 
@@ -100,10 +120,8 @@ struct Cfg {
     // Low on purpose - it only has to reject an immediate release, and setting
     // it near HIGGS's stretch limit would re-create the bug it fixes.
     float undressSnapMinU = 8.f;
-    float undressNotify  = 0.f;   // 2.2.0: OFF — "X removed" / "locked over it" / refusal lines (same ruling). 1 = show.
-    // Return a device to the world when another mod (Gift by Hand) takes it
-    // after a failed gesture. OFF by default: the user runs GBH deliberately
-    // and wants its give to work (2026-08-23).
+    float undressNotify  = 0.f;
+
     float returnFailedGifts = 0.f;
     // ★ FORCE GRADE (AddOn ask SS3, 2026-08-30): peak press depth (u INTO the capsule)
     // during the dwell -> 0 gentle / 1 firm / 2 forced, appended LAST to both equip payloads.
@@ -164,9 +182,17 @@ enum SiteBit : int {
     // map reaches kSiteChest from the NECK and UPPER ARM (needed for binders), so a corset held
     // at the throat equipped onto the ribs. kSiteTorso is granted only by the chest/belly/waist
     // capsules; the binder classes keep kSiteChest and its wide reach.
-    kSiteTorso   = 1 << 14,   // torso WRAPS: harness, corset, bra
+    kSiteTorso   = 1 << 14,
+
+    kSiteShoulder = 1 << 15,
     kSiteAll     = 0x7FFF,
 };
+static_assert(kSiteVaginal == EquipZoneRule::kVaginal && kSiteAnal == EquipZoneRule::kAnal && kSiteMouth == EquipZoneRule::kMouth &&
+              kSiteWrist == EquipZoneRule::kWrist && kSiteAnkle == EquipZoneRule::kAnkle && kSiteNeck == EquipZoneRule::kNeck &&
+              kSiteHead == EquipZoneRule::kHead && kSiteEyes == EquipZoneRule::kEyes && kSiteChest == EquipZoneRule::kChest &&
+              kSiteNipple == EquipZoneRule::kNipple && kSiteWaist == EquipZoneRule::kWaist && kSiteHands == EquipZoneRule::kHands &&
+              kSiteFinger == EquipZoneRule::kFinger && kSiteFeet == EquipZoneRule::kFeet && kSiteTorso == EquipZoneRule::kTorso &&
+              kSiteShoulder == EquipZoneRule::kShoulder, "(B66) EquipZoneRule.h's site bits must be DeviceGesture's");
 
 const char* ZoneName(int bit)
 {
@@ -186,6 +212,7 @@ const char* ZoneName(int bit)
     case kSiteFinger:  return "finger";
     case kSiteFeet:    return "foot";
     case kSiteTorso:   return "torso";
+    case kSiteShoulder: return "shoulder";
     }
     return "none";
 }
@@ -193,7 +220,7 @@ const char* ZoneName(int bit)
 // The lowest set site bit - for naming a multi-site zone in one word.
 int FirstBit(int m)
 {
-    for (int b = 1; b <= kSiteTorso; b <<= 1) if (m & b) return b;
+    for (int b = 1; b <= kSiteShoulder; b <<= 1) if (m & b) return b;
     return 0;
 }
 
@@ -202,53 +229,25 @@ void MaskStr(int mask, char* out, std::size_t cap)
 {
     out[0] = '\0';
     if (!mask) { std::snprintf(out, cap, "none"); return; }
-    for (int b = 1; b <= kSiteTorso; b <<= 1) {
+    for (int b = 1; b <= kSiteShoulder; b <<= 1) {
         if (!(mask & b)) continue;
         if (out[0]) std::strncat(out, "|", cap - std::strlen(out) - 1);
         std::strncat(out, ZoneName(b), cap - std::strlen(out) - 1);
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Device classification.
-//
-// DD: the device-type keyword is NOT on the item the player holds — the
-// INVENTORY half carries only zad_InventoryDevice (measured on 014916, report
-// 23 §11). The real class lives in the VMAD script property
-// `zadequipscript.zad_DeviousDevice`, read off the held REFERENCE the same way
-// DD's own zadLibs.GetDeviceKeyword does (zadLibs.psc:712) — minus its
-// placeAtMe, because we already have a reference.
-//
-// ZaZ: plain armors, NO script (measured: zbfGagBall01 002007 / zbfCuffsIronBlack
-// 003007, VMAD absent), classified by zbfWorn* keywords sitting directly on the
-// base form. Equipping them is a plain equip — the user's call, 2026-08-21.
-//
-// Cached per base form: both sources are immutable per device type, and a VM
-// lookup per frame would be indefensible.
-// ─────────────────────────────────────────────────────────────────────────────
-// ★ 2026-08-23 (report 23 §30). `cls` and `renderedFid` are captured at
-// classify time, off the world reference's zadEquipScript, because BOTH become
-// unreachable the moment the item is equipped — and reading them back off the
-// held base form gives the WRONG ANSWER rather than no answer:
-//
-//   A DD device is a PAIR, and they carry different things. Verified in the
-//   shipping records:
-//     zad_armBinderHisec_Rendered  -> zad_DeviousHeavyBondage, zad_DeviousArmbinder,
-//                                     zad_Lockable   ·  no FULL name, biped slots set
-//     zad_armBinderHisec_Inventory -> zad_InventoryDevice ONLY
-//                                     ·  Name "High Security Armbinder", NO slots
-//
-//   So the half the player picks up and holds — which is what `pv.base` is —
-//   carries no class keyword and no lock keyword at all. And scanning the
-//   RENDERED half's keywords is not enough either: it carries several class
-//   keywords, so "first one wins" can answer "Armbinder" where DD's own
-//   zad_DeviousDevice property says "HeavyBondage".
 struct DevClass {
     int           mask        = 0;
+    int           maskAdj     = 0;
     bool          dd          = false;
     bool          generic     = false;
     char          cls[64]     = {};   // suffix of zad_DeviousDevice — DD's OWN answer
-    std::uint32_t renderedFid = 0;    // deviceRendered — the half she actually WEARS
+    std::uint32_t renderedFid = 0;
+
+    bool          overridden  = false;
+    int           coreSites   = 0;
+    int           spareSites  = 0;
+    std::uint32_t slots       = 0;
 };
 std::unordered_map<std::uint32_t, DevClass> g_classCache;
 
@@ -351,11 +350,7 @@ int DdMask(const char* id)
     if (_stricmp(k, "Gloves") == 0)           return kSiteHands;
     if (_stricmp(k, "PiercingsNipple") == 0)  return kSiteNipple;
     if (_stricmp(k, "PiercingsVaginal") == 0) return kSiteVaginal;
-    // Torso rigs. A corset is wrapped rather than placed, but the user's call
-    // (2026-08-22) is that anything wearable should work; they take the chest
-    // site and the dwell keeps them deliberate.
-    // ★ 2026-08-30 (AddOn asks SS2 items 2/3/4, user-ruled): a corset equips at the BELLY and
-    // WAIST only; a harness/bra anywhere on the torso WRAP - never from the neck or an arm.
+
     if (_stricmp(k, "Corset") == 0)           return kSiteWaist;
     if (_stricmp(k, "Harness") == 0)          return kSiteTorso;
     // ★ ARM BINDING TAKES THE WHOLE ARM (2026-08-24, user-reported: "Armbinder,
@@ -454,16 +449,8 @@ int PlainMask(RE::TESBoundObject* base)
     return mask;
 }
 
-// Ordinary gear - no device keywords at all. Classified purely by the biped
-// slots the armor occupies, so a necklace goes on the neck, a ring on a finger
-// and boots on the feet, with no per-mod table. User request 2026-08-22.
-// Non-armor (weapons, food, potions, misc) has no slot mask and returns 0, so
-// the gesture can never fire on them.
-int GenericMask(RE::TESBoundObject* base)
+int GenericMaskOfSlots(std::uint32_t slots)
 {
-    auto* armo = base ? base->As<RE::TESObjectARMO>() : nullptr;
-    if (!armo) return 0;
-    const std::uint32_t slots = static_cast<std::uint32_t>(armo->GetSlotMask().underlying());
     if (!slots) return 0;
     const auto has = [&](int sl) { return (slots & (1u << (sl - 30))) != 0; };
     int mask = 0;
@@ -493,6 +480,12 @@ int GenericMask(RE::TESBoundObject* base)
     if (has(48))                                  mask |= kSiteAnal;
     return mask;
 }
+int GenericMask(RE::TESBoundObject* base)
+{
+    auto* armo = base ? base->As<RE::TESObjectARMO>() : nullptr;
+    if (!armo) return 0;
+    return GenericMaskOfSlots(static_cast<std::uint32_t>(armo->GetSlotMask().underlying()));
+}
 
 // Is this base actually WORN by her right now? Checked after every equip so the
 // mod never claims a success it did not achieve - 2026-08-22 a Ball Strap Gag
@@ -521,7 +514,7 @@ bool g_siteOverrideLoaded = false;
 
 int SiteBitByName(const char* n)
 {
-    for (int b = 1; b <= kSiteTorso; b <<= 1)
+    for (int b = 1; b <= kSiteShoulder; b <<= 1)
         if (_stricmp(n, ZoneName(b)) == 0) return b;
     if (_stricmp(n, "all") == 0) return kSiteAll;
     return 0;
@@ -580,13 +573,6 @@ bool FormHasKeyword(RE::TESForm* f, const char* name)
     return false;
 }
 
-// ═══ THE SLOT-OCCUPIED RULE (user, 2026-08-30) ══════════════════════════════════════════════
-// Vanilla behaviour for equipping onto an occupied biped slot is a silent SWAP - the old piece
-// teleports into her inventory. The user's rule: a gesture equip onto an occupied slot REFUSES
-// exactly like a DD refusal - the piece falls from the hand, with the blocker named.
-// Carve-out (established doctrine, AddOn spec §4.2): a framework DEVICE never blocks another
-// framework device - belt-over-plug is DD's own mechanic and DD arbitrates device layering.
-// Toggle: PPB.ini [Equip] bSlotOccupiedRefuse (default ON; hot, ~1s).
 bool IsFrameworkDevice(RE::TESObjectARMO* armo)
 {
     auto* kwf = armo ? armo->As<RE::BGSKeywordForm>() : nullptr;
@@ -602,18 +588,8 @@ bool IsFrameworkDevice(RE::TESObjectARMO* armo)
     return false;
 }
 
-// ═══ THE CLOTHING GATE (user, 2026-08-30: "i installed a plug while she was dressed, should
-// not happen") ═══════════════════════════════════════════════════════════════════════════════
-// PPB-side implementation of the AddOn's §4 model. ⚠ Their doc asks us to call their natives
-// (VRTE_DDZaZ_Equip.CanEquipOn) and to WAIT for their green light; this is the local stand-in
-// so the user is not blocked, and it is knob-gated so it can be swapped for their call later
-// without touching the gesture flow.
-//
-// THE MODEL (their §4.1, the user's own rule): a device is refused when a NON-DEVICE garment
-// already occupies ITS OWN REGION. "Clothed" is PER-REGION, not "wearing a body slot" — a
-// cuirass on slot 32 must not block a wrist cuff, only gloves do.
-// ⚠ A framework device NEVER blocks another (zad/zbf/DOM) — DD arbitrates its own layering.
-// Toggle: PPB.ini [Equip] bClothingGate (default ON; hot).
+bool IsGateDevice(RE::TESObjectARMO* a_armo);
+
 RE::TESObjectARMO* WornChastityBelt(RE::Actor* a);   // defined with the plug extraction; P10 below
 const char* ClothingBlocker(std::uint32_t actorFid, int siteBit)
 {
@@ -622,7 +598,6 @@ const char* ClothingBlocker(std::uint32_t actorFid, int siteBit)
     auto* actor = form ? form->As<RE::Actor>() : nullptr;
     if (!actor || !siteBit) return nullptr;
 
-    // region -> the biped slots whose garments block it (AddOn §4.2, verbatim)
     int slots[6] = { 0, 0, 0, 0, 0, 0 };
     int n = 0;
     const auto add = [&](int sl) { if (n < 6) slots[n++] = sl; };
@@ -631,19 +606,11 @@ const char* ClothingBlocker(std::uint32_t actorFid, int siteBit)
     case kSiteMouth:                                add(44);                    break;
     case kSiteNeck:                                 add(45);                    break;
     case kSiteChest: case kSiteTorso: case kSiteNipple: add(32);                break;
-    // ⛔ WRIST IS NOT BLOCKED BY A GLOVE (user ruling 2026-09-03, reversing the lumped row).
-    // "I try put copper cuff on her, it told me it couldn't cause she have a glove, which
-    // doesn't matter, copper cuff are outer, it should work."
-    //   Measured: 'Copper Wrist Cuffs' (02431D:ZaZAnimationPack.esm, zbfWristSimpleCopper) is
-    // FirstPersonFlags 536870912 = bit 29 = biped slot 59. The blocker was 'Necromancer Black
-    // Claws', a HAND item on 33. Two different slots — so this was never the same-slot rule
-    // (that one is bSlotOccupiedRefuse, and it is correct); it was this coarse region row
-    // treating hands and forearms as one place. A cuff, bracer or shackle goes OVER a glove.
-    //   Kept for Hands/Finger: a glove genuinely does cover the palm and the ring finger.
+
     case kSiteWrist:                                    add(34); add(59);       break;
     case kSiteHands: case kSiteFinger:                  add(33);                break;
     case kSiteAnkle: case kSiteFeet:                add(37); add(38);           break;
-    // pelvis / intimate — the case the user hit: a plug under a dress
+
     case kSiteWaist: case kSiteVaginal: case kSiteAnal: add(32); add(49); add(52); break;
     default: return nullptr;
     }
@@ -651,7 +618,7 @@ const char* ClothingBlocker(std::uint32_t actorFid, int siteBit)
         auto* worn = actor->GetWornArmor(
             static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << (slots[i] - 30)));
         if (!worn) continue;
-        if (IsFrameworkDevice(worn)) continue;          // devices never block devices
+        if (IsFrameworkDevice(worn) || IsGateDevice(worn)) continue;
         return (worn->GetName() && worn->GetName()[0]) ? worn->GetName() : "her clothing";
     }
     // ★ 2026-09-13 (VRTE integration review P10): THE BELT, for the no-AddOn fallback only (this function is the else
@@ -685,14 +652,14 @@ const char* SlotOccupiedBlocker(std::uint32_t actorFid, RE::TESBoundObject* base
     }
     if (!armo) armo = base->As<RE::TESObjectARMO>();
     if (!armo) return nullptr;
-    const bool heldIsDevice = dc && (dc->dd || (dc->mask != 0 && !dc->generic));
+    const bool heldIsDevice = (dc && (dc->dd || (dc->mask != 0 && !dc->generic))) || IsGateDevice(armo);
     const std::uint32_t slots = static_cast<std::uint32_t>(armo->GetSlotMask().underlying());
     for (int b = 0; b < 32; ++b) {
         if (!(slots & (1u << b))) continue;
         auto* worn = actor->GetWornArmor(
             static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << b));
         if (!worn || worn == armo) continue;
-        if (heldIsDevice && IsFrameworkDevice(worn)) continue;   // DD's business, not ours
+        if (heldIsDevice && (IsFrameworkDevice(worn) || IsGateDevice(worn))) continue;
         return (worn->GetName() && worn->GetName()[0]) ? worn->GetName() : "something";
     }
     return nullptr;
@@ -765,12 +732,27 @@ DevClass ClassOfHeld(RE::TESObjectREFR* refr, RE::TESBoundObject* base)
             }
         }
     }
+
+    dc.maskAdj = dc.mask;
+    if (dc.generic) {
+        auto* armoG = base->As<RE::TESObjectARMO>();
+        const std::uint32_t sl = armoG ? static_cast<std::uint32_t>(armoG->GetSlotMask().underlying()) : 0u;
+        dc.maskAdj = EquipZoneRule::GenericReading(dc.mask, sl, EquipZoneRule::NameSaysPlug(base->GetName()));
+    }
+    if (dc.generic) {
+        auto* armoM   = base->As<RE::TESObjectARMO>();
+        dc.slots      = armoM ? static_cast<std::uint32_t>(armoM->GetSlotMask().underlying()) : 0u;
+        dc.coreSites  = GenericMaskOfSlots(dc.slots & 0x00003FFFu);
+        dc.spareSites = GenericMaskOfSlots(dc.slots & 0xFFFFC000u);
+    }
     // ★ PER-DEVICE OVERRIDE, applied LAST and REPLACING the mask (user-ruled records).
     LoadSiteOverrides();
     {
         const std::uint32_t key = (dc.dd && dc.renderedFid) ? dc.renderedFid : baseId;
         if (auto it = g_siteOverride.find(key); it != g_siteOverride.end()) {
             dc.mask = it->second;
+            dc.maskAdj = it->second;
+            dc.overridden = true;
             char oms[64];
             MaskStr(dc.mask, oms, sizeof oms);
             logger::info("[EQUIP] '{}': per-device site OVERRIDE -> {}", base->GetName(), oms);
@@ -801,7 +783,6 @@ DevClass ClassOfHeld(RE::TESObjectREFR* refr, RE::TESBoundObject* base)
     return dc;
 }
 
-
 // ONE snapshot per frame, shared by every consumer. Before this the frame
 // took up to five separate GetContacts calls (TickHand x2, TickPlugPull x2,
 // TickUndress) for data that cannot change between them.
@@ -815,6 +796,7 @@ Higgs::IHiggsInterface001*   g_higgs = nullptr;
 // they withdrew the native ask themselves. ⚠ Null = the AddOn is absent: KEEP the local
 // ClothingBlocker as the fallback and never hard-depend on them.
 VRTEDDZ::IVrteGateInterface1* g_ddzGate = nullptr;
+bool g_ddzAbsent = false;
 
 void AcquireDdzGate()
 {
@@ -822,7 +804,14 @@ void AcquireDdzGate()
     auto* msg = SKSE::GetMessagingInterface();
     if (!msg) return;
     VRTEDDZ::GateMessage m{};
-    msg->Dispatch(VRTEDDZ::GateMessage::kGetGateInterface, &m, sizeof(m), "VRTE_DDZaZ");
+
+    const bool delivered = msg->Dispatch(VRTEDDZ::GateMessage::kGetGateInterface, &m, sizeof(m), "VRTE_DDZaZ");
+    if (!delivered) {
+        g_ddzAbsent = true;
+        logger::info("[EQUIP] DD/ZaZ AddOn not installed (VRTE_DDZaZ did not receive the handshake) - PPB's own region gate for this session; "
+                     "no further asks.");
+        return;
+    }
     if (m.GetApiFunction) {
         g_ddzGate = static_cast<VRTEDDZ::IVrteGateInterface1*>(m.GetApiFunction(1));
         if (g_ddzGate)
@@ -838,8 +827,25 @@ void AcquireDdzGate()
         }
     }
 }
+bool IsGateDevice(RE::TESObjectARMO* a_armo)
+{
+    return a_armo && g_ddzGate && g_ddzGate->IsDevice(a_armo->GetFormID());
+}
 std::atomic<bool>            g_paused{ false };
 std::atomic<bool>            g_armed { false };
+
+int           g_zoneRule  = 0;
+float         g_earlyS    = 0.f;
+float         g_handoverS = 0.f;
+std::uint32_t g_frameNo   = 0;
+std::unordered_set<std::uint32_t> g_rule1Logged;
+bool Eq1On() { return (g_zoneRule >= 1 || g_earlyS > 0.f || g_handoverS > 0.f) && TestSeq::Running(); }
+
+bool  g_whileHeld   = false;
+int   g_deferFrames = 0;
+int   g_meshClass   = 0;
+float g_plugMaxR    = 8.f;
+bool Eq2On() { return (g_whileHeld || g_deferFrames > 0 || g_meshClass > 0) && TestSeq::Running(); }
 
 double NowS()
 {
@@ -848,7 +854,177 @@ double NowS()
             std::chrono::steady_clock::now().time_since_epoch()).count()) / 1000.0;
 }
 
-// ── the held device ──────────────────────────────────────────────────────────
+struct MeshJob {
+    std::atomic<bool>       ready{ false }, failed{ false };
+    EquipMeshRule::Read     rd;
+    EquipMeshRule::Decision dec;
+    float                   maxR{ 8.f };
+    double                  us{ 0.0 };
+    unsigned long           thread{ 0 };
+};
+struct MeshEntry {
+    int                      state = 0;
+    std::string              path, firstName, why;
+    char                     sex    = 'F';
+    double                   readUs = 0.0;
+    std::size_t              bytes  = 0;
+    std::shared_ptr<MeshJob> job;
+};
+std::unordered_map<std::string, MeshEntry>                       g_mesh;
+std::deque<std::string>                                          g_meshQueue;
+std::vector<std::string>                                         g_meshInFlight;
+std::unordered_map<std::uint32_t, std::pair<std::string, char>>  g_meshPathHeld;
+std::unordered_map<std::uint64_t, std::pair<std::string, char>>  g_meshPathWorn;
+std::unordered_set<std::uint64_t>                                g_meshItemSaid;
+
+std::pair<std::string, char> MeshPathOf(RE::TESObjectARMO* a_armo, RE::TESRace* a_race, bool a_male)
+{
+    if (!a_armo) return { std::string(), 'F' };
+    RE::TESObjectARMA* arma = a_race ? a_armo->GetArmorAddon(a_race) : nullptr;
+    if (!arma && a_armo->race) arma = a_armo->GetArmorAddon(a_armo->race);
+    if (!arma && !a_armo->armorAddons.empty()) arma = a_armo->armorAddons[0];
+    if (!arma) return { std::string(), 'F' };
+    char        sx  = a_male ? 'M' : 'F';
+    const char* mdl = arma->bipedModels[a_male ? RE::SEXES::kMale : RE::SEXES::kFemale].GetModel();
+    if (!mdl || !*mdl) {
+        mdl = arma->bipedModels[a_male ? RE::SEXES::kFemale : RE::SEXES::kMale].GetModel();
+        sx  = a_male ? 'F' : 'M';
+    }
+    if (!mdl || !*mdl) return { std::string(), 'F' };
+    std::string m = mdl;
+    for (char& ch : m) if (ch == '/') ch = '\\';
+    return { "meshes\\" + m, sx };
+}
+
+MeshEntry* MeshAsk(const std::pair<std::string, char>& a_path, const char* a_name)
+{
+    if (a_path.first.empty()) return nullptr;
+    const std::string key = BodyDiskCore::Lower(a_path.first);
+    auto it = g_mesh.find(key);
+    if (it == g_mesh.end()) {
+        MeshEntry e;
+        e.path      = a_path.first;
+        e.sex       = a_path.second;
+        e.firstName = (a_name && *a_name) ? a_name : "unnamed piece";
+        it          = g_mesh.emplace(key, std::move(e)).first;
+        g_meshQueue.push_back(key);
+    }
+    return &it->second;
+}
+void SayMeshReading(const MeshEntry& e)
+{
+    if (!TestSeq::Running()) return;
+    const MeshJob& j = *e.job;
+    if (!j.rd.ok) {
+        logger::info("[EQUIP] MESH '{}' ({}) {}: no reading - {} -> today's reading | read {:.0f} us ({} B) parse {:.0f} us thread {}", e.firstName, e.path, e.sex,
+                     j.rd.why, e.readUs, e.bytes, j.us, j.thread);
+        return;
+    }
+    std::string sh;
+    for (int k = 0; k < EquipMeshRule::kRCount; ++k)
+        if (j.dec.share[k] >= 0.01f) sh += fmt::format("{}{} {:.2f}", sh.empty() ? "" : ", ", EquipMeshRule::RegionName(k), j.dec.share[k]);
+    char own[96];
+    MaskStr(EquipMeshRule::OwnSites(j.dec.reading, 0u), own, sizeof own);
+    logger::info("[EQUIP] MESH '{}' ({}) {}: {} | plug r {:.2f} u{} (max {:.1f}) -> {} (its place: {}) | top: {} | {} skinned + {} rigid shape(s) | read {:.0f} us ({} B) "
+                 "parse {:.0f} us thread {}", e.firstName, e.path, e.sex, sh, j.dec.plugR, j.rd.rigid ? " rigid, Prn '" + j.rd.prn + "'" : std::string(), j.maxR,
+                 EquipMeshRule::ReadingName(j.dec.reading), j.dec.reading ? own : "none", j.rd.topBones, j.rd.nSkinned, j.rd.nRigid, e.readUs, e.bytes, j.us, j.thread);
+}
+
+void TickMeshQueue()
+{
+    for (std::size_t i = 0; i < g_meshInFlight.size();) {
+        auto it = g_mesh.find(g_meshInFlight[i]);
+        MeshEntry* e = it != g_mesh.end() ? &it->second : nullptr;
+        if (!e || !e->job) { g_meshInFlight.erase(g_meshInFlight.begin() + static_cast<std::ptrdiff_t>(i)); continue; }
+        if (e->job->failed.load(std::memory_order_acquire)) {
+            e->state = 3;
+            e->why   = "its parse FAULTED on the fit worker";
+            if (TestSeq::Running()) logger::info("[EQUIP] MESH '{}' ({}): {} -> today's reading", e->firstName, e->path, e->why);
+        } else if (e->job->ready.load(std::memory_order_acquire)) {
+            e->state = 2;
+            SayMeshReading(*e);
+        } else {
+            ++i;
+            continue;
+        }
+        g_meshInFlight.erase(g_meshInFlight.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    if (g_meshClass < 1 || g_meshQueue.empty()) return;
+    const std::string key = g_meshQueue.front();
+    g_meshQueue.pop_front();
+    auto it = g_mesh.find(key);
+    if (it == g_mesh.end() || it->second.state != 0) return;
+    MeshEntry& e     = it->second;
+    auto       bytes = std::make_shared<std::vector<std::uint8_t>>();
+    const auto t0    = std::chrono::steady_clock::now();
+    PerfSys::MarkStep("equip.mesh.read");
+    const bool ok = GameFile::Read(e.path, *bytes);
+    PerfSys::MarkStep("equip.mesh.read.done");
+    e.readUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    e.bytes  = bytes->size();
+    if (!ok) {
+        e.state = 3;
+        e.why   = "the file is not found (loose + BSA)";
+        if (TestSeq::Running()) logger::info("[EQUIP] MESH '{}' ({}) {}: unreadable - {} -> today's reading | read {:.0f} us", e.firstName, e.path, e.sex, e.why, e.readUs);
+        return;
+    }
+    auto        job  = std::make_shared<MeshJob>();
+    const float maxR = g_plugMaxR;
+    job->maxR        = maxR;
+    e.job            = job;
+    const auto work  = [bytes, job, maxR]() {
+        const auto t1 = std::chrono::steady_clock::now();
+        EquipMeshRule::ReadMesh(bytes->data(), bytes->size(), job->rd);
+        job->dec    = EquipMeshRule::Decide(job->rd, maxR);
+        job->us     = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+        job->thread = ::GetCurrentThreadId();
+        job->ready.store(true, std::memory_order_release);
+    };
+    if (!WcBody::PostFitJob(work, [job]() { job->failed.store(true, std::memory_order_release); }))
+        work();
+    e.state = 1;
+    g_meshInFlight.push_back(key);
+}
+
+int MeshSitesOf(const MeshEntry* e, int a_core, int a_spare, std::uint32_t a_slots, bool& a_replaced, int& a_reading)
+{
+    a_replaced = false;
+    a_reading  = 0;
+    if (!e || e->state != 2 || !e->job || !e->job->rd.ok) return -1;
+    const EquipMeshRule::Decision dec = (e->job->maxR == g_plugMaxR) ? e->job->dec : EquipMeshRule::Decide(e->job->rd, g_plugMaxR);
+    a_reading = dec.reading;
+    return EquipMeshRule::Apply(dec, a_core, a_spare, a_slots, a_replaced);
+}
+void SayMeshItem(std::uint32_t a_fid, bool a_worn, const char* a_name, const MeshEntry* e, int a_spare, int a_sites, bool a_replaced, int a_reading,
+                 std::uint32_t a_actor)
+{
+    if (!TestSeq::Running()) return;
+    if (!g_meshItemSaid.insert((static_cast<std::uint64_t>(a_fid) << 1) | (a_worn ? 1u : 0u)).second) return;
+    char sp[96], own[96], fin[96];
+    MaskStr(a_spare, sp, sizeof sp);
+    MaskStr(EquipMeshRule::OwnSites(a_reading, 0u), own, sizeof own);
+    MaskStr(a_sites, fin, sizeof fin);
+    logger::info("[EQUIP] MESH '{}' (0x{:08X}, {}): slot reading {} -> {}{} = sites {} (mesh {} '{}'; equipMeshClass {}: {})", (a_name && *a_name) ? a_name : "unnamed piece",
+                 a_fid, a_worn ? fmt::format("worn by 0x{:08X}", a_actor) : std::string("held"), sp, a_replaced ? "REPLACED by " : "kept", a_replaced ? own : "", fin,
+                 EquipMeshRule::ReadingName(a_reading), e ? e->path : std::string("?"), g_meshClass, g_meshClass >= 2 ? "USED" : "log only");
+}
+
+int MeshMaskHeld(const DevClass& dc, RE::TESBoundObject* a_base)
+{
+    auto* armo = a_base ? a_base->As<RE::TESObjectARMO>() : nullptr;
+    if (!armo || !dc.generic || dc.overridden || !dc.spareSites) return -1;
+    const std::uint32_t fid = a_base->GetFormID();
+    auto pit = g_meshPathHeld.find(fid);
+    if (pit == g_meshPathHeld.end()) pit = g_meshPathHeld.emplace(fid, MeshPathOf(armo, nullptr, false)).first;
+    const MeshEntry* e = MeshAsk(pit->second, a_base->GetName());
+    bool      rep = false;
+    int       rd  = 0;
+    const int m   = MeshSitesOf(e, dc.coreSites, dc.spareSites, dc.slots, rep, rd);
+    if (m < 0) return -1;
+    SayMeshItem(fid, false, a_base->GetName(), e, dc.spareSites, m, rep, rd, 0u);
+    return g_meshClass >= 2 ? m : -1;
+}
+
 struct HeldDevice {
     RE::ObjectRefHandle refr;
     RE::TESBoundObject* base = nullptr;
@@ -875,7 +1051,9 @@ struct InsertState {
     int                 relKind  = 0;       // PpbApi's object probe: 2 box / 1 segment / 0 point
     float               relGapU  = 0.f;     // gate distance to that capsule (<= 0 = surfaces meet)
     float               relRawU  = 0.f;     // true surface distance
-    double              relS     = 0.0;     // realtime it was taken
+    double              relS     = 0.0;
+
+    int                 closedOpening = 0;
 };
 InsertState g_insert[2];
 
@@ -915,34 +1093,6 @@ bool ReleaseReachOk(int h, const InsertState& ins, double now)
     return ok;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ★ THE FAILED-GESTURE EJECT (user rule, 2026-08-22): a device that does NOT
-// equip must STAY IN THE WORLD — a cuff pressed to her neck, a vaginal plug at
-// the wrong orifice, a too-short press: none of these may end up in her
-// inventory.
-//
-// The inventory transfer on release is NOT ours, and it is NOT HIGGS — HIGGS
-// never stashes on drop (user statement, confirmed by the 2026-08-22 Papyrus
-// log). It is Gift by Hand's single-grab give: GetCloseNode claims any drop
-// whose PLAYER HAND is within HandRadius/HeadRadius of her HAND or HEAD
-// nodes. Proven drop by drop in Papyrus.0.log: the gags claimed at Node:0
-// (head), the wrist cuffs / rope cuffs / plug second-copies at Node:1/2 —
-// because an NPC's idle hands hang at HIP height, a plug released at her
-// pelvis is inside HandRadius of a hand node. The ankle-cuff drop (far from
-// both) logged flagNode:999 and GBH correctly did nothing — it fell.
-//
-// The proper deconfliction is a device guard in the user's own GiftByHandSN
-// fork (their call, their mod). This eject is the addon-side backstop that
-// works regardless: while a classified device is held and touching an NPC we
-// snapshot her count of that base; on a release that did NOT equip we check
-// ~0.6s later — if the world reference is gone and her count rose, a give
-// claimed it, and we DropObject it back out at her feet.
-//
-// Deliberately scoped to CLASSIFIED devices only: dropping food, weapons or
-// any ordinary item into an NPC keeps GBH's behaviour untouched. Known
-// cosmetic residue while GBH is unguarded: its gift LLM event has already
-// fired by the time we eject.
-// ─────────────────────────────────────────────────────────────────────────────
 struct TouchTrack {
     std::uint32_t       actorFid  = 0;     // the NPC this held device is touching
     double              lastTouch = 0.0;
@@ -953,6 +1103,8 @@ struct TouchTrack {
     std::uint32_t       wrongActor = 0;
     float               wrongS     = 0.f;
     int                 wrongZone  = 0;
+    int                 wrongSlot  = -1;
+    bool                zoneLogged = false;
 };
 TouchTrack g_touch[2];
 
@@ -986,6 +1138,10 @@ struct PendingVerify {
     // moment of the gesture — the ones the equip displaces. Captured BEFORE the move.
     std::uint32_t       displaced[8] = {};
     int                 nDisplaced   = 0;
+
+    double              t0           = 0.0;
+    bool                early        = false;
+    int                 site         = 0;
 };
 PendingVerify g_verify[2];
 
@@ -994,9 +1150,12 @@ struct PendingHandGrab {
     double              timeout = 0.0;
     RE::ObjectRefHandle ref;
     bool                left = false;
-    int                 tries = 0;      // GrabObject attempts made
-    // false = just clear ownership and leave it lying there (the failed-gesture
-    // eject and a refused equip); true = put it in the player's hand.
+    int                 tries = 0;
+
+    double              notBefore = 0.0;
+    bool                waitLogged = false;
+    float               delayS     = 0.f;
+
     bool                grabIt = true;
     // Ripped off a PLAYER TEAMMATE: clear the ownership the dropped ref
     // inherits from her inventory, so the piece is not "stolen" loot.
@@ -1005,8 +1164,27 @@ struct PendingHandGrab {
     // roleplay-correct outcome (user call, 2026-08-22, verified on Carmella:
     // no follower faction anywhere in her data, flag was correct).
     bool                clearOwner = false;
+
+    double              snapAt     = 0.0;
+    double              ripAt      = 0.0;
+    double              dropAt     = 0.0;
+    double              t3dAt      = 0.0;
+    double              grabAt     = 0.0;
+    double              lastT      = 0.0;
+    double              waitDelay  = 0.0, waitOther = 0.0, waitBusy = 0.0;
+    bool                otherSeen  = false;
+    char                name[64]   = {};
+    std::uint32_t       fromActor  = 0;
 };
 PendingHandGrab g_handGrab[2];
+
+struct UndressMark { std::uint32_t refId = 0; std::uint32_t herFid = 0; };
+UndressMark g_undressMark[2];
+
+std::deque<PendingHandGrab> g_handGrabQ[2];
+
+struct RipTimes { double snapAt = 0.0, ripAt = 0.0; };
+RipTimes g_ripT;
 
 // ⛔⛔ THE ANIMATED ARM IS NOT YOUR ARM (root-caused 2026-08-24, report 23 §34).
 //
@@ -1038,6 +1216,16 @@ PendingHandGrab g_handGrab[2];
 // is still better than no gesture at all.
 bool PlayerHandPos(bool isLeft, RE::NiPoint3& out)
 {
+
+    if (HandBox::HandRealGateOn()) {
+        float w[3];
+        if (!HandBox::WandWorldU(isLeft ? 1 : 0, w)) {
+            HandBox::NoteAwayDrop(isLeft ? 1 : 0, 3);
+            return false;
+        }
+        out = RE::NiPoint3(w[0], w[1], w[2]);
+        return true;
+    }
     auto* pl = RE::PlayerCharacter::GetSingleton();
     if (!pl) return false;
     if (auto* vr = pl->GetVRNodeData()) {
@@ -1067,7 +1255,6 @@ bool PlayerHandPosBone(bool isLeft, RE::NiPoint3& out)
     return true;
 }
 
-
 void ReleaseToHand(RE::Actor* actor, RE::TESBoundObject* base, bool left, bool intoHand)
 {
     if (!actor || !base) return;
@@ -1076,13 +1263,49 @@ void ReleaseToHand(RE::Actor* actor, RE::TESBoundObject* base, bool left, bool i
     auto handle = actor->RemoveItem(base, 1, RE::ITEM_REMOVE_REASON::kDropping,
                                     nullptr, nullptr, haveHand ? &hp : nullptr, nullptr);
     PendingHandGrab& pg = g_handGrab[left ? 1 : 0];
-    pg.active     = true;
-    pg.timeout    = NowS() + 2.5;   // retried every frame until HIGGS confirms
-    pg.ref        = handle;
-    pg.left       = left;
-    pg.grabIt     = intoHand;
-    pg.tries      = 0;
-    pg.clearOwner = actor->IsPlayerTeammate();
+
+    const double t   = NowS();
+    const auto  fill = [&](PendingHandGrab& p) {
+        p.active     = true;
+        p.timeout    = t + 2.5;   // retried every frame until HIGGS confirms
+        p.ref        = handle;
+        p.left       = left;
+        p.grabIt     = intoHand;
+        p.tries      = 0;
+        p.clearOwner = actor->IsPlayerTeammate();
+        p.fromActor  = actor->GetFormID();
+
+        p.delayS     = g_handoverS;
+        p.notBefore  = t + (g_handoverS > 0.f ? static_cast<double>(g_handoverS) : 0.5);
+        p.waitLogged = false;
+        p.snapAt     = g_ripT.snapAt;
+        p.ripAt      = g_ripT.ripAt;
+        p.dropAt     = t;
+        p.t3dAt      = 0.0;
+        p.grabAt     = 0.0;
+        p.lastT      = t;
+        p.waitDelay  = p.waitOther = p.waitBusy = 0.0;
+        p.otherSeen  = false;
+        std::snprintf(p.name, sizeof p.name, "%s", (base->GetName() && base->GetName()[0]) ? base->GetName() : "unnamed piece");
+    };
+
+    if (g_whileHeld && pg.active && pg.grabIt && intoHand) {
+        PendingHandGrab q{};
+        fill(q);
+        g_handGrabQ[left ? 1 : 0].push_back(q);
+        if (TestSeq::Running()) logger::info("[UNDRESS] hand-over of '{}' QUEUED behind '{}' in the {} hand (handoverWhileHeld 1: the older first)", q.name, pg.name, left ? "left" : "right");
+        g_ripT = RipTimes{};
+        return;
+    }
+
+    if (pg.active && Eq1On()) {
+        auto ro = pg.ref.get();
+        const char* old = (ro && ro->GetBaseObject() && ro->GetBaseObject()->GetName()) ? ro->GetBaseObject()->GetName() : "?";
+        logger::info("[UNDRESS] hand-over of '{}' dropped - a new piece ('{}') came off into the same ({}) hand; '{}' stays where it fell",
+                     old, base->GetName(), left ? "left" : "right", old);
+    }
+    fill(pg);
+    g_ripT = RipTimes{};
 }
 
 int CountOf(RE::Actor* a, RE::TESBoundObject* base)
@@ -1106,57 +1329,77 @@ void BuildHeld()
         hd.base = refr->GetBaseObject() ? refr->GetBaseObject()->As<RE::TESBoundObject>() : nullptr;
         const DevClass dc = ClassOfHeld(refr, hd.base);
         hd.refr = refr->GetHandle();
-        hd.mask = dc.mask;
+        hd.mask = (g_zoneRule >= 1) ? dc.maskAdj : dc.mask;
+        if (g_meshClass >= 1)
+            if (const int mm = MeshMaskHeld(dc, hd.base); mm >= 0) hd.mask = mm;
+        if (g_zoneRule >= 1 && dc.maskAdj != dc.mask && hd.base && g_rule1Logged.insert(hd.base->GetFormID()).second) {
+            char m0[96], m1[96];
+            MaskStr(dc.mask, m0, sizeof m0);
+            MaskStr(dc.maskAdj, m1, sizeof m1);
+            logger::info("[EQUIP] '{}': rule-1 reading -> sites {} (an ordinary piece on slot 57 / 48 is armour here, not a plug; today's reading {})",
+                         hd.base->GetName(), m1, m0);
+        }
         hd.dd   = dc.dd;
         hd.live = true;
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Contact -> equip zone.
-//
-// ★ THE §14 RULE: the contact stream IS the detection. No actor enumeration, no
-// range test, no IsDriven call, no geometry of our own — the actor comes from
-// the contact, and PPB's coverage gate is implicit in a contact existing at
-// all. The first build answered this question itself with a hand-rolled
-// scanner and got "actors=1 inRange=0" in a furnished room while PPB was
-// correctly opening her orifice from the same plug in the same frames. Two
-// systems answered the same question that night; only one was right.
-//
-// `zone` = which equip site this contact's capsule belongs to (0 = none).
-// `gate` = is the insertion / press requirement met.
-//
-// PRIMARY: PPB's orifice verdict. orificeKind != 0 means the between-the-twins
-// ellipse gate already passed — real insertion, proven upstream, no distance
-// test of ours needed (and ours would be worse).
-// FALLBACK (orifice module off — it ships orificeEnable 0): raw (slot, child)
-// against the COM sensor chain, gated on distU.
-// SURFACE sites have no insertion; they gate on distU <= equipTouchU:
-//   mouth = head C1 upper lip / C9 palate / C10 throat wall — the §11 log
-//           proved a bone gag digests as 'palate', so lips alone would miss;
-//   wrist = forearm C1 (wrist half);
-//   ankle = foot C3 (ankle lock) + calf C3 (shin lower) — the user's words
-//           were "lower arm and lower calf", and a cuff held at the ankle
-//           genuinely lands on either capsule.
-// ─────────────────────────────────────────────────────────────────────────────
-// `accept` is the site mask the HELD DEVICE will take. It exists for one
-// reason, measured 2026-08-24 on an armbinder and a blindfold:
-//
-// ⛔⛔ PPB'S ORIFICE VERDICT USED TO WIN UNCONDITIONALLY. A big object held
-// against her overlaps interior sensors as well as the surface capsule it is
-// really on, and when PPB called one of those an orifice the whole contact
-// collapsed to vaginal-only / anal-only / mouth-only. Two measured failures,
-// both of them CORRECT gestures:
-//     'Black Leather Blindfold' (sites eyes)      placed at the mouth
-//     'Black Leather Armbinder' (sites wrist|chest) placed at the anal
-// The blindfold could never be equipped at all; the armbinder earned 2.05s of
-// dwell at the wrist and then had it destroyed by the orifice frame.
-//
-// So the orifice verdict now applies only when the device ACTUALLY WANTS that
-// orifice. A plug still cannot be equipped anywhere but its own opening -
-// nothing about the strict half changed - but a blindfold brought to her face
-// no longer becomes a mouth-only contact, and an armbinder held at her wrist
-// stays at her wrist.
+namespace CDesc = CapsuleDescriptor;
+
+bool ContactRow(const PPBAPI::PpbTouchContact& c, CDesc::EquipRow& row)
+{
+    auto* a = RE::TESForm::LookupByID<RE::Actor>(c.actorFormId);
+    if (!a) return false;
+    bool unknown = false;
+    const CDesc::FamilyDesc* nf = CDesc::NewFamilyOf(a, &unknown);
+    if (!nf && !unknown) {
+
+        const CDesc::ChildDesc* fx = CDesc::LegacyFixIn(CDesc::PeekLegacyFamilyOf(a), c.slot, c.leftTwin != 0, c.child);
+        if (!fx) return false;
+        row.zoneSlot = c.slot;
+        row.equip    = fx->equip;
+        row.orifice  = fx->orifice;
+        return true;
+    }
+    if (nf && CDesc::EquipRowIn(nf, c.slot, c.leftTwin != 0, c.child, row)) return true;
+    row.zoneSlot = c.slot;
+    row.equip    = CDesc::Equip::None;
+    row.orifice  = 0;
+    return true;
+}
+
+int ZoneSlotOf(const PPBAPI::PpbTouchContact& c)
+{
+    if (c.slot < 100) return c.slot;
+    CDesc::EquipRow row{};
+    return ContactRow(c, row) ? row.zoneSlot : c.slot;
+}
+
+int ClosedCrotchSite(const PPBAPI::PpbTouchContact& c, int accept)
+{
+    if (c.slot != 11) return 0;
+    const bool wantV = (accept & kSiteVaginal) != 0;
+    const bool wantA = (accept & kSiteAnal) != 0;
+    if (!wantV && !wantA) return 0;
+    auto* a = RE::TESForm::LookupByID<RE::Actor>(c.actorFormId);
+    if (!a || a->IsPlayerRef()) return 0;
+
+    const CDesc::FamilyDesc* fam   = CDesc::DescOf(a);
+    const bool               useV  = wantV && !(fam && fam->sex == 'M');
+    const bool               darkV = useV && DressGate::TouchDark(a, DressGate::kVaginal);
+    const bool               darkA = wantA && DressGate::TouchDark(a, DressGate::kAnal);
+    if ((useV && !darkV) || (wantA && !darkA)) return 0;
+    const int site = darkV ? kSiteVaginal : (darkA ? kSiteAnal : 0);
+    if (!site) return 0;
+    const CDesc::ChildDesc*  row = fam ? CDesc::RowIn(fam, 11, c.leftTwin != 0, c.child) : nullptr;
+    if (!row) return 0;
+    const bool crotch = (row->flags & CDesc::kDressGate) != 0 || row->area == CDesc::Area::Groin ||
+                        row->subRegion == static_cast<std::uint8_t>(PPBAPI::kSubOrificeRing);
+    return crotch ? site : 0;
+}
+
+int Rule1Extra(int a_slot) { return g_zoneRule >= 1 ? EquipZoneRule::ExtraZone(a_slot) : 0; }
+
 void ZoneOfContact(const PPBAPI::PpbTouchContact& c, int accept, int& zone, bool& gate)
 {
     zone = 0;
@@ -1171,6 +1414,9 @@ void ZoneOfContact(const PPBAPI::PpbTouchContact& c, int accept, int& zone, bool
     const bool press = (c.distU <= g_cfg.equipTouchU);
     const bool deep  = (c.distU <= g_cfg.equipDepthU);
 
+    CDesc::EquipRow row{};
+    const bool byRow = (c.slot == 11 || c.slot >= 100) && ContactRow(c, row);
+
     // * WIDE ON PURPOSE (2026-08-23). The first version demanded near-surgical
     // placement - a gag had to touch the lip/palate/throat capsules or it read
     // as "at the head" and was refused; a collar brought to the throat resolved
@@ -1184,7 +1430,7 @@ void ZoneOfContact(const PPBAPI::PpbTouchContact& c, int accept, int& zone, bool
     // every part of the body accepts anything worn near it, and the device own
     // site mask decides which of those it really is.
     // Orifices stay STRICT - vaginal and anal must not be interchangeable.
-    switch (c.slot) {
+    switch (byRow ? row.zoneSlot : c.slot) {
     case 0:                                   // hand
         zone = kSiteHands | kSiteFinger | kSiteWrist;          gate = press; return;
     case 1:                                   // forearm
@@ -1192,23 +1438,42 @@ void ZoneOfContact(const PPBAPI::PpbTouchContact& c, int accept, int& zone, bool
     case 2:                                   // upper arm - sleeves, binders, long gloves
         // + kSiteHands 2026-08-30 (ask SS2 item 1): "those can be held against the lower or
         // upper arms too" - long gloves run up the arm. NO kSiteTorso here, by design.
-        zone = kSiteWrist | kSiteChest | kSiteHands;           gate = press; return;
+        zone = kSiteWrist | kSiteChest | kSiteHands;           gate = press; zone |= Rule1Extra(2); return;
     case 3:                                   // head: gags, hoods, blindfolds, collars
-        zone = kSiteMouth | kSiteHead | kSiteEyes | kSiteNeck; gate = press; return;
+        zone = kSiteMouth | kSiteHead | kSiteEyes | kSiteNeck; gate = press; zone |= Rule1Extra(3); return;
     case 7:                                   // neck: collars, chokers, amulets
-        zone = kSiteNeck | kSiteHead | kSiteMouth | kSiteChest;gate = press; return;
+        zone = kSiteNeck | kSiteHead | kSiteMouth | kSiteChest;gate = press; zone |= Rule1Extra(7); return;
     case 6:                                   // chest / breasts
-        zone = kSiteChest | kSiteTorso | kSiteNipple | kSiteNeck; gate = press; return;
+        zone = kSiteChest | kSiteTorso | kSiteNipple | kSiteNeck; gate = press; zone |= Rule1Extra(6); return;
     case 5:                                   // belly
     case 4:                                   // waist
         zone = kSiteWaist | kSiteChest | kSiteTorso;           gate = press; return;
     case 8:                                   // thigh
-        zone = kSiteWaist | kSiteAnkle | kSiteFeet;            gate = press; return;
+        zone = kSiteWaist | kSiteAnkle | kSiteFeet;            gate = press; zone |= Rule1Extra(8); return;
     case 9:                                   // calf
         zone = kSiteAnkle | kSiteFeet;                         gate = press; return;
     case 10:                                  // foot
         zone = kSiteFeet | kSiteAnkle;                         gate = press; return;
     case 11:                                  // COM
+        if (byRow) {
+
+            switch (row.equip) {
+            case CDesc::Equip::VaginalPress:
+                zone = kSiteVaginal | kSiteWaist; gate = press; break;
+            case CDesc::Equip::VaginalDeep:
+                if (accept & kSiteVaginal) { zone = kSiteVaginal; gate = deep;  }
+                else                       { zone = kSiteWaist;   gate = press; }
+                break;
+            case CDesc::Equip::AnalDeep:
+                if (accept & kSiteAnal)    { zone = kSiteAnal;    gate = deep;  }
+                else                       { zone = kSiteWaist;   gate = press; }
+                break;
+            default:
+                zone = kSiteWaist; gate = press; break;
+            }
+            zone |= Rule1Extra(11);
+            return;
+        }
         // ⛔ FIXED 2026-08-23 (user: "I tried adding a clitoris ring once and it
         // didn't work. The nipple ring worked."). Child 21 IS THE CLITORIS —
         // kSubIntimateExternal, an EXTERNAL landmark. The whole 21..27 range was
@@ -1248,6 +1513,7 @@ void ZoneOfContact(const PPBAPI::PpbTouchContact& c, int accept, int& zone, bool
         } else {
             zone = kSiteWaist; gate = press;
         }
+        zone |= Rule1Extra(11);
         return;
     }
 }
@@ -1265,35 +1531,9 @@ void Notify(const char* msg)
     delete args;
 }
 
-// ── the equip ────────────────────────────────────────────────────────────────
-// ★ REPLAYED FROM GIFT BY HAND (2026-08-22, after the first live run).
-//
-// The first build equipped through ActorEquipManager::EquipObject. Result: the
-// inventory item FLAGGED as equipped but NO rendered device ever appeared —
-// DD's zadEquipScript chain never did its work — while GBH's triple-grab
-// gesture equipped the SAME devices VISIBLY in the same session. GBH's armor
-// path (BeVR_S_HiggsHook.psc:436-480, the SN fork) is three Papyrus calls, so
-// we make exactly those calls, through the VM, in the same order:
-//
-//   target.AddItem(heldReference)  — a REFERENCE is MOVED into the inventory,
-//       never copied. This is also the duplication fix: the first build did
-//       AddObjectToContainer(base) in a race with Gift by Hand's single-grab
-//       give (both landed, she got two — log 09:50/09:51, every equip
-//       "(added)" here + "AddAndMayEquip: adding item" in Papyrus.0.log).
-//       One reference is one item wherever it ends up; whichever mod moves it
-//       second simply no-ops.
-//   target.EquipItemEx(base, 0, false, true)  — DD's OWN equip call
-//       (zadLibs.LockDevice uses these exact arguments). Fires the full
-//       OnEquipped chain, which is what equips the RENDERED half. DDNF keeps
-//       it honest because the paired inventory item is present.
-//   target.QueueNiNodeUpdate()  — GBH ends with this; the 3D refresh.
-//
-// ZaZ / DOM items are scriptless plain armors, so for them the same three
-// calls are just "a normal equip" — the user's instruction verbatim.
-//
-// No AEM, no container math, no world-ref delete — the move consumes it.
+void ForgetRipCheckFor(std::uint32_t a_actorFid, RE::TESBoundObject* a_base);
 void DoEquip(std::uint32_t actorFid, RE::TESBoundObject* base, RE::ObjectRefHandle refrH,
-             bool left, float peakPressU)
+             bool left, float peakPressU, int site)
 {
     auto* form  = RE::TESForm::LookupByID(actorFid);
     auto* actor = form ? form->As<RE::Actor>() : nullptr;
@@ -1303,6 +1543,11 @@ void DoEquip(std::uint32_t actorFid, RE::TESBoundObject* base, RE::ObjectRefHand
     if (actor->GetFormID() == 0x14 || PpbApi::IsExcludedActor(actor)) {
         logger::info("[EQUIP] refused: 0x{:08X} is the player, a child or a mannequin — gesture equips never target them",
                      actorFid);
+        return;
+    }
+
+    if (GrabDiag::IsWerewolfActor(actor)) {
+        logger::info("[EQUIP] refused: 0x{:08X} is a werewolf — nothing can be equipped on one", actorFid);
         return;
     }
 
@@ -1323,38 +1568,6 @@ void DoEquip(std::uint32_t actorFid, RE::TESBoundObject* base, RE::ObjectRefHand
     SendGestureEvent("PPB_GestureClaim", std::to_string(actorFid), 0.f,
                      RE::TESForm::LookupByID(actorFid));
 
-    // ⛔ NO OBJECT ARGUMENTS ARE EVER DISPATCHED FROM C++ (2026-08-22).
-    // The VM types a packed object as its MOST-DERIVED attached script and the
-    // external-dispatch check refuses the upcast compiled Papyrus performs
-    // routinely — measured on the second live run:
-    //   "ObjectReference.AddItem(Form,int,bool) received incompatible
-    //    arguments! Received types (zadPlugScript,int,bool)"
-    // The same trap awaits ANY object arg: a DD ARMO base packs as its
-    // zadEquipScript subtype too, so an EquipItemEx(base,...) method dispatch
-    // is equally rejectable. (A parallel session's partial fix went native
-    // with Actor::PickUpObject for the MOVE but kept the EquipItemEx object
-    // dispatch — same wall, one call later.)
-    //
-    // So the DLL passes three raw FormIDs as INTS to our own shipped helper,
-    // Scripts/PPB_DeviceEquip.pex, which resolves them with GetFormEx and
-    // runs Gift by Hand's proven three lines in real, compiled Papyrus:
-    // AddItem(heldRef) — the reference MOVE, no duplication — then
-    // EquipItemEx(base, 0, false, true) — DD's own LockDevice call, fires the
-    // OnEquipped chain that equips the RENDERED half — then
-    // QueueNiNodeUpdate(). Plain-value static dispatch is the proven path:
-    // Notify (Debug.Notification) has used it from this exact context all
-    // along, and the user has SEEN those notifications.
-    // ⛔ THE MOVE IS NATIVE (2026-08-22 night, the dog-bone zombie).
-    // A ref WE dropped out of her inventory (undress) can come back with a
-    // STALE VM binding — Papyrus.0.log 19:34:19 showed 0xFF000E55 resolving
-    // as "[Item 3 in container (1301DE4F)].zadGagScript" with "no native
-    // object bound": truthy in Papyrus, None at AddItem, so the move no-oped
-    // and the bone fell while the toast said equipped. Re-equips of ripped
-    // items ALWAYS hit this. Actor::PickUpObject moves the NATIVE reference
-    // — no VM object involved, zombie-proof — and the helper's count-guard
-    // then sees the item in her inventory and goes straight to EquipItemEx.
-    // ★ 2026-09-06: what is she wearing in the slots this piece will take? Captured BEFORE
-    // anything moves, so the confirm step can untag exactly those pieces (OutfitTag).
     std::uint32_t displaced[8] = {}; int nDisplaced = 0;
     if (auto* armo = base->As<RE::TESObjectARMO>()) {
         const std::uint32_t sm = static_cast<std::uint32_t>(armo->GetSlotMask().underlying());
@@ -1392,6 +1605,7 @@ void DoEquip(std::uint32_t actorFid, RE::TESBoundObject* base, RE::ObjectRefHand
     // with a hand on her thigh that read as a lift and ragdolled her. No lift / stumble / ragdoll / walk for
     // pushStepEquipSettleS, then her height at that moment becomes the new floor.
     PushStep::NoteEquipEvent(actorFid);
+    if (g_zoneRule >= 1) ForgetRipCheckFor(actorFid, base);
 
     logger::info("[EQUIP] '{}' (0x{:08X}) -> actor 0x{:08X} via native PickUpObject + "
                  "PPB_DeviceEquip.DoEquip{} - verifying",
@@ -1405,7 +1619,12 @@ void DoEquip(std::uint32_t actorFid, RE::TESBoundObject* base, RE::ObjectRefHand
     // notification waits for proof, and a refusal is both explained and undone.
     PendingVerify& pv = g_verify[left ? 1 : 0];
     pv.active   = true;
-    pv.at       = NowS() + 1.2;      // DD's OnEquipped chain needs a beat
+    pv.tries    = 0;
+
+    pv.t0       = NowS();
+    pv.early    = g_earlyS > 0.f;
+    pv.at       = pv.t0 + (pv.early ? static_cast<double>(g_earlyS) : 1.2);   // DD's OnEquipped chain needs a beat
+    pv.site     = site;
     pv.actorFid = actorFid;
     pv.base     = base;
     pv.left     = left;
@@ -1434,7 +1653,8 @@ static void FieldCopy(char* out, std::size_t cap, const char* s)
 //     slotMask the HELD item's biped mask (a DD device: its rendered half — same encoding as GearEquipped)
 //     zone     where it was aimed (slot / clothing) or where it was held (place); "" for refused
 static void SendEquipRefused(std::uint32_t actorFid, RE::TESBoundObject* base, int hand,
-                             const char* reason, const char* blocker, int zone)
+                             const char* reason, const char* blocker, int zone,
+                             const char* zoneWord = nullptr)
 {
     auto* af    = RE::TESForm::LookupByID(actorFid);
     auto* actor = af ? af->As<RE::Actor>() : nullptr;
@@ -1462,28 +1682,11 @@ static void SendEquipRefused(std::uint32_t actorFid, RE::TESBoundObject* base, i
     FieldCopy(cl, sizeof cl, cls);
     char buf[384];
     std::snprintf(buf, sizeof buf, "%s|%u|%s|%s|%d|%s|%s", nm, slotMask, reason ? reason : "", bl, isDD ? 1 : 0, cl,
-                  zone ? ZoneName(zone) : "");
+                  zoneWord ? zoneWord : (zone ? ZoneName(zone) : ""));
     SendGestureEvent("PPB_GestureEquipRefused", buf, static_cast<float>(hand ? 1 : 0), actor);
     logger::info("[EQUIP->VRTE] PPB_GestureEquipRefused \"{}\" hand{} on 0x{:08X}", buf, hand, actorFid);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TickHand — pure consumer of PPB's digest snapshot (§14 rewrite, 2026-08-21).
-//
-// Per frame, for a hand holding a classified device: find this wand's OBJECT
-// contacts in GetContacts(), resolve each to an equip zone, and run the dwell
-// on the best qualifying one. On HIGGS release, the banked state decides.
-//
-// Dwell is accumulated HERE (+= dt while qualifying), never taken from
-// c.durationS — PPB's duration starts at first contact, hover included, and
-// the user's "really deliberate" rule means time IN PLACE, not time NEAR.
-//
-// ⚠ NEVER FAIL SILENTLY. Three separate bugs in this module hid behind a quiet
-// `return` — the wrong HIGGS message id, the wrong half of the DD device pair,
-// and a numerically impossible depth gate — and each cost a full in-game
-// session. Every rejection an action can meet says why, at the DEFAULT log
-// level, throttled. logLevel adds detail; it never gates a reason.
-// ─────────────────────────────────────────────────────────────────────────────
 void TickHand(int h, float dt, double now)
 {
     InsertState& ins = g_insert[h];
@@ -1492,8 +1695,34 @@ void TickHand(int h, float dt, double now)
     // ── released? decide on what was banked last frame, then clear ──────────
     if (!hd.live) {
         TouchTrack& tt = g_touch[h];
-        // v28: an EARNED gesture must still be AT her when you let go (ReleaseReachOk, below InsertState).
-        if (ins.actorFid && ins.base && ins.dwell >= g_cfg.equipDwellS && ReleaseReachOk(h, ins, now)) {
+        if (g_undressMark[h].refId) {
+            logger::info("[UNDRESS] hand{} let go of the piece that came off {:08X}: its 'hers' mark ends (equipUndressMark)", h, g_undressMark[h].herFid);
+            g_undressMark[h] = UndressMark{};
+        }
+
+        if (ins.actorFid && ins.base && ins.dwell >= g_cfg.equipDwellS && ins.closedOpening && ReleaseReachOk(h, ins, now)) {
+            auto* ca = RE::TESForm::LookupByID<RE::Actor>(ins.actorFid);
+            const char* blocker = ca ? DressGate::ClosedBy(ca, ins.closedOpening) : nullptr;
+            if (!blocker) blocker = "her clothing";
+            logger::info("[EQUIP] REFUSED: '{}' -> 0x{:08X} — the '{}' (dress gate: her {} opening is closed - held at her dressed crotch; "
+                         "PPB_tuning.txt dressGate / dressGateTouch)",
+                         ins.base->GetName(), ins.actorFid, blocker, ins.closedOpening == DressGate::kVaginal ? "vaginal" : "anal");
+            if (g_cfg.equipNotify != 0.f) {
+                char nbuf[190];
+                std::snprintf(nbuf, sizeof nbuf, "She is already wearing %s.", blocker);
+                Notify(nbuf);
+            }
+            SendEquipRefused(ins.actorFid, ins.base, h, "clothing", blocker, ins.site);
+            if (tt.actorFid && tt.base) {
+                PendingEject& pe = g_eject[h];
+                pe.active    = true;
+                pe.at        = now + 0.6;
+                pe.actorFid  = tt.actorFid;
+                pe.baseCount = tt.baseCount;
+                pe.base      = tt.base;
+                pe.refr      = tt.refr;
+            }
+        } else if (ins.actorFid && ins.base && ins.dwell >= g_cfg.equipDwellS && !ins.closedOpening && ReleaseReachOk(h, ins, now)) {
             // ★ THE SLOT-OCCUPIED RULE (user, 2026-08-30): an occupied slot refuses like a
             // DD refusal instead of the vanilla silent swap. The piece simply falls from the
             // hand; the eject watch still arms so a Gift-by-Hand give cannot swallow it.
@@ -1541,7 +1770,7 @@ void TickHand(int h, float dt, double now)
                     pe.refr      = tt.refr;
                 }
             } else {
-                DoEquip(ins.actorFid, ins.base, ins.refr, h == 1, ins.peakPressU);
+                DoEquip(ins.actorFid, ins.base, ins.refr, h == 1, ins.peakPressU, ins.site);
             }
         } else if (tt.actorFid && tt.base && (now - tt.lastTouch) < 1.0) {
             // A classified device released ON her without a valid gesture:
@@ -1563,12 +1792,23 @@ void TickHand(int h, float dt, double now)
             // dwell was NOT earned (an earned gesture carried away is not "it does not go there"). A casual drop,
             // a brush on the way past, or a too-light press never fires it.
             if (tt.wrongActor && tt.wrongActor == tt.actorFid && tt.wrongS >= g_cfg.equipDwellS &&
-                !(ins.actorFid && ins.dwell >= g_cfg.equipDwellS))
-                SendEquipRefused(tt.wrongActor, tt.base, h, "place", "", tt.wrongZone);
+                !(ins.actorFid && ins.dwell >= g_cfg.equipDwellS)) {
+
+                if (g_zoneRule >= 1 && ins.actorFid && ins.actorFid == tt.wrongActor && ins.dwell > 0.f)
+                    logger::info("[EQUIP] place refusal NOT sent - the {} had {:.2f}s of the needed {:.2f}s when you let go (a short hold, not a wrong place)",
+                                 ZoneName(ins.site), ins.dwell, g_cfg.equipDwellS);
+                else
+                    SendEquipRefused(tt.wrongActor, tt.base, h, "place", "", tt.wrongZone,
+                                     g_zoneRule >= 1 ? EquipZoneRule::PartWord(tt.wrongSlot) : nullptr);
+            }
         }
         ins = InsertState{};
         tt  = TouchTrack{};
         return;
+    }
+    if (g_undressMark[h].refId) {
+        const auto mr = hd.refr.get();
+        if (!ObjectHold::EquipUndressMarkOn() || !mr || mr->GetFormID() != g_undressMark[h].refId) g_undressMark[h] = UndressMark{};
     }
     if (hd.mask == 0 || !hd.base) { ins = InsertState{}; g_touch[h] = TouchTrack{}; return; }
 
@@ -1592,10 +1832,12 @@ void TickHand(int h, float dt, double now)
     const int n = g_snapN;
 
     const PPBAPI::PpbTouchContact* best  = nullptr;  int bestZone = 0;
+    bool bestClosed = false;
     const PPBAPI::PpbTouchContact* wrong = nullptr;  int wrongZone = 0;   // gate met, zone not accepted
     const PPBAPI::PpbTouchContact* shal  = nullptr;  int shalZone = 0;    // zone hit, gate unmet
     const PPBAPI::PpbTouchContact* touch = nullptr;                       // touching her, no zone at all
     const PPBAPI::PpbTouchContact* nearest = nullptr;                     // any contact — the eject's actor
+    const PPBAPI::PpbTouchContact* nearAcc = nullptr;  int nearAccZone = 0;
     int nWand = 0;
 
     for (int i = 0; i < n; ++i) {
@@ -1603,24 +1845,46 @@ void TickHand(int h, float dt, double now)
         if (c.wand != static_cast<unsigned char>(h)) continue;
         if (c.sourceKind != PPBAPI::kSourceObject) continue;
         if (c.toucherFormId != 0x14) continue;
+
+        if (GrabDiag::IsWerewolfActor(RE::TESForm::LookupByID<RE::Actor>(c.actorFormId))) continue;
         ++nWand;
         if (!nearest || c.distU < nearest->distU) nearest = &c;
         int zone = 0; bool gate = false;
         ZoneOfContact(c, accept, zone, gate);
+
+        bool closedHit = false;
+        if (zone && gate && !(accept & zone)) {
+            if (const int cs = ClosedCrotchSite(c, accept)) { zone = cs; closedHit = true; }
+        }
         if (!zone) {
             if (!touch || c.distU < touch->distU) touch = &c;
             continue;
         }
         if (!gate) {
             if (!shal || c.distU < shal->distU) { shal = &c; shalZone = FirstBit(zone & accept ? zone & accept : zone); }
+            if (g_zoneRule >= 2) {
+                const int na = zone & accept & ~(kSiteVaginal | kSiteAnal);
+                if (na && (!nearAcc || c.distU < nearAcc->distU)) { nearAcc = &c; nearAccZone = FirstBit(na); }
+            }
             continue;
         }
         if (!(accept & zone)) {
+
+            if (g_zoneRule >= 1 && !(accept & (kSiteVaginal | kSiteAnal | kSiteMouth)) &&
+                (c.depth >= PPBAPI::kDepthOpening || c.orificeKind != 0)) {
+                if (!touch || c.distU < touch->distU) touch = &c;
+                continue;
+            }
             if (!wrong || c.distU < wrong->distU) { wrong = &c; wrongZone = FirstBit(zone); }
             continue;
         }
         // Narrow a multi-site zone down to what THIS device actually wants.
-        if (!best || c.distU < best->distU) { best = &c; bestZone = FirstBit(zone & accept); }
+        if (!best || c.distU < best->distU) { best = &c; bestZone = FirstBit(zone & accept); bestClosed = closedHit; }
+    }
+
+    bool viaNear = false;
+    if (!best && g_zoneRule >= 2 && nearAcc && wrong && wrong->actorFormId == nearAcc->actorFormId) {
+        best = nearAcc; bestZone = nearAccZone; bestClosed = false; viaNear = true;
     }
 
     // ── touch tracking for the failed-gesture eject ─────────────────────────
@@ -1647,8 +1911,10 @@ void TickHand(int h, float dt, double now)
         if (wrong) {
             TouchTrack& tw = g_touch[h];
             if (tw.wrongActor != wrong->actorFormId) { tw.wrongActor = wrong->actorFormId; tw.wrongS = 0.f; }
-            tw.wrongS    += dt;
+            if (!(g_undressMark[h].refId && g_undressMark[h].herFid == wrong->actorFormId))
+                tw.wrongS += dt;
             tw.wrongZone  = wrongZone;
+            if (g_zoneRule >= 1) tw.wrongSlot = ZoneSlotOf(*wrong);
         }
         // Say why, in order of how close the player got.
         if (wrong) {
@@ -1660,19 +1926,21 @@ void TickHand(int h, float dt, double now)
                 // Logged, never shown. A wrong placement is not worth a message
                 // on screen - it is troubleshooting, not gameplay (user, 2026-08-23).
                 logger::info("[EQUIP] refused hand{}: '{}' (sites {}) placed at the {} on 0x{:08X}",
-                             h, hd.base->GetName(), ms, ZoneName(wrongZone), wrong->actorFormId);
+                             h, hd.base->GetName(), ms,
+                             g_zoneRule >= 1 ? EquipZoneRule::PartWord(ZoneSlotOf(*wrong)) : ZoneName(wrongZone),
+                             wrong->actorFormId);
             }
         } else if (shal) {
             static double s_lastShal = 0.0;
             if (now - s_lastShal > 1.0) {
                 s_lastShal = now;
                 const bool orificeZone = (shalZone == kSiteVaginal || shalZone == kSiteAnal ||
-                                          (shalZone == kSiteMouth && shal->slot == 11));
+                                          (shalZone == kSiteMouth && ZoneSlotOf(*shal) == 11));
                 logger::info("[EQUIP] hand{} '{}' at the {} — not {} enough: d={:.2f}u, need <= {:.2f}u",
                              h, hd.base->GetName(), ZoneName(shalZone),
                              orificeZone ? "deep" : "pressed",
                              shal->distU,
-                             (shal->slot == 11) ? g_cfg.equipDepthU : g_cfg.equipTouchU);
+                             (ZoneSlotOf(*shal) == 11) ? g_cfg.equipDepthU : g_cfg.equipTouchU);
             }
         } else if (touch) {
             static double s_lastTouch = 0.0;
@@ -1743,6 +2011,14 @@ void TickHand(int h, float dt, double now)
     ins.capSlot     = best->slot;          // v28: the capsule this frame qualified on
     ins.capChild    = best->child;
     ins.capLeft     = best->leftTwin != 0;
+    ins.closedOpening = !bestClosed ? 0 : (bestZone == kSiteVaginal ? DressGate::kVaginal : DressGate::kAnal);
+
+    if (g_zoneRule >= 1 && TestSeq::Running() && !g_touch[h].zoneLogged) {
+        g_touch[h].zoneLogged = true;
+        logger::info("[EQUIP] ZONE rule={} hand{} '{}' -> {} via the {} (slot {} child {}{}) {}{}", g_zoneRule, h, hd.base->GetName(), ZoneName(bestZone),
+                     EquipZoneRule::PartWord(ZoneSlotOf(*best)), best->slot, best->child, best->leftTwin ? " L" : "",
+                     viaNear ? "touching, while pressed at the " : "pressed", (viaNear && wrong) ? EquipZoneRule::PartWord(ZoneSlotOf(*wrong)) : "");
+    }
 
     {
         static double s_lastLog = 0.0;
@@ -1796,31 +2072,6 @@ void TickEject(int h, double now)
                  delta, pe.base->GetName(), pe.actorFid);
 }
 
-// -----------------------------------------------------------------------------
-// * THE TWO-HAND UNDRESS (user design, 2026-08-22)
-//
-// "Anything that is dressed there": both hands HIGGS-grab the SAME worn piece
-// - resolved by which armor covers the capsules each hand is on, so one hand
-// on each side of a collar still matches - and the LATER-gripping hand pulls
-// away. When the spread between the hands has grown past undressPullU, the
-// piece comes off and lands IN the pulling hand (HIGGS GrabObject).
-//
-// Why not HIGGS's own worn-item pull: it requires a non-empty FULL name on
-// the worn ARMO and all 770 DD rendered halves are unnamed (higgs utils.cpp:
-// 88-96) - DD gear can never even highlight. And its plain RemoveItem is
-// exactly the removal DD's scripts fight. So: our gesture, two backends -
-//   DD device (worn half carries zad_* keywords) -> Papyrus helper
-//     DoUnequipDevice: locked/quest devices REFUSE with a message (the
-//     user's "key matters" rule, enforced by DD's own genericonly contract),
-//     else UnlockDeviceByKeyword; the helper reports the freed INVENTORY
-//     device back via the "PPB_GestureUnlocked" mod event and the DLL drops
-//     it at the pulling hand.
-//   Anything else (ZaZ, DOM, regular clothing/armor) -> native UnequipObject
-//     + RemoveItem(kDropping at the hand) - no scripts to fight.
-// Both ends: PendingHandGrab waits for the dropped ref's 3D, then
-// g_higgs->GrabObject(ref, pullingHand) puts it in the player's grip.
-// -----------------------------------------------------------------------------
-
 // PPB capsule slot -> the biped slots that can cover it, most specific first.
 // Slot numbers are Skyrim biped slots (30..61); DD assignments per
 // zadLibs.GetSlotMaskForDeviceType (report 22 s2).
@@ -1831,13 +2082,8 @@ const int* UndressCandidates(int ppbSlot, int& nOut)
     static const int upperarm[] = { 34, 58, 59, 32 };
     static const int head[]     = { 44, 55, 46, 30, 31, 43 };    // gag, blindfold, hood-ish, helmet, hair, ears
     static const int neck[]     = { 45, 35, 47, 32 };            // DD collar, amulet, back, body
-    static const int chest[]    = { 56, 46, 32 };                // bra, chest-secondary, body
-    // 57/48 (the plug slots) trail the belly/waist lists so a support hand on
-    // her LOWER BACK or belly resolves a worn plug when nothing covers it —
-    // the user's plug-extraction gesture: one hand at the plug (COM zone),
-    // the other anywhere on the lower body, pull apart. Body armor still
-    // wins when she is dressed, which is physically right: no pulling a
-    // plug through a dress.
+    static const int chest[]    = { 56, 46, 32 };
+
     static const int belly[]    = { 49, 56, 32, 52, 57, 48 };    // belt, bra, body, underwear, plugs
     static const int waist[]    = { 49, 52, 32, 57, 48 };
     static const int com[]      = { 52, 49, 57, 48, 32 };        // underwear, belt, plugs, body
@@ -1922,9 +2168,6 @@ const char* RegionName(BodyRegion r)
     }
 }
 
-// Same part, or a directly neighbouring one. The neighbours matter: the user's
-// plug gesture explicitly allows the support hand on "the hips, butt cheek,
-// lower back or somewhere close" - lower back is TORSO, the plug is PELVIS.
 bool RegionsCompatible(BodyRegion a, BodyRegion b)
 {
     // ★ A hand PPB cannot see is NOT a failure (2026-08-22). While HIGGS holds
@@ -1975,46 +2218,25 @@ struct UndressPair {
 };
 UndressPair g_pair;
 
-// ═══════════════════════════════════════════════════════════════════════════
-// ★ THE PPB GESTURE EVENT BUS  (born in the DD-ZaZ add-on 2026-08-23, moved into PPB 2026-08-27)
-//
-// The user's architecture, stated plainly: "the AddOn is doing to VRTE exactly what PPB does to
-// VRTE — it PUSHES information according to what its own .dll is doing in game, and VRTE is just
-// exposing those events to the LLM."  The move makes that literal: PPB is the .dll that knows,
-// so PPB is the .dll that pushes.
-//
-// Detection lives HERE (this file owns the whole two-hand undress state machine: arming, the 10u
-// closeness gate, the grab-lifeline pull) and consumers own only narration policy. A consumer must
-// never re-derive the gesture — two detectors for one gesture WILL drift, and silently.
-//
-// The names are PPB_Gesture*, NOT VRTE_DDZaZ_*. The DD/ZaZ vocabulary stays in the add-on, which
-// listens for these and translates, so VRTouchEvents never learns DD concepts and the SFW/NSFW
-// split the user set survives the move.
-//
-// Events, sender = the NPC (the wearer). ⚠ PpbTouchAPI.h is the CONTRACT — the exact field lists live there
-// (corrected 2026-09-13: this banner had drifted). In short:
-//   PPB_GestureUndressGrip / GripEnd   one hand's grab on a worn piece, and its end (R5, build 20105)
-//   PPB_GestureUndressArm      strArg "<capsule>"            -> consumer SUPPRESSES grab narration
-//   PPB_GestureUndressEnd      8 fields, ends "|<reason>|<sentence>"  -> un-suppress; narrate if done=1
-//   PPB_GestureDeviceEquipped  7 fields, ends "|<force>"     -> wearer + onlooker lines
-//   PPB_GestureGearEquipped    "<name>|<slotMask>|<force>|<ordinary>"  -> one persistent event, wearer only
-//   PPB_GestureEquipRefused    7 fields, numArg = hand       -> a hand equip that did not happen (R1, build 20105)
-//   PPB_GestureClaim           strArg "<actor FormID>"       -> bookkeeping: an equip or removal about to be
-//                                                               seen on TESEquipEvent is ours, not a menu
-//
-// ⚠ The Arm/End PAIR is load-bearing: End fires on CANCEL too (a hand let go, the actor changed,
-// the piece stopped being worn). Without it one aborted grab would silence that NPC's grab
-// narration for the rest of the session.
-//
-// Inbound, the one event this file LISTENS for:
-//   PPB_GestureUnlocked        strArg "<inventory FormID>"   numArg = leftHand
-//     Sent by PPB_DeviceEquip.psc when a DD unlock succeeded, so the DLL can drop the freed device
-//     at the pulling hand and HIGGS-grab it in. See UnlockSink.
-// ═══════════════════════════════════════════════════════════════════════════
-// ★ PPB emits GENERIC gesture events. The VRTE_DDZaZ_* vocabulary stays in the add-on, which
-// listens for these and translates — so VRTouchEvents never learns DD concepts and the SFW/NSFW
-// split the user set survives the move. Names are declared in PpbTouchAPI.h alongside the touch
-// events, because they are part of the same published contract.
+int g_pullPaused = -1;
+std::uint32_t g_pullPausedN = 0;
+void PullNotMeasured(int a_hand) {
+    if (!g_pair.active) return;
+    if (g_pullPaused < 0) {
+        g_pullPaused  = a_hand;
+        g_pullPausedN = 0;
+        logger::info("[UNDRESS] the {} controller is LOST - the pull on '{}' is PAUSED (not measured; never cancelled) until it is back [handRealGate 1]",
+                     a_hand == 1 ? "left" : "right", g_pair.piece && g_pair.piece->GetName()[0] ? g_pair.piece->GetName() : "unnamed piece");
+    }
+    ++g_pullPausedN;
+}
+void PullMeasured() {
+    if (g_pullPaused < 0) return;
+    logger::info("[UNDRESS] the {} controller is back after {} frame(s) not measured - the pull goes on [handRealGate 1]", g_pullPaused == 1 ? "left" : "right", g_pullPausedN);
+    g_pullPaused  = -1;
+    g_pullPausedN = 0;
+}
+
 void SendGestureEvent(const char* name, const std::string& strArg, float numArg,
                       RE::TESForm* sender)
 {
@@ -2121,8 +2343,6 @@ void SendUndressEndFor(std::uint32_t actorFid, RE::TESObjectARMO* piece, const c
 // piece -> not-before time; one rip must not chain-fire on the next frame
 std::unordered_map<std::uint32_t, double> g_undressCd;
 
-
-
 // Queued from the mod-event sink (VM thread) -> consumed on the frame hook.
 struct PendingUnlockDrop {
     std::atomic<bool> active{ false };
@@ -2148,6 +2368,7 @@ struct RipIntent {
     // count, so this is what PendingSafeDrop watches. See its banner.
     std::uint32_t renderedFid = 0;
     double        at       = 0.0;
+    double        snapAt   = 0.0, ripAt = 0.0;
 };
 RipIntent g_ripIntent;
 
@@ -2177,23 +2398,52 @@ struct PendingSafeDrop {
     bool          intoHand = true;
     double        deadline = 0.0;
     int           waits    = 0;
+    double        snapAt   = 0.0, ripAt = 0.0;
 };
 PendingSafeDrop g_safeDrop;
 
-
-
 // Drop `base` out of `actor` at the given hand and queue the HIGGS grab into it.
+
+void SayRipTimeline(const PendingHandGrab& pg, double a_now, const char* a_outcome)
+{
+    if (!(Eq1On() || Eq2On()) || pg.snapAt <= 0.0) return;
+    const auto s = [](double a, double b) { return (a > 0.0 && b > 0.0) ? fmt::format("{:.3f}", a - b) : std::string("-"); };
+    logger::info("[RIP-T] TIMELINE '{}' {}: snap->rip {} | rip->3D {} | rip->grab {} | ->in hand {} s | waits: delay {:.3f} other hand {:.3f} hand busy {:.3f} s | other hand "
+                 "holds her: {} | key {} | {}", pg.name, pg.left ? "left" : "right", s(pg.ripAt, pg.snapAt), s(pg.t3dAt, pg.ripAt), s(pg.grabAt, pg.ripAt),
+                 std::strcmp(a_outcome, "in hand") == 0 ? s(a_now, pg.snapAt) : std::string("-"), pg.waitDelay, pg.waitOther, pg.waitBusy, pg.otherSeen ? "yes" : "no",
+                 g_whileHeld ? 1 : 0, a_outcome);
+}
+
+bool PullingHandOpen(bool a_left, float& a_mid, float& a_ring)
+{
+    a_mid = a_ring = -1.f;
+    auto* vrik = Interop::GetVrik();
+    if (!vrik) return false;
+    a_mid  = vrik->getFingerPos(a_left, 2);
+    a_ring = vrik->getFingerPos(a_left, 3);
+    return a_mid > 0.6f && a_ring > 0.6f;
+}
 
 void TickHandGrabs(double now)
 {
     for (int i = 0; i < 2; ++i) {
         PendingHandGrab& pg = g_handGrab[i];
-        if (!pg.active) continue;
+        if (!pg.active) {
+
+            if (g_handGrabQ[i].empty()) continue;
+            pg = g_handGrabQ[i].front();
+            g_handGrabQ[i].pop_front();
+            pg.lastT   = now;
+            if (TestSeq::Running()) logger::info("[UNDRESS] hand-over of '{}' is next for the {} hand (it was queued behind the previous piece)", pg.name, pg.left ? "left" : "right");
+        }
+        const double dtW = (pg.lastT > 0.0 && now > pg.lastT) ? now - pg.lastT : 0.0;
+        pg.lastT = now;
         auto r = pg.ref.get();
         if (!r || now > pg.timeout) {
             if (now > pg.timeout) {
                 logger::info("[UNDRESS] hand-over gave up after {} attempt(s) - the item is on the "
                              "ground where it came off, not in your hand", pg.tries);
+                SayRipTimeline(pg, now, "gave up");
             } else {
                 // ⛔ The handle went invalid BEFORE the timeout - something
                 // DESTROYED the reference we were handing over. This path used
@@ -2204,11 +2454,13 @@ void TickHandGrabs(double now)
                              "completed, after {} attempt(s). If Papyrus shows "
                              "'[Zad-NG]: <name> dropped.' this is DD's OnContainerChanged delete - "
                              "raise ddSettleS.", pg.left ? "left" : "right", pg.tries);
+                SayRipTimeline(pg, now, "deleted");
             }
             pg.active = false;
             continue;
         }
-        if (!r->Get3D()) continue;              // not spawned yet - wait
+        if (!r->Get3D()) { pg.waitDelay += dtW; continue; }              // not spawned yet - wait
+        if (pg.t3dAt <= 0.0) pg.t3dAt = now;
         if (pg.clearOwner) {
             r->extraList.SetOwner(nullptr);     // not stolen
             pg.clearOwner = false;              // once is enough
@@ -2219,26 +2471,152 @@ void TickHandGrabs(double now)
             pg.active = false;
             continue;
         }
-        // ★ VERIFY THE HAND-OVER (2026-08-22). The old code called GrabObject
-        // ONCE and logged success unconditionally - so an extracted plug HIGGS
-        // declined to take was reported as "grabbed into the right hand" while
-        // it actually sat inside her, and read to the user as vanished. Now it
-        // is retried every frame until HIGGS confirms it is holding it, and a
-        // give-up says so plainly.
-        // ★ IDENTITY, not occupancy. `IsHoldingObject(hand)` only answers "is
-        // that hand holding ANYTHING" - taking that as proof of OUR hand-over is
-        // the same unsound-verification class as the three in §21 addendum 6. A
-        // hand already full of something else would have reported success.
+
         if (g_higgs->IsHoldingObject(pg.left) && g_higgs->GetGrabbedObject(pg.left) == r.get()) {
-            logger::info("[UNDRESS] '{}' is in the {} hand (confirmed, {} attempt(s))",
-                         nm, pg.left ? "left" : "right", pg.tries);
+            logger::info("[UNDRESS] '{}' is in the {} hand (confirmed, {} attempt(s){})",
+                         nm, pg.left ? "left" : "right", pg.tries, (g_whileHeld && pg.otherSeen) ? ", other hand holds her" : "");
+            if (ObjectHold::EquipUndressMarkOn() && pg.fromActor) {
+                g_undressMark[pg.left ? 1 : 0] = UndressMark{ r->GetFormID(), pg.fromActor };
+                logger::info("[UNDRESS] '{}' came off {:08X}: no wrong-place time on her while it touches her, for this hold (equipUndressMark 1; ends at the release / a new grab)", nm, pg.fromActor);
+            }
+            SayRipTimeline(pg, now, "in hand");
             pg.active = false;
             continue;
         }
-        if (!g_higgs->IsHandInGrabbableState(pg.left)) continue;   // hand busy - keep waiting
+        if (!g_higgs->IsHandInGrabbableState(pg.left)) {
+
+            if (auto* held = g_higgs->GetGrabbedObject(pg.left); held && held != r.get() && !held->As<RE::Actor>()) {
+                if (TestSeq::Running()) {
+                    const char* hn = held->GetBaseObject() ? held->GetBaseObject()->GetName() : nullptr;
+                    logger::info("[UNDRESS] '{}' stays on the floor AT ONCE: your {} hand already holds '{}' (B69 step 1, no 2.5 s wait)", nm,
+                                 pg.left ? "left" : "right", (hn && hn[0]) ? hn : "an item");
+                }
+                SayRipTimeline(pg, now, "hand full: on the floor at once");
+                pg.active = false;
+                continue;
+            }
+            pg.waitBusy += dtW;
+            continue;   // hand busy - keep waiting
+        }
+
+        if (now < pg.notBefore) { pg.waitDelay += dtW; continue; }
+        if (auto* other = g_higgs->GetGrabbedObject(!pg.left); other && other->As<RE::Actor>()) {
+            pg.otherSeen = true;
+            if (!g_whileHeld) {
+
+                pg.waitOther += dtW;
+                if (!pg.waitLogged) {
+                    pg.waitLogged = true;
+                    logger::info("[UNDRESS] hand-over of '{}' waits: your {} hand still holds {:08X} - it goes into "
+                                 "your hand once you let her go",
+                                 nm, pg.left ? "right" : "left", other->GetFormID());
+                }
+                continue;
+            }
+        }
+
+        if (g_whileHeld) {
+            float mid = -1.f, ring = -1.f;
+            if (PullingHandOpen(pg.left, mid, ring)) {
+                const auto s = [](double a, double b) { return (a > 0.0 && b > 0.0) ? fmt::format("{:.3f}", a - b) : std::string("?"); };
+                if (TestSeq::Running()) logger::info("[UNDRESS] TIMING FAILURE '{}': your {} hand was OPEN at the hand-over {} s after the snap-back (rip +{} s | its 3D +{} s | waits: delay "
+                             "{:.3f} s, other hand {:.3f} s, hand busy {:.3f} s | VRIK middle {:.2f} ring {:.2f}) - left where it dropped", nm, pg.left ? "left" : "right",
+                             s(now, pg.snapAt), s(pg.ripAt, pg.snapAt), s(pg.t3dAt, pg.ripAt), pg.waitDelay, pg.waitOther, pg.waitBusy, mid, ring);
+                SayRipTimeline(pg, now, "TIMING FAILURE");
+                pg.active = false;
+                continue;
+            }
+        }
+        const auto tg = std::chrono::steady_clock::now();
+        logger::info("[RIP-T] BEGIN handover GrabObject '{}' ({} hand) thread {}{}", nm, pg.left ? "left" : "right",
+                     ::GetCurrentThreadId(), pg.delayS > 0.f ? fmt::format(" (delay {:.2f}s)", pg.delayS) : std::string());
+        PerfSys::MarkStep("rip.handover.grab");
         g_higgs->GrabObject(r.get(), pg.left);
+        PerfSys::MarkStep("rip.handover.grab.done");
+        if (pg.grabAt <= 0.0) pg.grabAt = now;
+        logger::info("[RIP-T] END handover GrabObject {}us",
+                     std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tg).count());
         ++pg.tries;
     }
+}
+
+int WornMask(RE::TESObjectARMO* w);
+
+std::unordered_map<std::uint32_t, int> g_wornSiteCache;
+int WornSites1(RE::TESObjectARMO* w)
+{
+    if (!w) return 0;
+    const std::uint32_t fid = w->GetFormID();
+    if (auto it = g_wornSiteCache.find(fid); it != g_wornSiteCache.end()) return it->second;
+    const int kw = WornMask(w);
+    const int sm = GenericMask(w);
+    int m = kw | sm;
+    if (!kw && sm)
+        m = EquipZoneRule::GenericReading(m, static_cast<std::uint32_t>(w->GetSlotMask().underlying()), EquipZoneRule::NameSaysPlug(w->GetName()));
+    LoadSiteOverrides();
+    if (auto it = g_siteOverride.find(fid); it != g_siteOverride.end()) m = it->second;
+    g_wornSiteCache[fid] = m;
+    return m;
+}
+
+bool IsDismemberGear(RE::TESObjectARMO* w)
+{
+    const auto* file = w ? w->GetFile(0) : nullptr;
+    return file && (_stricmp(file->fileName, "Dismembering Framework.esm") == 0 || _stricmp(file->fileName, "Next-Gen Decapitations.esp") == 0);
+}
+
+struct WornMeshInfo { bool ordinary = false; int core = 0, spare = 0; std::uint32_t slots = 0; };
+std::unordered_map<std::uint32_t, WornMeshInfo> g_wornMeshInfo;
+int WornSitesFor(RE::Actor* a_actor, RE::TESObjectARMO* w)
+{
+    const int base = WornSites1(w);
+    if (g_meshClass < 1 || !w || !a_actor) return base;
+    const std::uint32_t fid = w->GetFormID();
+    auto it = g_wornMeshInfo.find(fid);
+    if (it == g_wornMeshInfo.end()) {
+        WornMeshInfo in;
+        in.slots    = static_cast<std::uint32_t>(w->GetSlotMask().underlying());
+        in.ordinary = in.slots && !WornMask(w) && !g_siteOverride.count(fid);
+        in.core     = GenericMaskOfSlots(in.slots & 0x00003FFFu);
+        in.spare    = GenericMaskOfSlots(in.slots & 0xFFFFC000u);
+        it          = g_wornMeshInfo.emplace(fid, in).first;
+    }
+    const WornMeshInfo& in = it->second;
+    if (!in.ordinary || !in.spare) return base;
+    auto*               npc  = a_actor->GetActorBase();
+    const bool          male = npc && npc->GetSex() == RE::SEXES::kMale;
+    auto*               race = a_actor->GetRace();
+    const std::uint64_t k    = (((static_cast<std::uint64_t>(fid) << 32) | (race ? race->GetFormID() : 0u)) << 1) | (male ? 1u : 0u);
+    auto pit = g_meshPathWorn.find(k);
+    if (pit == g_meshPathWorn.end()) pit = g_meshPathWorn.emplace(k, MeshPathOf(w, race, male)).first;
+    const MeshEntry* e   = MeshAsk(pit->second, w->GetName());
+    bool             rep = false;
+    int              rd  = 0;
+    const int        m   = MeshSitesOf(e, in.core, in.spare, in.slots, rep, rd);
+    if (m < 0) return base;
+    SayMeshItem(fid, true, w->GetName(), e, in.spare, m, rep, rd, a_actor->GetFormID());
+    return g_meshClass >= 2 ? m : base;
+}
+
+struct WornMemo { std::uint32_t actorFid = 0; std::uint32_t frame = 0; std::uint32_t asked = 0; RE::TESObjectARMO* at[32] = {}; };
+WornMemo g_wornMemo;
+RE::TESObjectARMO* WornAtFrame(RE::Actor* a, int b)
+{
+    if (!a || b < 30 || b > 61) return nullptr;
+    if (g_wornMemo.actorFid != a->GetFormID() || g_wornMemo.frame != g_frameNo) {
+        g_wornMemo          = WornMemo{};
+        g_wornMemo.actorFid = a->GetFormID();
+        g_wornMemo.frame    = g_frameNo;
+    }
+    const std::uint32_t bit = 1u << (b - 30);
+    if (!(g_wornMemo.asked & bit)) { g_wornMemo.asked |= bit; g_wornMemo.at[b - 30] = WornAt(a, b); }
+    return g_wornMemo.at[b - 30];
+}
+
+bool ShoulderPair(RE::TESObjectARMO* a_piece, BodyRegion a, BodyRegion b)
+{
+    if (g_zoneRule < 1 || !a_piece || !(WornSites1(a_piece) & kSiteShoulder)) return false;
+    return (a == kRegHead && b == kRegArm) || (a == kRegArm && b == kRegHead);
 }
 
 // Resolve which worn piece hand `h` is on: the hand's PPB contact (prefer the
@@ -2261,9 +2639,33 @@ RE::TESObjectARMO* PieceUnderHand(int h, RE::Actor* actor,
         if (!pick || std::fabs(c.distU) < std::fabs(pick->distU)) pick = &c;
     }
     if (!pick) return nullptr;
-    if (regOut) *regOut = RegionOfSlot(pick->slot);
+
+    const int pickSlot = ZoneSlotOf(*pick);
+    if (regOut) *regOut = RegionOfSlot(pickSlot);
     int nc = 0;
-    const int* cand = UndressCandidates(pick->slot, nc);
+    const int* cand = UndressCandidates(pickSlot, nc);
+
+    if (g_zoneRule >= 1) {
+        const int b = EquipZoneRule::RemovalPick(pickSlot, cand, nc, [&](int a_b) -> int {
+            auto* wb = WornAtFrame(actor, a_b);
+            return (wb && !IsDismemberGear(wb)) ? WornSitesFor(actor, wb) : -1;
+        });
+        RE::TESObjectARMO* w = b ? WornAtFrame(actor, b) : nullptr;
+        bool inList = false;
+        for (int i = 0; i < nc; ++i) inList = inList || (cand[i] == b);
+        static std::uint32_t s_reach[2] = {};
+        const std::uint32_t wf = (w && !inList) ? w->GetFormID() : 0u;
+        if (wf != s_reach[h & 1]) {
+            s_reach[h & 1] = wf;
+            if (wf) {
+                char ms[96];
+                MaskStr(WornSitesFor(actor, w), ms, sizeof ms);
+                logger::info("[UNDRESS] rule-1 reach: the {} hand on her {} -> '{}' (biped slot {}, its place {})", h ? "left" : "right",
+                             EquipZoneRule::PartWord(pickSlot), (w->GetName() && w->GetName()[0]) ? w->GetName() : "unnamed piece", b, ms);
+            }
+        }
+        return w;
+    }
     for (int i = 0; i < nc; ++i) {
         if (auto* w = WornAt(actor, cand[i])) return w;
     }
@@ -2351,11 +2753,7 @@ static const char* RemovalGateRefusal(RE::Actor* actor, std::uint32_t renderedFi
     return why;                                     // a finished sentence, ready to show
 }
 
-// Take one worn piece off her: DD through its own framework (which enforces the
-// lock rule), anything else natively. `intoHand` puts it in the player's grip.
-// ★ 2026-09-13 (VRTE GearGestures R4): returns false when the removal was NOT dispatched (no actor/piece, or the
-// removal gate refused — `refusedOut` then carries the gate's sentence). True means the unequip was handed to the
-// engine / DD's helper; whether it LANDED is checked a beat later by the rip check (TickRipCheck).
+bool QueuePlugRip(RE::Actor* a_actor, RE::TESObjectARMO* a_plug, bool a_left, bool a_intoHand, double a_now);
 bool RipPiece(RE::Actor* actor, RE::TESObjectARMO* piece, bool left, bool intoHand,
               const char* why, const char** refusedOut = nullptr)
 {
@@ -2393,6 +2791,8 @@ bool RipPiece(RE::Actor* actor, RE::TESObjectARMO* piece, bool left, bool intoHa
         g_ripIntent.left        = left;
         g_ripIntent.renderedFid = pieceFid;
         g_ripIntent.at          = NowS();
+        g_ripIntent.snapAt      = g_ripT.snapAt;
+        g_ripIntent.ripAt       = g_ripT.ripAt;
         auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
         if (vm) {
             RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
@@ -2416,17 +2816,28 @@ bool RipPiece(RE::Actor* actor, RE::TESObjectARMO* piece, bool left, bool intoHa
                      gateAllowed ? "DD/ZaZ gate APPROVED - lock rule bypassed"
                                  : "lock rule applies (gate absent or could not answer)");
     } else {
-        if (auto* aem = RE::ActorEquipManager::GetSingleton()) {
-            // forceEquip=true (7th arg): the piece may have been equipped by PPB with
-            // preventUnequip, and without force our OWN undress would refuse to take it off.
-            if (g_cfg.equipOutfitTag != 0.f) OutfitTag::Set(actor, piece, false);   // a rip ends the outfit claim
-            aem->UnequipObject(actor, piece, nullptr, 1, nullptr,
-                               true, /*forceEquip*/ true, false, false, nullptr);
-        }
+
+        if (g_cfg.equipOutfitTag != 0.f) OutfitTag::Set(actor, piece, false);   // a rip ends the outfit claim
+        const auto t0 = std::chrono::steady_clock::now();
+        auto us = [&t0]() {
+            return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        };
+        logger::info("[RIP-T] BEGIN remove '{}' off {:08X} (single RemoveItem, dropped at the {} hand) thread {}",
+                     nm, actor->GetFormID(), left ? "left" : "right", ::GetCurrentThreadId());
+        PerfSys::MarkStep("rip.remove");
         ReleaseToHand(actor, piece, left, intoHand);
+        PerfSys::MarkStep("rip.remove.done");
+        logger::info("[RIP-T] END remove {}us", us());
         logger::info("[UNDRESS] RIP ({}, plain): '{}' off {}", why, nm,
                      actor->GetDisplayFullName());
+
+        PerfSys::MarkStep("rip.noteRip");
+        HoldPool::NoteRip(actor, nm);
+        logger::info("[RIP-T] END noteRip {}us", us());
+        PerfSys::MarkStep("rip.outfitRecord");
         DispatchOutfitRecord(actor->GetFormID(), 2, piece ? piece->GetFormID() : 0);   // SA/NFF-controlled? then her outfit loses the piece
+        PerfSys::MarkStep("rip.done");
+        logger::info("[RIP-T] END all {}us", us());
         if (g_cfg.undressNotify != 0.f) {
             char nb[160];
             std::snprintf(nb, sizeof nb, "%s removed", nm);
@@ -2528,10 +2939,7 @@ void TickPlugPull(int h, float dt, double now)
         if (k < 0) continue;
         if (c.distU < bestD[k]) { bestD[k] = c.distU; bestFid[k] = c.actorFormId; }
     }
-    // ★ STICKINESS: a dwell already running KEEPS its orifice for as long as
-    // that orifice is still being touched. The user's rule is "hold the finger
-    // in and it comes out", so nothing about the OTHER orifice may restart the
-    // count - only an empty hand or a genuinely different actor does.
+
     std::uint32_t fid = 0;
     int site = 0;
     const int cur = (pp.site == kSiteVaginal) ? 0 : ((pp.site == kSiteAnal) ? 1 : -1);
@@ -2698,7 +3106,9 @@ void TickPlugPull(int h, float dt, double now)
                       pn, pcls, WornMask(plug), h == 1 ? 1 : 0);
         SendGestureEvent("PPB_GesturePlug", pbuf, 0.f, actor);
     }
-    RipPiece(actor, plug, h == 1, g_cfg.plugToHand != 0.f, "finger");
+
+    if (!QueuePlugRip(actor, plug, h == 1, g_cfg.plugToHand != 0.f, now))
+        RipPiece(actor, plug, h == 1, g_cfg.plugToHand != 0.f, "finger");
     pp = PlugPull{};
 }
 
@@ -2729,7 +3139,13 @@ struct PendingRip {
     RE::TESObjectARMO*  piece    = nullptr;
     bool                left     = false;
     char                why[16]  = {};
-    char                part[48] = {};   // R4: the capsule the pair armed on, for a corrective End
+    char                part[48] = {};
+
+    bool                plug     = false;
+    bool                intoHand = true;
+
+    double              snapAt   = 0.0;
+    std::uint32_t       atFrame  = 0;
 };
 PendingRip g_pendingRip;
 
@@ -2748,6 +3164,18 @@ struct RipCheck {
 };
 RipCheck g_ripCheck;
 
+void ForgetRipCheckFor(std::uint32_t a_actorFid, RE::TESBoundObject* a_base)
+{
+    RipCheck& rc = g_ripCheck;
+    if (!rc.active || rc.actorFid != a_actorFid || !rc.piece || !a_base) return;
+    std::uint32_t worn = a_base->GetFormID();
+    if (auto it = g_classCache.find(worn); it != g_classCache.end() && it->second.dd && it->second.renderedFid) worn = it->second.renderedFid;
+    if (rc.piece->GetFormID() != worn) return;
+    rc.active = false;
+    logger::info("[UNDRESS] RIP CHECK for '{}' dropped - it was put straight back on by a gesture (the removal had landed)",
+                 rc.piece->GetName()[0] ? rc.piece->GetName() : "unnamed piece");
+}
+
 void TickRipCheck(double now)
 {
     RipCheck& rc = g_ripCheck;
@@ -2765,15 +3193,31 @@ void TickRipCheck(double now)
 void TickPendingRip(double now)
 {
     PendingRip& pr = g_pendingRip;
-    if (!pr.active || now < pr.at) return;
+    if (!pr.active) return;
+    if (pr.atFrame) { if (g_frameNo < pr.atFrame) return; }
+    else if (now < pr.at) return;
     pr.active = false;
     auto* form  = RE::TESForm::LookupByID(pr.actorFid);
     auto* actor = form ? form->As<RE::Actor>() : nullptr;
     if (!actor || !pr.piece) {
         logger::info("[UNDRESS] deferred rip dropped - the actor or the piece went away");
-        SendUndressEndFor(pr.actorFid, pr.piece, pr.part, false, "ripfailed",
-                          "the actor or the piece went away");   // R4
+        if (!pr.plug)
+            SendUndressEndFor(pr.actorFid, pr.piece, pr.part, false, "ripfailed",
+                              "the actor or the piece went away");   // R4
         return;
+    }
+
+    {
+        auto*       ui   = RE::UI::GetSingleton();
+        const char* skip = !actor->Is3DLoaded() ? "her 3D is not loaded"
+                         : actor->IsDisabled()  ? "she is disabled"
+                         : actor->IsDeleted()   ? "she is deleted"
+                         : (ui && ui->GameIsPaused()) ? "the game is paused" : nullptr;
+        if (skip) {
+            logger::info("[UNDRESS] deferred rip dropped - {}", skip);
+            if (!pr.plug) SendUndressEndFor(pr.actorFid, pr.piece, pr.part, false, "ripfailed", skip);
+            return;
+        }
     }
     if (!IsWornNow(actor, pr.piece)) {
         // Not a broken promise: the piece is off, which is what done=1 said. No corrective End.
@@ -2782,17 +3226,40 @@ void TickPendingRip(double now)
         return;
     }
     const char* refused = nullptr;
-    if (!RipPiece(actor, pr.piece, pr.left, true, pr.why, &refused)) {
-        SendUndressEndFor(pr.actorFid, pr.piece, pr.part, false, "ripfailed",
-                          refused ? refused : "the removal was refused");   // R4: the gate re-ask said no
+    g_ripT = RipTimes{ pr.snapAt, now };
+    const bool ripped = RipPiece(actor, pr.piece, pr.left, pr.intoHand, pr.why, &refused);
+    g_ripT = RipTimes{};
+    if (!ripped) {
+        if (!pr.plug)
+            SendUndressEndFor(pr.actorFid, pr.piece, pr.part, false, "ripfailed",
+                              refused ? refused : "the removal was refused");   // R4: the gate re-ask said no
         return;
     }
+    if (pr.plug) return;
     RipCheck& rc = g_ripCheck;                      // R4: did it actually come off?
     rc.active   = true;
     rc.at       = now + 3.5;   // P4 (2026-09-13): was 2.5
     rc.actorFid = pr.actorFid;
     rc.piece    = pr.piece;
     std::snprintf(rc.part, sizeof rc.part, "%s", pr.part);
+}
+
+bool QueuePlugRip(RE::Actor* a_actor, RE::TESObjectARMO* a_plug, bool a_left, bool a_intoHand, double a_now)
+{
+    PendingRip& pr = g_pendingRip;
+    if (pr.active || !a_actor || !a_plug) return false;
+    pr          = PendingRip{};
+    pr.active   = true;
+    pr.at       = a_now + 0.05;
+    pr.snapAt   = a_now;
+    if (g_deferFrames > 0) pr.atFrame = g_frameNo + static_cast<std::uint32_t>(g_deferFrames);
+    pr.actorFid = a_actor->GetFormID();
+    pr.piece    = a_plug;
+    pr.left     = a_left;
+    pr.plug     = true;
+    pr.intoHand = a_intoHand;
+    std::snprintf(pr.why, sizeof pr.why, "%s", "finger");
+    return true;
 }
 
 // Take the piece off and tell VRTE. Shared by the two ways the gesture can
@@ -2837,8 +3304,11 @@ void FireUndress(double now, const char* why)
     // QUEUED, not done here - see the banner over PendingRip. 0.05s is one
     // frame at any sane rate, long enough for HIGGS to finish letting go.
     PendingRip& pr = g_pendingRip;
+    pr          = PendingRip{};
     pr.active   = true;
     pr.at       = now + 0.05;
+    pr.snapAt   = now;
+    if (g_deferFrames > 0) pr.atFrame = g_frameNo + static_cast<std::uint32_t>(g_deferFrames);
     pr.actorFid = g_pair.actorFid;
     pr.piece    = g_pair.piece;
     pr.left     = left;
@@ -2967,7 +3437,9 @@ void TickUndress(double now)
     for (int h = 0; h < 2; ++h) {
         auto* obj = g_higgs->GetGrabbedObject(h == 1);
         auto* act = obj ? obj->As<RE::Actor>() : nullptr;
-        if (act && PpbApi::IsExcludedActor(act)) act = nullptr;   // 2026-09-13: a child / mannequin is never an undress target
+        if (act && PpbApi::IsExcludedActor(act)) act = nullptr;
+
+        if (act && GrabDiag::IsWerewolfActor(act)) act = nullptr;
         if (act != g_gripH[h].actor) {
             g_gripH[h] = HandGrip{};
             g_gripH[h].actor = act;
@@ -3001,6 +3473,10 @@ void TickUndress(double now)
                 const float ty = pw.y - g_pair.pullStart.y;
                 const float tz = pw.z - g_pair.pullStart.z;
                 travel = std::sqrt(tx*tx + ty*ty + tz*tz);
+                PullMeasured();
+            } else if (HandBox::HandRealGateOn()) {
+                PullNotMeasured(puller);
+                return;
             }
             if (pullerGone && otherHeld &&
                 (g_pair.pulledFar || travel >= g_cfg.undressSnapMinU)) {
@@ -3027,7 +3503,12 @@ void TickUndress(double now)
     }
 
     RE::NiPoint3 pR{}, pL{};
-    if (!PlayerHandPos(false, pR) || !PlayerHandPos(true, pL)) return;
+    const bool okR = PlayerHandPos(false, pR), okL = PlayerHandPos(true, pL);
+    if (!okR || !okL) {
+        if (HandBox::HandRealGateOn()) PullNotMeasured(!okR ? 0 : 1);
+        return;
+    }
+    PullMeasured();
     const float dx = pR.x - pL.x, dy = pR.y - pL.y, dz = pR.z - pL.z;
     const float spread = std::sqrt(dx*dx + dy*dy + dz*dz);
 
@@ -3135,11 +3616,13 @@ void TickUndress(double now)
         piece = g_gripH[0].piece;  ok = true;  pairWhy = "both hands on it";
     } else if (g_gripH[pullerHand].piece) {
         piece = g_gripH[pullerHand].piece;
-        ok    = RegionsCompatible(g_gripH[pullerHand].region, g_gripH[otherHand].region);
+        ok    = RegionsCompatible(g_gripH[pullerHand].region, g_gripH[otherHand].region) ||
+                ShoulderPair(piece, g_gripH[pullerHand].region, g_gripH[otherHand].region);
         pairWhy = "pulling hand on it";
     } else if (g_gripH[otherHand].piece) {
         piece = g_gripH[otherHand].piece;
-        ok    = RegionsCompatible(g_gripH[otherHand].region, g_gripH[pullerHand].region);
+        ok    = RegionsCompatible(g_gripH[otherHand].region, g_gripH[pullerHand].region) ||
+                ShoulderPair(piece, g_gripH[otherHand].region, g_gripH[pullerHand].region);
         pairWhy = "holding hand on it";
     }
 
@@ -3266,9 +3749,10 @@ void TickVerify(int h, double now)
     }
 
     if (rendered ? IsWornNow(actor, rendered) : IsWornNow(actor, pv.base)) {
-        logger::info("[EQUIP] confirmed worn: '{}' on 0x{:08X}{}{}", pv.base->GetName(),
+        logger::info("[EQUIP] confirmed worn: '{}' on 0x{:08X}{}{}{}", pv.base->GetName(),
                      pv.actorFid, rendered ? " (rendered half checked)" : "",
-                     pv.tries == 1 ? " (on the second look)" : (pv.tries >= 2 ? " (on the third look)" : ""));
+                     pv.tries == 1 ? " (on the second look)" : (pv.tries >= 2 ? " (on the third look)" : ""),
+                     pv.early ? " (early look)" : "");
         {
             auto* aform  = RE::TESForm::LookupByID(pv.actorFid);
             auto* wearer = aform ? aform->As<RE::Actor>() : nullptr;
@@ -3325,12 +3809,8 @@ void TickVerify(int h, double now)
                 // with an empty cls (report 31 O4), and zad/zbf/DOM restraints carry no "Devious" class
                 // keyword at all. Neither is outfit material, and neither should pool or hand off.
                 const bool ordinary = wearer && !(dc && dc->dd) && !IsDdInventoryDevice(pv.base) &&
-                                      !(armo && IsFrameworkDevice(armo));
-                // strArg = "<name>|<slotMask>|<force>|<ordinary>|<locked>"
-                // ★ 2026-09-13 (VRTE GearGestures R7): <ordinary> APPENDED - 1 = plain clothing/armour, 0 = a
-                // ZaZ / Diary of Mine / other framework restraint that has no Devious class keyword.
-                // ★ 2026-09-13 (VRTE integration review P8): <locked> APPENDED - a DD device whose class lookup failed
-                // lands in this arm, and its lock (computed above from both halves) used to be dropped.
+                                      !(armo && (IsFrameworkDevice(armo) || IsGateDevice(armo)));
+
                 char nmF[96];
                 FieldCopy(nmF, sizeof nmF, nm);
                 std::snprintf(buf, sizeof buf, "%s|%u|%d|%d|%d", nmF, slotMask, force, ordinary ? 1 : 0, locked ? 1 : 0);
@@ -3374,8 +3854,10 @@ void TickVerify(int h, double now)
             // not an insertion, and a gag has its own site on DeviceEquipped.
             {
                 const int siteMask = dc ? dc->mask : (cls[0] ? DdMask(cls) : 0);
-                const bool isPlug  = IsPlugClass(cls) ||
-                                     (!cls[0] && (siteMask & (kSiteVaginal | kSiteAnal)) != 0);
+                bool isPlug  = IsPlugClass(cls) ||
+                               (!cls[0] && (siteMask & (kSiteVaginal | kSiteAnal)) != 0);
+
+                if (isPlug && g_zoneRule >= 1 && !cls[0] && !(pv.site & (kSiteVaginal | kSiteAnal))) isPlug = false;
                 if (isPlug) {
                     char pbuf[192];
                     std::snprintf(pbuf, sizeof pbuf, "in|%s|%s|%d|%d",
@@ -3392,6 +3874,13 @@ void TickVerify(int h, double now)
         return;
     }
 
+    if (pv.early) {
+        pv.early  = false;
+        pv.active = true;
+        pv.at     = pv.t0 + 1.2;
+        logger::info("[EQUIP] '{}' not on yet at the early look (+{:.2f}s) - today's first look at +1.20s follows", pv.base->GetName(), now - pv.t0);
+        return;
+    }
     // ── not worn YET. Look again before undoing anything. ───────────────────
     // ★ 2026-09-13 (VRTE integration review P3): a THIRD look. The budget was 2.5 s while the AddOn's gesture claim lasts
     // 3.0 s and DD's OnEquipped chain is unbounded under VM load — a chain landing in (2.5, 3.0] became "refused" plus a
@@ -3515,6 +4004,8 @@ void TickUnlockDrop()
     g_safeDrop.intoHand = intoHand;
     g_safeDrop.deadline = NowS() + (g_cfg.ddSettleS > 0.f ? g_cfg.ddSettleS : 0.f);
     g_safeDrop.waits    = 0;
+    g_safeDrop.snapAt   = fresh ? g_ripIntent.snapAt : 0.0;
+    g_safeDrop.ripAt    = fresh ? g_ripIntent.ripAt : 0.0;
     if (g_cfg.undressNotify != 0.f) {
         char nb[160];
         std::snprintf(nb, sizeof nb, "%s removed", base->GetName());
@@ -3553,15 +4044,48 @@ void TickSafeDrop(double now)
         logger::info("[UNDRESS] DD released the rendered half after {} frame(s) - safe to hand '{}' over",
                      g_safeDrop.waits, base->GetName());
     }
+    g_ripT = RipTimes{ g_safeDrop.snapAt, g_safeDrop.ripAt };
     ReleaseToHand(actor, base, g_safeDrop.left, g_safeDrop.intoHand);
+    g_ripT = RipTimes{};
 }
 
 // ── config ───────────────────────────────────────────────────────────────────
-void LoadCfg()
+constexpr const char* kCfgPath = "Data/SKSE/Plugins/PPB_tuning.txt";
+
+struct UserCfgKey { const char* key; float Cfg::* f; float under; bool line; };
+UserCfgKey g_userCfg[] = { { "enabled", &Cfg::enabled, 0.f, false }, { "undressEnabled", &Cfg::undressEnabled, 0.f, false }, { "equipDwellS", &Cfg::equipDwellS, 0.f, false } };
+static_assert(UserRule::FlatOf(UserRule::In::kGesture, "enabled") >= 0 && UserRule::FlatOf(UserRule::In::kGesture, "undressEnabled") >= 0 && UserRule::FlatOf(UserRule::In::kGesture, "equipDwellS") >= 0);
+unsigned   g_userCfgGen = 0;
+bool       g_userCfgKnown = false;
+void UserCfgBegin()
 {
-    const char* path = "Data/SKSE/Plugins/PPB_tuning.txt";   // the gesture block; shares PPB's file
+    static const Cfg kDef{};
+    g_userCfgKnown = true;
+    for (auto& k : g_userCfg) { k.under = kDef.*k.f; k.line = false; }
+}
+bool UserCfgLine(const char* a_key, float a_val)
+{
+    for (auto& k : g_userCfg)
+        if (_stricmp(k.key, a_key) == 0) { k.under = a_val; k.line = true; return true; }
+    return false;
+}
+void UserCfgApply()
+{
+    if (!g_userCfgKnown) UserCfgBegin();
+    g_userCfgGen = UserSettings::Gen();
+    for (const auto& k : g_userCfg) g_cfg.*k.f = UserSettings::Over(UserRule::In::kGesture, k.key, k.under, k.line);
+    UserSettings::SayNotes();
+}
+
+bool LoadCfg()
+{
+    const char* path = kCfgPath;
     FILE* f = nullptr;
-    if (fopen_s(&f, path, "r") != 0 || !f) return;
+    if (fopen_s(&f, path, "r") != 0 || !f) {
+        if (!g_userCfgKnown || g_userCfgGen != UserSettings::Gen()) UserCfgApply();
+        return false;
+    }
+    UserCfgBegin();
     char line[256];
     while (fgets(line, sizeof line, f)) {
         char key[96]; float val = 0.f;
@@ -3570,6 +4094,7 @@ void LoadCfg()
         // digit as the VALUE, matched no branch, and was silently discarded: both force-grade
         // thresholds were pinned at their compiled defaults forever. Digits are now accepted.
         if (std::sscanf(line, " %95[A-Za-z0-9] %f", key, &val) != 2) continue;
+        if (UserCfgLine(key, val)) continue;
         const auto eq = [&](const char* k) { return _stricmp(key, k) == 0; };
         if      (eq("enabled"))        g_cfg.enabled        = val;
         else if (eq("equipEnabled"))   g_cfg.equipEnabled   = val;
@@ -3599,6 +4124,43 @@ void LoadCfg()
         else if (eq("logLevel"))       g_cfg.logLevel       = val;
     }
     fclose(f);
+    UserCfgApply();
+    return true;
+}
+
+struct CfgStamp {
+    bool                            ok{ false };
+    std::filesystem::file_time_type t{};
+    std::uintmax_t                  n{ 0 };
+};
+
+inline bool CfgSkip(const CfgStamp& a_now, const CfgStamp& a_done) { return a_done.ok && a_now.ok && a_now.t == a_done.t && a_now.n == a_done.n; }
+
+inline CfgStamp CfgAfter(const CfgStamp& a_now, const CfgStamp& a_done, bool a_opened) { return a_opened ? (a_now.ok ? a_now : CfgStamp{}) : a_done; }
+CfgStamp CfgStampNow()
+{
+    static const std::filesystem::path s_path{ kCfgPath };
+    CfgStamp        s;
+    std::error_code e1, e2;
+    s.t  = std::filesystem::last_write_time(s_path, e1);
+    s.n  = std::filesystem::file_size(s_path, e2);
+    s.ok = !e1 && !e2;
+    return s;
+}
+void LoadCfgIfChanged()
+{
+    static CfgStamp s_done;
+    const CfgStamp  now = CfgStampNow();
+    if (CfgSkip(now, s_done)) {
+        if (g_userCfgGen != UserSettings::Gen()) UserCfgApply();
+        return;
+    }
+    const bool again  = s_done.ok;
+    const bool opened = LoadCfg();
+    s_done            = CfgAfter(now, s_done, opened);
+    if (opened && again && TestSeq::Running())
+        logger::info("[GESTURE] tuning file changed - gesture keys re-read (B70 step 2: the 1 Hz poll parses PPB_tuning.txt only when its write time or size "
+                     "changed)");
 }
 
 }   // namespace (anonymous) -- everything above is internal to this translation unit
@@ -3608,19 +4170,84 @@ void LoadCfg()
 // ════════════════════════════════════════════════════════════════════════════════════════════
 namespace DeviceGesture {
 
+bool IsFrameworkDeviceArmor(RE::TESObjectARMO* armo) { return IsFrameworkDevice(armo); }
+
+void ReadPelvisCover(RE::Actor* a_actor, PelvisCover& a_out)
+{
+    a_out = PelvisCover{};
+    if (!a_actor) return;
+    const auto inv = a_actor->GetInventory([](RE::TESBoundObject& a_obj) { return a_obj.IsArmor(); });
+    std::vector<RE::TESObjectARMO*> worn;
+    for (const auto& [item, data] : inv) {
+        if (data.first > 0 && data.second && data.second->IsWorn())
+            if (auto* ar = item ? item->As<RE::TESObjectARMO>() : nullptr) worn.push_back(ar);
+    }
+    const auto wornAt = [&](int a_slot) -> RE::TESObjectARMO* {
+        const auto bit = static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << (a_slot - 30));
+        for (auto* w : worn)
+            if (w->HasPartOf(bit)) return w;
+        return nullptr;
+    };
+    static constexpr int kCover[3] = { 32, 49, 52 };
+    for (const int s : kCover) {
+        auto* w = wornAt(s);
+        if (!w) continue;
+        if (IsFrameworkDevice(w) || IsGateDevice(w)) continue;
+        a_out.cover     = w;
+        a_out.coverSlot = s;
+        break;
+    }
+    static constexpr int kBelt[5] = { 49, 52, 32, 48, 57 };
+    for (const int s : kBelt) {
+        auto* w = wornAt(s);
+        if (!w) continue;
+        char cls[64] = {};
+        bool l = false, q = false;
+        DdDescribe(w, cls, sizeof cls, l, q);
+        if (!(cls[0] && _stricmp(cls, "Belt") == 0)) continue;
+        a_out.belt               = w;
+        a_out.beltPermitsVaginal = FormHasKeyword(w, "zad_PermitVaginal");
+        a_out.beltPermitsAnal    = FormHasKeyword(w, "zad_PermitAnal");
+        break;
+    }
+}
+
 void OnFrame()
 {
     if (!g_armed.load(std::memory_order_relaxed)) return;
 
+    ++g_frameNo;
+    {
+        const int   r = ObjectHold::EquipZoneRuleLevel();
+        const float e = ObjectHold::EquipVerifyEarlyS();
+        const float d = ObjectHold::HandoverDelayS();
+        if (r != g_zoneRule || e != g_earlyS || d != g_handoverS) {
+            g_zoneRule = r; g_earlyS = e; g_handoverS = d;
+            logger::info("[GESTURE] (B66 - EQ1) zone rule {} | early look {:.2f}s | hand-over delay {:.2f}s{}", r, e, d,
+                         d > 0.f ? "" : " (0 = today's 0.50s)");
+        }
+    }
+    {
+        const bool  w = ObjectHold::HandoverWhileHeldOn();
+        const int   f = ObjectHold::RipDeferFrames();
+        const int   m = ObjectHold::EquipMeshClassLevel();
+        const float x = ObjectHold::EquipMeshPlugMaxR();
+        if (w != g_whileHeld || f != g_deferFrames || m != g_meshClass || x != g_plugMaxR) {
+            g_whileHeld = w; g_deferFrames = f; g_meshClass = m; g_plugMaxR = x;
+            logger::info("[GESTURE] (B67 step 3 - EQ2) hand-over while held {} | rip deferral {} | mesh reading {} (plug max r {:.1f} u)", w ? 1 : 0,
+                         f > 0 ? fmt::format("{} frame(s)", f) : std::string("0.05 s (today)"), m == 0 ? "off" : (m == 1 ? "1 = logged only" : "2 = USED"), x);
+        }
+    }
+
     // The AddOn answers the handshake at any time, so retry cheaply until it does.
-    if (!g_ddzGate) {
+    if (!g_ddzGate && !g_ddzAbsent) {
         static double s_lastTry = 0.0;
         const double nowTry = NowS();
         if (nowTry - s_lastTry > 5.0) { s_lastTry = nowTry; AcquireDdzGate(); }
     }
     static double s_lastCfg = 0.0, s_last = 0.0;
     const double now = NowS();
-    if (now - s_lastCfg > 1.0) { s_lastCfg = now; LoadCfg(); }
+    if (now - s_lastCfg > 1.0) { s_lastCfg = now; LoadCfgIfChanged(); }
 
     float dt = (float)(now - s_last);
     s_last = now;
@@ -3645,6 +4272,17 @@ void OnFrame()
     // Inside PPB now: read the same snapshot the API publishes, without the round trip.
     g_snapN = PpbApi::CopyContacts(g_snap, 32);
 
+    {
+        int w = 0;
+        for (int i = 0; i < g_snapN; ++i) {
+            if (PPBAPI::ContactIsChild(g_snap[i])) continue;
+            if (auto* ca = RE::TESForm::LookupByID<RE::Actor>(g_snap[i].actorFormId); ca && PpbApi::IsExcludedActor(ca)) continue;
+            if (w != i) g_snap[w] = g_snap[i];
+            ++w;
+        }
+        g_snapN = w;
+    }
+
     // NO SCENE GATE HERE, BY DESIGN (user, 2026-08-23): "if I want to be able
     // to remove clothes or device during a scene, I should be able to do so
     // with my hands." Scene suppression belongs to VRTouchEvents, whose job is
@@ -3652,6 +4290,7 @@ void OnFrame()
     // they can reach. The Papyrus native VRTE_DDZaZ_Native.SetScenePaused
     // still exists for a scene manager that wants to silence this mod.
 
+    if (g_meshClass >= 1 || !g_meshInFlight.empty()) TickMeshQueue();
     BuildHeld();
     for (int h = 0; h < 2; ++h) TickHand(h, dt, now);
     for (int h = 0; h < 2; ++h) TickPlugPull(h, dt, now);
@@ -3661,7 +4300,6 @@ void OnFrame()
     TickSafeDrop(now);
     TickHandGrabs(now);
 }
-
 
 // ═══════════════════════════════════════════════════════════════════════════
 void Install()
@@ -3729,6 +4367,7 @@ void Reset()
         g_eject[h]    = PendingEject{};
         g_gripH[h]    = HandGrip{};
         g_handGrab[h] = PendingHandGrab{};
+        g_undressMark[h] = UndressMark{};
         g_verify[h]   = PendingVerify{};
         g_plugPull[h] = PlugPull{};
     }
@@ -3742,6 +4381,15 @@ void Reset()
     g_ripIntent = RipIntent{};
     g_undressCd.clear();
     g_classCache.clear();   // FormIDs are per-session
+    g_wornSiteCache.clear();
+    g_rule1Logged.clear();
+    g_wornMemo = WornMemo{};
+    for (int h = 0; h < 2; ++h) g_handGrabQ[h].clear();
+    g_ripT = RipTimes{};
+    g_meshPathHeld.clear();
+    g_meshPathWorn.clear();
+    g_meshItemSaid.clear();
+    g_wornMeshInfo.clear();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

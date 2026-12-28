@@ -1,72 +1,11 @@
+// VrteDdzGateAPI.h - contract with the device add-on: may this piece go on or come off
 #pragma once
-// ═══════════════════════════════════════════════════════════════════════════════════════
-//  VrteDdzGateAPI.h — the PUBLIC clothing-gate interface of the VRTE DD/ZaZ AddOn.
-//
-//  Copy this single header into your project. Deliberately self-contained: no CommonLib
-//  types, no SKSE types beyond the messaging call you already make, actors and devices are
-//  addressed by FormID. Mirrors PpbTouchAPI.h's conventions on purpose.
-//
-//  ── WHAT YOU GET ─────────────────────────────────────────────────────────────────────
-//  The AddOn owns what a device IS and where it may go. This interface answers one
-//  question synchronously: MAY THIS DEVICE GO ON THIS ACTOR RIGHT NOW? — using the user's
-//  own four-layer model over all 1,553 catalogued devices (DD + ZaZ + Diary of Mine),
-//  their per-region masks, the heavy-armor rule, the two device-blocks-device carve-outs
-//  and DD's own zad_Permit* exceptions.
-//
-//      INTERNAL  plugs, piercings   the site must be bare of clothes AND of covering
-//                                   devices (belt/suit honouring zad_PermitVaginal/Anal;
-//                                   a piercing uses bra/suit vs zad_ExposedBreasts)
-//      UNDER     suits, harnesses,  install needs the region bare; clothes may go OVER
-//                belts, gags,       afterwards
-//                blindfolds, hoods
-//      MID       corsets, boots,    replaces clothing: region must be bare, nothing on top
-//                binders, posture
-//                collars
-//      OUTER     yokes, cuffs,      goes over anything — EXCEPT: only HEAVY armor blocks at
-//                collars, shackles  the arms/feet; a hood/gag/face-slot item blocks a cloth
-//                                   gag; a worn collar blocks another collar
-//
-//  ── ACQUIRING THE INTERFACE ──────────────────────────────────────────────────────────
-//  The same request/reply pattern HIGGS, PLANCK and PPB use. Any time at or after kPostLoad:
-//
-//      VRTEDDZ::GateMessage msg{};
-//      SKSE::GetMessagingInterface()->Dispatch(VRTEDDZ::GateMessage::kGetGateInterface,
-//                                              &msg, sizeof(msg), "VRTE_DDZaZ");
-//      if (msg.GetApiFunction)
-//          g_gate = static_cast<VRTEDDZ::IVrteGateInterface1*>(msg.GetApiFunction(1));
-//
-//  A null GetApiFunction means the AddOn is not installed (or too old) — in that case KEEP
-//  YOUR OWN FALLBACK: never hard-depend on us. A null return from GetApiFunction(N) means
-//  we do not speak revision N; ask for a lower one.
-//
-//  ── VERSIONING CONTRACT ──────────────────────────────────────────────────────────────
-//  * The vtable is APPEND-ONLY. Methods are never reordered, removed or re-signatured.
-//  * There is deliberately NO virtual destructor: slot 0 is GetBuildNumber, forever.
-//  * Returned strings are owned by us and stable until the NEXT call on the same thread.
-//    Copy before you call again.
-//
-//  ── THREADING ────────────────────────────────────────────────────────────────────────
-//  * MAIN THREAD ONLY, and cheap: a keyword walk plus one worn-armor pass. No Papyrus, no
-//    VM round-trip, no allocation on the hot path. Safe to call inside a gesture tick.
-//
-//  ⛔ ── THE ONE TRAP THAT MATTERS: PASS THE RENDERED HALF ──────────────────────────────
-//  A DD device is a PAIR. What the player holds is the INVENTORY half, and MEASURED across
-//  the whole catalogue: 0 of 1,221 inventory halves carry ANY biped slot or ANY class
-//  keyword. Ask about that half and the honest answer is "no opinion", which FAILS OPEN.
-//  ★ You already resolve this — your own log prints it:
-//        [EQUIP] device 0x2A04DBEF 'Black Leather Restrictive Collar'
-//                -> sites neck (DD) cls='Collar' rendered=0x2902AFA5
-//    Pass that `rendered` FormID as `deviceFid` whenever it is non-zero; pass the held base
-//    only when there is no pair (ZaZ and DoM records are single, so the held base IS the
-//    real record). If you pass an inventory half we log it and answer "allowed", so the
-//    failure mode is your current behaviour, never a false refusal.
-// ═══════════════════════════════════════════════════════════════════════════════════════
 
 #include <cstdint>
 
 namespace VRTEDDZ
 {
-    // The four layers, as the user defined them. Returned by GetLayer().
+
     enum Layer : int
     {
         kLayerNone     = -1,   // not a device we know, or unclassifiable -> we never refuse

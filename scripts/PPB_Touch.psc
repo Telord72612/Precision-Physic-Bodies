@@ -20,8 +20,14 @@ EVENTS (push, no polling needed) - register a ModEvent handler:
   "PPB_TouchEnd"    numArg = the contact's total DURATION in seconds
   sender = the touched NPC. strArg = "WAND|SOURCE|BODYPART|SKELETON" (split on "|").
 
-COVERAGE: PPB drives female NPCs of mapped races (human catch-all, Argonian, Khajiit,
-Draenei + PPB_Skeletons_Added_Race.ini). Males, children and creatures never appear here.}
+COVERAGE: PPB drives NPCs of mapped races, both sexes (human catch-all, Argonian, Khajiit,
+Draenei + PPB_Skeletons_Added_Race.ini). Creatures and mannequins never appear here.
+CHILDREN (PPB build 20108+): a child on a PPB skeleton appears ONLY for Head, Face, Neck,
+Shoulder, Upper Back, Lower Back, Upper Arm, Forearm, Wrist, Hand, Knee, Calf, Ankle and
+Foot, touched by a hand, weapon or held object. GetContactIsChild(i) is True for every such
+contact: apply NON-ADULT handling only. PPB build 20110+: such a contact says ONE plain word
+(GetContactChildWord = GetContactBodyPart without the side): Head, Face, Neck, Shoulder, Back,
+Arm, Hand, Knee, Lower Leg, Foot. Its region, sub-region and depth read "" / "" / 0.}
 
 ; number of live contacts in the current snapshot
 Int Function GetContactCount() Global Native
@@ -104,3 +110,75 @@ String Function GetContactWeaponEdge(Int i) Global Native
 ; False = PPB measured proximity, which deliberately includes hover/near-misses.
 ; Only check this if you specifically want to ignore hover.
 Bool Function GetContactIsEngine(Int i) Global Native
+
+; -- the rebuilt skeletons' fields (added 2026-11-13, PPB build 20108) -------------------
+; The AREA of the touched capsule in plain words: "Head", "Face", "Mouth", "Neck", "Throat",
+; "Shoulder", "Front Chest", "Breast", "Upper Back", "Belly", "Lower Back", "Waist", "Hip",
+; "Butt", "Groin", "Vagina", "Anus", "Penis", "Scrotum", "Upper Arm", "Forearm", "Wrist",
+; "Hand", "Thigh", "Knee", "Calf", "Ankle", "Foot", "Tail".
+; "" when PPB does not know it (today's skeletons, hair) or the index is stale - fall back
+; to GetContactSubRegion there.
+String Function GetContactArea(Int i) Global Native
+
+; Her side of the touched capsule: "R" (her right), "L" (her left), "C" (centreline, tail /
+; hair / genital chords). "" if the index is stale. Use this instead of parsing the name:
+; the rebuilt skeletons put the side word FIRST ("Left Upper Thigh").
+String Function GetContactSide(Int i) Global Native
+
+; True = the touched actor is a CHILD. Apply NON-ADULT handling only to such a contact: no
+; arousal, no intimate or sexual narration, no adult reactions. (PPB publishes a child's
+; contacts only for Head, Face, Neck, Shoulder, Upper Back, Lower Back, Upper Arm, Forearm,
+; Wrist, Hand, Knee, Calf, Ankle and Foot.)
+Bool Function GetContactIsChild(Int i) Global Native
+
+; -- the body parts as a whole (added 2026-12-23, PPB build 20110) -------------------------
+; On an older PPB.dll these functions do not exist: ask GetBuildNumber() first, 0 there.
+Int Function GetBuildNumber() Global Native
+
+; The whole part under the hand: "Mouth's Lips", "In Mouth", "Nose", "Cheek", "Chin", "Jaw",
+; "Brow", "Eye", "Ear", "Muzzle", "Snout", "Horn", "Head Crest", "Antler", "Breast", "Areola",
+; "Nipple", "Butt", "Butt Cleft", "Pubic Mound", "Clitoris", "Labia", "In Vagina", "Perineum",
+; "Anal Rim", "In Anus", "Shaft", "Scrotum", "Tail". "" = nothing finer than GetContactArea.
+String Function GetContactPart(Int i) Global Native
+
+; Which portion of it: "Upper", "Lower", "Middle", "Inner", "Outer", "Front", "Back", "Base",
+; "Tip", "Corner", "Underside", "Entrance", "Halfway", "Deep". "" = the whole part.
+String Function GetContactWhere(Int i) Global Native
+
+; THE DEPTH SENSORS: how many of them the toucher really stands in or has passed.
+; Mouth 0-2, anus 0-2, vagina 0-3. 0 = not in. Never set through clothes.
+Int Function GetContactStage(Int i) Global Native
+
+; How far in, in percent of HER own canal (vagina / anus; fingers and the shaft). It can pass
+; 100. 0 = not measured.
+Int Function GetContactDepthPercent(Int i) Global Native
+
+; The TOUCHED man's shaft: "soft" / "rising" / "hard". "" = no Havok shaft on this actor.
+String Function GetContactShaftState(Int i) Global Native
+
+; Which part of the PLAYER touched: "Shaft Tip", "Shaft Middle", "Shaft Base", "Scrotum",
+; "Mouth", "Face", "Head", "Index Finger", "Other Fingers", "Palm". "" = not said.
+String Function GetContactSourcePart(Int i) Global Native
+
+; A CHILD's contact: the one word that may be said. "" on every adult.
+String Function GetContactChildWord(Int i) Global Native
+
+; PPB's own child rule for any actor (wider than Actor.IsChild()). None = False.
+; Never write !IsChild(x) for "adult": use IsAdult.
+Bool Function IsChild(Actor akWho) Global Native
+
+; True = nothing PPB can read says child or mannequin, and everything it needs does read.
+; Anything unreadable, and None = False. Ask it before anything adult is told to, or about,
+; an actor - every onlooker, partner and listener too.
+Bool Function IsAdult(Actor akWho) Global Native
+
+; His Havok shaft now: 0 none, 1 soft, 2 rising, 3 hard. The player too.
+Int Function GetShaftState(Actor akWho) Global Native
+
+; Which Havok parts stand on this actor (added up): 1 breasts, 2 butt, 4 lips, 8 vaginal
+; opening, 16 anal opening, 32 shaft, 64 tail, 128 eyes. 0 = none, or not one of the nearest
+; actors PPB's touch looks at.
+Int Function GetLiveParts(Actor akWho) Global Native
+
+; An event names people as 8 hex digits ("0001A2B3"): the Actor, or None ("00000000", nobody).
+Actor Function GetActorFromId(String asHexId) Global Native

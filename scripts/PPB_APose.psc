@@ -17,13 +17,13 @@ Event OnEffectStart(Actor akTarget, Actor akCaster)
     EndIf
     StorageUtil.SetIntValue(akTarget, "PPB_APose", 1)
     ; Kill the MOTIVE to move (AI-warp teleport defense): top-priority vanilla MQ105DoNothing package
-    ; override (runnable, unconditional, InterruptFlags=0) + SetDontMove as the second lock.
+    ; override (runnable, unconditional, InterruptFlags=0).
+    ; (B54, 2026-11-15, SD1 item 3: no SetDontMove pin any more - PPB's own guard refused it and VRCD saw a false restraint.)
     Package doNothing = Game.GetFormFromFile(0x0006AF41, "Skyrim.esm") as Package
     If doNothing != None
         ActorUtil.AddPackageOverride(akTarget, doNothing, 100, 1)
         akTarget.EvaluatePackage()
     EndIf
-    akTarget.SetDontMove(True)
     PPB_Native.SetStatuePose(akTarget, True)
     Debug.Notification("PPB Statue ON (recast to release)")
     While StorageUtil.GetIntValue(akTarget, "PPB_APose", 0) == 1
@@ -34,7 +34,6 @@ Event OnEffectStart(Actor akTarget, Actor akCaster)
     If doNothing2 != None
         ActorUtil.RemovePackageOverride(akTarget, doNothing2)
     EndIf
-    akTarget.SetDontMove(False)
     akTarget.EvaluatePackage()
     Debug.Notification("PPB Statue OFF")
 EndEvent

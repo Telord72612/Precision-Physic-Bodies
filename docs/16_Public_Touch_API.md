@@ -1,388 +1,391 @@
-# 16 — The Public Touch API (as built and verified, 2026-07-30)
+# PPB touch API: reference for AI agents and exact work
 
-**Module of the Precision Physic Bodies technical reference.**
-Scope: PPB's contact-reporting API for other mods — what it emits, how it decides, every
-design rule and why, and the measured evidence behind each. VRTouchEvents is the first
-consumer; its handbook (`Report/VRTouchEvents Module/13`) carries an AS-BUILT note because the
-shipped names differ from its draft.
+Scope: everything another mod can read from Precision Physic Bodies (PPB) **3.0.0, API build 20112**. Written so that an
+AI agent (or a person who needs every number) can build a consumer without reading PPB's source.
+People who just want to start: [INTEGRATION.md](../INTEGRATION.md).
 
-> **Status: VERIFIED IN VR** across five same-day sessions (2026-07-30). Every source kind, tails, weapons,
-> multi-actor, sliding, penetration depth. The digest layer, dwell filter, sensor priority and
-> held-hand suppression are **built and deployed but not yet exercised in VR** — they landed
-> after the last test session. Verification matrix in §9.
+Order of truth: [`src/PpbTouchAPI.h`](../src/PpbTouchAPI.h) (the contract) > this file > INTEGRATION.md. Working examples:
+[`examples/`](../examples). A complete consumer: [VRTouchEvents](https://github.com/Telord72612/VRTouchEvents).
 
----
+## 0. Rules for a consumer
 
-## 1. What it delivers
+1. **Read six answers, nothing else:** WHO, WHERE 1, WHERE 2, WITH WHAT, DURATION, SPECIAL (section 1). Every other field and
+   method still works and never moves, but is kept for old readers. Do not build new code on it.
+2. **Gate on the build with `>=`, never `==`.** A method that is newer than the installed PPB does not exist in its vtable:
+   calling it is a crash. Constants: `kBuildChoke` 20109, `kBuildParts` 20110, `kBuildFluid` 20111, `kBuildStrokes` 20112.
+3. **Copy the header byte for byte.** Do not retype the struct or the vtable. Do not add a virtual destructor.
+4. **PPB absent is normal.** `GetApiFunction` stays null. Ship a path without PPB.
+5. **Never parse meaning out of names.** Side: `ContactSide`. Area: `ContactArea`. Child: `ContactIsChild`. Names are for people to read.
+6. **Always ask both words of WHERE 1.** `subRegion` alone calls chest and upper back the same.
+7. **`wand` is not a bool.** 0 right, 1 left, **2 no hand** (the fluid). Test `wand > 1` before you use it as an index. The shaft (7) and the head (8) are no
+   hands either, but read 0, and `R` in the event text: ask `sourceKind` first.
+8. **Size per-source arrays by `kSourceCount`** and give every `switch` a default: new values are appended.
+9. **Event texts: split on `|` by position and keep empty fields.** Papyrus `StringUtil.Split` drops empty fields and shifts the rest.
+   Tolerate extra fields at the end.
+10. **Adults only.** Before anything adult is told to, or about, an actor, ask `IsAdultActor` (Papyrus `PPB_Touch.IsAdult`) for that
+    actor and for every onlooker, partner and listener. PPB has asked for the touched NPC and for the player only. "Unreadable" = not adult.
+    A contact with `ContactIsChild` true allows non-adult handling only, whatever else it says.
+11. **PPB never decides what a touch means.** Filter by `durationS`, by scene, by clothing on your side. Short accidental touches do arrive.
+12. **Do not detect PPB's gestures yourself** from contacts. Listen to the events: two detectors for one gesture drift apart.
 
-Five variables per contact, the user's original spec:
+## 1. The six answers
 
-| variable | how it arrives |
-|---|---|
-| **WHO** — the touched NPC | event `sender` = the Actor; `actorFormId` natively; `PPB_Touch.GetContactActor(i)` |
-| **WHERE** — the body part | named from the 107-capsule map; digest reads `Region(longest part)` |
-| **BY WHO** — the toucher | the player in revision 1 (`toucherFormId = 0x14`); NPC touchers are rev 2 |
-| **WITH WHAT** | `FINGER / PALM / FIST / HAND / GRAB / WEAPON:<name> / OBJECT:<name>` |
-| **DURATION** | seconds since the contact began; `PPB_TouchEnd`'s `numArg` **is** the final duration |
-
-Three channels, three audiences:
-
-1. **Papyrus mod events** — the drop-in path. `strArg = "WAND|SOURCE|BODYPART|SKELETON"`.
-2. **Papyrus polling natives** — script class `PPB_Touch`, 9 `GetContact*` functions, snapshot-backed.
-3. **Native SKSE interface** — `PPBAPI::IPpbTouchInterface1`, acquired with the HIGGS
-   request/reply pattern: dispatch `PpbMessage::kGetTouchInterface` (`'PPBT'`) to sender `"PPB"`.
-
-The consumer contract is **`src/PpbTouchAPI.h`** — self-contained (FormIDs only, no CommonLib
-types), so any SKSE library can copy it in.
-
----
-
-## 2. TWO STREAMS — the key architectural decision
-
-A real touch wanders. A finger on a face crosses five capsules in six seconds without resting
-half a second on any one. Per-capsule reporting either floods the consumer or — with a naive
-per-capsule dwell filter — says **nothing at all**. Both failure modes were real: the flood was
-observed, and the silence was a defect I shipped for about an hour before the user caught it.
-
-So there are two streams and the author picks:
-
-| | DIGEST (default) | RAW (`apiRawEvents`, ships off) |
-|---|---|---|
-| events | `PPB_TouchStart` / `PPB_Touch` / `PPB_TouchEnd` | `PPB_TouchRawStart` / `PPB_TouchRaw` / `PPB_TouchRawEnd` |
-| identity | `(actor, wand, REGION)` | `(actor, wand, source class)` |
-| BODYPART | `Face(cheek L)` | bare capsule name |
-| dwell gate | per REGION (accumulated) | per capsule |
-| native | `GetContacts()` (slot 03) | `GetRawContacts()` (slot 08) |
-| Papyrus natives | yes | via raw events |
-| callbacks | yes | no — poll `GetRawContacts()` |
-
-**Digest identity deliberately excludes the source class**, per the user: *"switching from index
-to fist should not restart the contact."* Time is accumulated per part **and** per source; the
-report names whichever of each was held longest. So the canonical case reads:
-
-```
-R|FINGER|Face(cheek L)|human   dur=6.11s
-```
-
-one event for the whole visit, naming the capsule dwelt on longest and the pose held longest.
-
-**Digest `distU` is the DEEPEST penetration reached during the visit**, not the current frame —
-for a summary event "how far did it get" is the useful number. Raw carries live distance.
-
----
-
-## 3. Regions
-
-13 regions (`PPBAPI::Region`): Face, Neck, Chest, Belly, Waist, Pelvis, **Intimate**, Arm, Hand,
-Leg, Foot, Tail, Hair. Mapped by `RegionOfPart(slot, child)`; exposed to consumers as
-`RegionOf()` / `RegionName()`.
-
-**Intimate is split out of Pelvis on purpose.** "Touched her hip" and "inserted" must not look
-alike to a consumer, so COM children 21–31 form their own region with their own dwell class.
-
----
-
-## 4. Detection — what it is and is NOT
-
-**Pure geometry on bodies PPB owns.** Point-to-capsule-surface (or segment-to-capsule for a
-blade), every tick, at `apiHz`. There are **no Havok contact listeners**, so consuming this costs
-no physics time — and, critically, **capsule motion is not the signal**. A user reasonably asked
-"if the collision capsule moves, that records a contact, right?" — no. Havok collision and this
-API are separate systems observing the same moment. The blade *pushed* her (Havok) while the API
-saw nothing, because the API was measuring from the wrong point (see §6).
-
-**Self-touch is structurally impossible.** An NPC's own hair/tail capsules can never trigger her
-own body, because garment rigs are never *probe sources* — only the player's hands, weapon and
-held object are. Not a tuned threshold; a property of the design.
-
-**Probes** (per tick, per hand): the 4 HandBox boxes (tips for the index pair, centres for slab
-and palm plate), the wielded weapon as a **segment**, the HIGGS-held object (worldBound centre +
-radius). A grabbed *Actor* never becomes an OBJECT — it becomes GRAB.
-
-**Targets**: 12 body slots × sides × live children, plus tail chords (pseudo-slot 100). Hair
-(101) is declared but **gated off** — see §8.
-
-**Two-level culling**: actor gate (any probe within 160u of the actor centre; segment probes test
-both endpoints and the midpoint), then slot gate (child 0 within 60u stands proxy for the slot),
-then children.
-
----
-
-## 5. Source classification — VRIK first, geometry second
-
-```
-GRAB    HIGGS is holding THIS actor with THIS hand
-VRIK    getFingerPos(hand, finger): 0 = closed .. 1 = open
-          index open  + middle closed → FINGER
-          index closed+ middle closed → FIST
-          index open  + middle open   → PALM
-          (0.45/0.55 dead band: mid-transition falls through to geometry, no flicker)
-geometry which box led the contact: index (0/1) → FINGER, plate (3) → PALM, slab (2) → FIST
-```
-
-The VRIK layer exists because **geometry alone could not do it**, and the road there is
-instructive (§9 fix ladder). `VrikInterface.h` vendors the interface with the vtable copied
-verbatim from prog's published header and **truncated after slot 13** — PPB calls only
-`getBuildNumber` (0) and `getFingerPos` (11); never call past the truncation without
-re-vendoring.
-
-**HIGGS's own `GetFingerValues` is a dead end** — source-checked: it returns
-`grabbedFingerValues`, the grab-wrap pose, meaningful only while holding something.
-
-**Held-hand suppression** (`apiSuppressHeldHand`, on): a hand holding a weapon or object stops
-reporting bare-hand contacts — your palm is on the grip, so those were phantom `FIST` events
-beside every knife touch. **The other hand is unaffected.** GRAB is unaffected too, since
-grabbing an actor never sets the object probe.
-
----
-
-## 6. The weapon — three readers, each forced by evidence
-
-Worth reading as a method, not just a result.
-
-1. **Body position** → missed. HIGGS's weapon rigid body sits at the **hilt, in your fist**;
-   touching a neck with the blade leaves the hilt ~40–70u away.
-2. **Walk the collision shape** → missed. A one-shot census logged what the shape actually is:
-   a `kList` whose three children are **`kConvexTransform` (12)** wrappers — a type CommonLibVR
-   has no header for. Guessing that layout is how plugins CTD, so that road was refused.
-3. **The equipped FORM's bound box** → shipped. `TESBoundObject::boundData` is a stable public
-   structure in the same model space the collision body transforms; its long axis is the blade
-   segment, its second extent the radius. **No Havok layout guessing at all.**
-
-A second weapon carried a plain `kBox` and used the direct shape path, so both branches are live.
-Contacts now register anywhere along the edge, with real depth (`d=-10.06u` measured).
-
-**2026-07-31 — the broad-bound caveat became a live false positive and is now fixed twice over.**
-The user held the NPC's leg with the axe hand while the OTHER hand touched her; the axe (bound
-radius 23u = the blade PLANE's breadth, making the probe a 46u-diameter barrel) reported
-"cervix -16.9u dur=13.6s" — phantom data that drowned the real finger readings. Fixes:
-1. **`apiWeaponRMaxU 6`** — the blade-segment radius is capped at blade *thickness*; the axis
-   must now genuinely be near a capsule to read contact. Swords/knives carry slim bounds and
-   are unaffected. 0 = uncapped.
-2. **Grab mutes the weapon vs the grabbed actor** — a hand HIGGS-grabbing an actor is holding
-   her, not wielding at her; its weapon probe is skipped for HER (stays live vs everyone else).
-   `HandProbes::grabActorId`, masked per-actor in `ScanActor`.
-
-**2026-08-09 — the ghost weapon: a SHEATHED weapon is not gone, and 1.4.2 kills it three ways.**
-User report: equip a weapon, drop combat stance (no VRIK holster involved), and the empty hand
-still shoved SMP hair capsules and fired weapon contacts. The cause is upstream and worth knowing
-before touching any weapon code: **HIGGS does not destroy or detach its weapon collision rigid
-body when you sheathe.** It stays alive riding the controller ~8–13u from the palm, and
-`GetWeaponRigidBody()` keeps returning it forever. (Contrast a VRIK holster, which *unequips* —
-there the body genuinely goes null, which is why holstering never showed the bug.) Worse,
-HIGGS's own `DisableWeaponCollision()` is a **convention** — it sets bit 14 in the filter word,
-honoured only where HIGGS's own filter logic checks it, and nothing checks it for pairs against
-PPB's custom layer 56. So "collision disabled" was TRUE and the capsules still got shoved.
-
-The three shipped layers, in the order they were forced by evidence:
-
-1. **`apiWeaponDrawnOnly` (ships 1)** — the weapon probe (both ENG and GEO) runs only while
-   `PlayerCharacter::AsActorState()->IsWeaponDrawn()`. Kills the phantom events; does nothing to
-   physics. Not a contract change to consumers: every event it removes was FALSE (a body the
-   player was not wielding, at a position no weapon occupied), and drawn-weapon reporting is
-   untouched. Stated positively in `INTEGRATION.md` §5 so a modder knows weapon reactions require
-   a drawn weapon.
-2. **`weaponSheathedColOff` (ships 1)** — PPB calls HIGGS's own
-   `DisableWeaponCollision(isLeft)` on the sheathe edge and `EnableWeaponCollision` on the draw
-   edge (interface slots 13/14/15). Fixes every pair HIGGS's filter logic actually consults.
-3. **Pair rejection at the filter callback** — while sheathed, any Havok pair of *(published
-   weapon body filter word)* × *(a PPB layer-56 + bit15 body)* returns Ignore from
-   `NpcFinger::FilterDecision`, fed by `NoteWeaponBodies(rHkp, lHkp, sheathed)` every tick.
-   Pure-integer, relaxed atomics only (the movaps rule). This is the layer that actually stopped
-   the capsule shove — there is nothing below Havok's dispatch for a ghost to survive in.
-
-Diagnostic that settled it in one in-game minute after three sessions of theory: **`WPNSTATE`**
-(under `apiLog 1`, ~2 Hz) — drawn flag, `IsWeaponCollisionDisabled(L/R)`, and hilt-to-palm
-distance. It proved the drawn flag honest, the body permanently present, and the disable really
-firing while the symptom continued — which is what pointed at the filter layer. Verified in VR
-2026-08-09: sheathed = capsules still and log silent; drawn = blade collision and both contact
-sources back instantly.
-
----
-
-## 7. Emission filtering — the dwell system
-
-The user's framing: *"if the player touch 20 capsule in one interaction, only the one he linger a
-certain amount of time get sent thru the API. It's not so much that we don't track them, it's
-more about having them sent."*
-
-Tracking is always full-rate. **Emission** is gated:
-
-| class | knob | shipped | history |
+| row | C++ | Papyrus question | Papyrus event text |
 |---|---|---|---|
-| Intimate | `apiDwellSensorS` | **0.25s** | was 0.5 |
-| default | `apiDwellS` | **0.25s** | was 1.0 |
-| Tail/Hair | `apiDwellTailS` | **0.25s** | was 1.0 |
-| Face | `apiDwellHeadS` | **0.25s** | was 1.5 |
-| Pelvis | `apiDwellComS` | **0.25s** | was 2.0 |
+| WHO | `actorFormId`; `ContactIsChild(c)` | `GetContactActor`, `GetContactIsChild` | sender |
+| WHERE 1 | `subRegion` + `ContactArea(c)`; words: slots 12 and 19 | `GetContactSubRegion`, `GetContactArea` | - |
+| WHERE 2 | `bodyPart` | `GetContactBodyPart` | field 2 |
+| WITH WHAT | `sourceKind`, `wand`, `sourceName`, `ContactTouchWord(c)` | `GetContactSource`, `GetContactWand` | fields 1 and 0 |
+| DURATION | `durationS` | `GetContactDuration` | number of `PPB_TouchEnd` |
+| SPECIAL | mod events, section 7 | mod events | - |
 
-**2026-07-31 — all five gates dropped to 0.25 s = ONE TICK at `apiHz 4` (user decision, VRTE
-report 16 §2).** The original per-region values were tuned as a spam filter, but the first real
-consumer (VRTE) owns a 17-part x 2-action x 4-armor delay table that is strictly better than five
-constants — and PPB's gates were highest exactly where VRTE's are lowest: its 12 zero-dwell cells
-sat in the 1.0/2.0 s gates, a 3x-20x regression. Doctrine now: **PPB reports as soon as it knows;
-the consumer decides what a meaningful touch is.** Cost accepted: brushes reach consumers (filter
-on `durationS`), and the first reported capsule is the first grazed, not the modal one (raw
-self-corrects next tick). The knobs remain per-class so a user can restore filtering.
+- The toucher is always the player (`toucherFormId` 0x14).
+- `bodyPart` reads `Region(part)` in the callback, in `GetContacts`, in the events and in Papyrus: `Arm(Left Forearm)`. In `GetRawContacts` it is
+  the bare name: `Left Forearm`. A child: the plain word everywhere, with the side where it has one (`Left Shoulder`).
+- The touch's word (gentle / firm) and the fluid (source 9) exist in C++ only. Fingers, palm, fist, hand, a held object, the shaft and the head can have a word;
+  a grab, a weapon and the fluid never. Her eye: the finger only.
 
-A contact that never qualifies emits **nothing** — no Start, no End, and it never appears in the
-Papyrus snapshot. In the digest stream the gate is on **accumulated region time**, which is what
-makes the wandering-face case work. In raw it is per capsule.
+## 2. Connect (C++)
 
-This is a **host-side global filter**, not per-consumer. Per-consumer thresholds would mean each
-mod registering its own; deferred deliberately — one place to tune, and no way for two consumers
-to disagree about what happened.
+```cpp
+PPBAPI::PpbMessage msg{};
+SKSE::GetMessagingInterface()->Dispatch(PPBAPI::PpbMessage::kGetTouchInterface, &msg, sizeof(msg), "PPB");
+PPBAPI::IPpbTouchInterface1* ppb = msg.GetApiFunction ? static_cast<PPBAPI::IPpbTouchInterface1*>(msg.GetApiFunction(1)) : nullptr;
+```
 
-### Interior-sensor priority
+Message type `'PPBT'` = `0x50504254`, receiver `"PPB"`, at or after `kPostLoad`; answered inside the call. Revision 1 is the only one.
+Register the callback **once per process**: at most 8 callbacks, no way to unregister, and it survives save loads.
 
-The general race keeps the **most-penetrated** capsule, so a big thigh capsule at `-11u` always
-beat an `r=0.3` orifice sensor whose depth cannot exceed about `-0.3`. Measured consequence: a
-5-second knife insertion reported `L upper thigh d=-11.43u` and **no sensor was ever named**.
+## 3. The contact, 160 bytes
 
-Fix: interior sensors run a **separate race that overrides** the general winner, and among
-sensors the deepest wins — so WHERE literally answers "how far it reached"
-(`vaginal opening` → `cervix` → `uterus`).
+`struct PpbTouchContact`. `[API]` = one of the six answers. The rest is kept for old readers.
 
-**2026-07-31 — the mouth chain joined the priority set** (VRTE report 16 §4.3 caught it, code
-verified). The palate (r 1.32) and throat wall (r 0.88) sit INSIDE the cranium (r 5.52) and were
-racing it unprotected — the same masking bug one region over; desk math had the throat LOSING to
-the cranium by ~0.13u. `isSensor` now also covers slot 3 children 9/10. Head C11 (under-jaw) is
-deliberately excluded: GEO-tagged, reachable from OUTSIDE under the jaw — promoting it would let
-a chin scritch outrank the face.
-
-### The mouth gate events (2026-07-31)
-
-The nearest-capsule race can never express the mouth gate's logic (AND-of-three capsules,
-per-race beast child sets, finger-only). So the gate — previously log-only — now re-emits its
-stages as edge-triggered mod events, one per transition, no dwell:
-
-| event | numArg | meaning |
+| offset | field | meaning |
 |---|---|---|
-| `PPB_MouthLips` | 1/0 | at the lips (C1+C2+C3 within gate) / left |
-| `PPB_MouthEnter` | 1/0 | entered the mouth / exited |
-| `PPB_MouthThroat` | 1/0 | reached the end of the cavity / pulled back |
+| 0 | `unsigned actorFormId` | **[API WHO]** |
+| 4 | `unsigned toucherFormId` | always 0x14 |
+| 8 | `int slot` | body slot 0-11 (hand, forearm, upper arm, head, spine0, spine1, spine2, neck, thigh, calf, foot, pelvis); 100 tail, 101 hair (never sent by default), 102 male shaft |
+| 12 | `int child` | capsule number in the slot. Differs between skeletons |
+| 16 | `u8 leftTwin` | 1 = left limb |
+| 17 | `u8 wand` | **[API WITH WHAT]** 0 right, 1 left, 2 no hand. Shaft and head read 0 |
+| 18 | `u8 sourceKind` | **[API WITH WHAT]** section 4 |
+| 20 | `float distU` | surface distance in game units, negative = inside; callback and `GetContacts`: the deepest of the visit |
+| 24 | `float durationS` | **[API DURATION]** from the first moment of contact, not from the first event |
+| 28 | `char bodyPart[48]` | **[API WHERE 2]** |
+| 76 | `char skeleton[12]` | `human`, `argonian`, `khajiit`, `draenei`, `werewolf` |
+| 88 | `char sourceName[48]` | **[API WITH WHAT]** weapon or object name; shaft: `tip` / `shaft` / `scrotum`; head: `mouth` / `face` / `head`; fluid: `cum`; a hand: empty |
+| 136 | `u8 region` | coarse bucket |
+| 137 | `u8 subRegion` | **[API WHERE 1]** section 4 |
+| 138 | `u8 depth` | 0 surface, 1 opening, 2 inside, 3 deepest |
+| 139 | `u8 weaponClass` | slot 14 names it |
+| 140 | `u8 weaponEdge` | 1 blade, 2 blunt, 3 pierce |
+| 141 | `u8 engineContact` | 1 = the game's own physics reported it (weapons only) |
+| 142 | `u8 orificeKind` | 0 none, 1 vaginal, 2 anal, 3 oral |
+| 143 | `u8 orificeOpen` | 0-255 = how far that opening stands open |
+| 144 | `u8 _reserved[16]` | the tail, below |
 
-`sender` = the NPC, `strArg` = `"WAND|STAGE"`. Emitted from the gate's own transitions in
-`NpcFingerTest.cpp` via `PpbApi::EmitMouthStage` — the consumer gets the SAME verdict the phoneme
-reaction acts on. This is the authoritative "in her mouth" signal; the capsule-level palate/throat
-contacts are the positional detail.
+The tail: read it with the inline helpers of the header.
 
----
+| byte | helper | since | meaning |
+|---|---|---|---|
+| 144 | `ContactGenLevel` | 20000 | erection level + 1; 0 = none |
+| 145 | `ContactArea` | 20108 | **[API WHERE 1]** section 4 |
+| 146 | `ContactIsChild` | 20108 | **[API WHO]** 1 = child rules apply |
+| 147 | `ContactSide` | 20108 | 0 centre, 1 her right, 2 her left |
+| 148 | `ContactIsChoke` | 20109 | 1 = this hand is choking her |
+| 149, 150 | `ContactPart`, `ContactWhere` | 20110 | the whole part, and which portion of it |
+| 151 | `ContactStage` | 20110 | depth sensors reached: mouth 0-2, anus 0-2, vagina 0-3. 0 = not in |
+| 152 | `ContactDepthPercent` | 20110 | percent of her own canal, can pass 100; 0 = not measured |
+| 153 | `ContactShaftState` | 20110 | the touched man: 0 none, 1 soft, 2 rising, 3 hard |
+| 154 | `ContactSourcePart` | 20110 | which part of the player touched |
+| 155 | `ContactChildWord` | 20110 | children only, section 9 |
+| 156, 158, 159 | - | - | zero, reserved |
+| 157 | `ContactTouchWord` | 20111 | **[API WITH WHAT]** 0 no word, 1 gentle, 2 firm (filled since PPB 3.0.0) |
 
-## 8. Coverage and scope contract
+## 4. The numbers
 
-* **Female NPCs of mapped races only** — human catch-all, Argonian, Khajiit, Draenei, plus
-  `PPB_Skeletons_Added_Race.ini`. Males, children, creatures answer `IsDriven() = false`.
-  Consumers must route those to a fallback (VRTE keeps CBPC for exactly this).
-* `DismemberGuard::IsExcluded` actors are outside every per-actor system → not driven.
-* **Tails are targets; hair is not.** `kSlotHair` is declared in the public header with an
-  explicit "consumers may never see this" warning. Hair drapes the face and would win the
-  nearest-surface race against cheeks, shadowing face touch — the user's call, and correct.
-* M'rissi reports `skeleton=human`: her race is repointed to the human PPB skeleton and her
-  foxtail is an equipped rig, not skeleton anatomy. Not a bug.
-* Hover is a first-class output: `apiTouchU 1.0` means ~1cm near-misses register briefly.
-  Consumers wanting presses only should filter `distU < 0`.
+Values are frozen. New ones are appended.
 
----
+**`sourceKind`** (10 = `kSourceCount`)
 
-## 9. Verification — five VR sessions, and the fix ladder
+| value | name | what |
+|---|---|---|
+| 0 | `kSourceFinger` | the index fingertip |
+| 1 | `kSourcePalm` | the open hand |
+| 2 | `kSourceFist` | the closed hand |
+| 3 | `kSourceHand` | a hand, pose not clear |
+| 4 | `kSourceGrab` | HIGGS holds this NPC with that hand |
+| 5 | `kSourceWeapon` | the drawn weapon |
+| 6 | `kSourceObject` | a thing held in the hand |
+| 7 | `kSourceGenital` | the player's shaft, only while bare |
+| 8 | `kSourceHead` | the player's head |
+| 9 | `kSourceFluid` | the player's climax (section 6) |
 
-### Verified from receipts
+**`subRegion`** with the exact words of `SubRegionName` (slot 12)
 
-| item | evidence |
-|---|---|
-| FINGER | `L\|FINGER\|CLITORIS d=0.70u dur=3.31s vrik=I1.00/M0.00` |
-| PALM | `L\|PALM\|cheekbone R vrik=I1.00/M0.49`; tail strokes at `I1.00/M1.00` |
-| FIST | `L\|FIST\|chin L vrik=I0.00/M0.00` |
-| GRAB | `L\|GRAB\|upper glute R → BUTT CHEEK R dur=2.28s`; her cranium; her hand |
-| WEAPON | `R\|WEAPON:Iron War Axe\|BREAST R → R upper arm d=-10.06u dur=6.36s` |
-| OBJECT | `R\|OBJECT:Knife\|BUTT CHEEK L → R`, an 11s hold; `Apple Dumpling` |
-| tail | `PALM\|tail (tip) → tail (base)` both hands; axe slide `tail (base) → … → nose` 9.71s |
-| mouth | `MOUTHTOUCH LIPS → ENTER → THROAT REACHED d=1.42u` (separate gate stream, both insertions) |
-| multi-actor | Lydia + M'rissi interleaved in one tick stream |
-| slide identity | contact survives sliding; source reclassifies live (FIST→FINGER mid-touch) |
-| duration | 0.25s … 10.99s | 
-| penetration | `+1.0u` hover through `-11.43u` buried |
-| wands | L and R independently |
+| | | | |
+|---|---|---|---|
+| 0 `(none)` | 1 `Head` | 2 `Head (temple / ear)` | 3 `Face surface` |
+| 4 `Mouth opening` | 5 `In mouth` | 6 `In mouth (deep floor)` | 7 `Mouth wall` |
+| 8 `Neck` | 9 `Shoulder cap` | 10 `Rib cage / back` | 11 `Breast` |
+| 12 `Belly / midriff` | 13 `Waist band` | 14 `Shoulder` | 15 `Upper arm` |
+| 16 `Forearm` | 17 `Palm` | 18 `Pelvis / hip` | 19 `Pelvis - orifice ring` |
+| 20 `Glute` | 21 `Intimate - external` | 22 `Intimate - vaginal (opening)` | 23 `Intimate - vaginal (deep)` |
+| 24 `Intimate - vaginal (deepest)` | 25 `Intimate - anal (opening)` | 26 `Intimate - anal (deep)` | 27 `Thigh` |
+| 28 `Calf` | 29 `Foot` | 30 `Tail - base (root third)` | 31 `Tail - mid (middle third)` |
+| 32 `Tail - tip (far third)` | 33 `Hair` | 34 `Intimate - penis` | 35 `Intimate - scrotum` |
 
-### The scripted session (2026-07-31 17:16) — user-scripted ground truth
+**Area** with the exact words of `AreaName` (slot 19). 0 = not known: a skeleton PPB has not rebuilt (Draenei women, werewolves, Erin men) or hair. Use `subRegion` there.
 
-The user narrated their touches, making the log gradeable line by line. All matched: breast
-(PALM), fist-to-face (FIST at vrik I0/M0), L-grab-her-hand WHILE R-finger poked her other hand
-(two parallel wand streams), axe-to-belly (Waist, hover), L-grab-head 6.61s. Fixes verified in
-the same pass: axe depths bounded by the radius cap (deepest -9.23 on a deliberate press),
-no phantom weapon lines, border flapping gone (exit grace), zero errors.
+| | | | |
+|---|---|---|---|
+| 0 `(not known)` | 1 `Head` | 2 `Face` | 3 `Mouth` |
+| 4 `Neck` | 5 `Throat` | 6 `Shoulder` | 7 `Front Chest` |
+| 8 `Breast` | 9 `Upper Back` | 10 `Belly` | 11 `Lower Back` |
+| 12 `Waist` | 13 `Hip` | 14 `Butt` | 15 `Groin` |
+| 16 `Vagina` | 17 `Anus` | 18 `Penis` | 19 `Scrotum` |
+| 20 `Upper Arm` | 21 `Forearm` | 22 `Wrist` | 23 `Hand` |
+| 24 `Thigh` | 25 `Knee` | 26 `Calf` | 27 `Ankle` |
+| 28 `Foot` | 29 `Tail` |  |  |
 
-**★ R-grab-to-neck produced `R|GRAB|Neck(neck / throat)` d=0.13u** — the neck capsule WINS a
-choke grab (alternating with `Chest(trapezius L)`, which the grab hand also covers). This
-answers VRTE's Phase-0 question (their report 16 §8.2 expected the opposite): their
-neck+GRAB choke arming condition is viable.
+**How deep = WHERE 1:**
 
-**★ And it caught a same-day regression: the axe on her NECK reported `Face(throat wall)`**
-(d 0.21 → -0.84). C10 sits close behind the exterior throat surface, so the morning's priority
-promotion let an OUTSIDE press claim the mouth's deepest rung — the exact false positive C11
-was excluded for. Fixed with the throat inside-test: C10 only counts as priority when the probe
-is also within `mouthDeepPalU` of the palate (the mouth gate's own inside/outside asymmetry —
-from outside the throat the palate is far). The gate itself was never fooled (zero MOUTHTOUCH
-lines); only the capsule naming lied.
+| opening | 1st step (at it, not in) | 2nd | 3rd |
+|---|---|---|---|
+| mouth | 4 `Mouth opening`, spots `Upper Lip` / `Lower Lip` / `Mouth's Lips` | 5 `In mouth`, spots `Mouth Entrance` / `In Mouth` | 7 `Mouth wall`, `Back Of Mouth` |
+| vagina | 22, spots `Left Labia` / `Right Labia` / `Vaginal Entrance` | 23, `Middle Vaginal Wall` | 24, `Deep Vaginal Wall` |
+| anus | 25, spots `Anal Rim` / `Anal Entrance` | 26, `Deep Anal Wall` | - |
 
-### The fix ladder — five sessions, five diagnoses
+Two of the upper lip's spots carry sub-region 3 `Face surface`: with area 3 `Mouth` they are lips. Clothes close an opening: nothing is reported in it then. Every spot with its words: [`PPB_Touch_API_Contact_List.xlsx`](../PPB_Touch_API_Contact_List.xlsx).
 
-1. **Everything classified FIST.** The curl heuristic's *guessed* 7u threshold swallowed every
-   gesture. GRAB/OBJECT/slide/duration proven anyway.
-2. **Curl values VARY (3.7–9.1u).** My "the fingers don't articulate" diagnosis was **wrong** —
-   an artifact of one grip held through session 1. Box-led classification proved out via a knob,
-   no rebuild.
-3. **VRIK layer.** The user's own suggestion — read the controller state instead of inferring it.
-   Values are binary-clean.
-4. **Weapon + tail.** The three-reader weapon saga (§6); tail chords added as pseudo-slot 100
-   after the user caught that garments were never targets.
-5. **Insertion + spam.** Sensor priority (the masking bug), the dwell filter, regions/digest,
-   held-hand suppression.
+## 5. Methods (vtable slots, append-only)
 
-**The pattern worth keeping**: every one of these was settled by making the plugin *log what it
-actually saw* — curl values, weapon shape type, list child types — and then building against the
-answer. Three guesses were replaced by three measurements.
+A consumer needs these: **00** `GetBuildNumber`, **07** `AddTouchCallback`, **03** `GetContacts` or **08** `GetRawContacts`, **12** `SubRegionName`,
+**19** `AreaName`, **23** `IsAdultActor`.
 
----
+| slot | method | since |
+|---|---|---|
+| 00 | `unsigned int GetBuildNumber()` | before 20108 |
+| 01 | `bool IsDriven(unsigned int actorFormId)` | before 20108 |
+| 02 | `int GetSkeleton(unsigned int actorFormId, char* out, int cap)` | before 20108 |
+| 03 | `int GetContacts(PpbTouchContact* out, int max)` | before 20108 |
+| 04 | `bool ReadCapsule(unsigned int actorFormId, int slot, bool leftTwin, int child, float aOutU[3], float bOutU[3], float* rOutU)` | before 20108 |
+| 05 | `const char* CapsuleName(int slot, int child)` | before 20108 |
+| 06 | `int ChildCount(unsigned int actorFormId, int slot)` | before 20108 |
+| 07 | `bool AddTouchCallback(PpbTouchCallback cb)` | before 20108 |
+| 08 | `int GetRawContacts(PpbTouchContact* out, int max)` | before 20108 |
+| 09 | `int RegionOf(int slot, int child)` | before 20108 |
+| 10 | `const char* RegionName(int region)` | before 20108 |
+| 11 | `int SubRegionOf(int slot, int child)` | before 20108 |
+| 12 | `const char* SubRegionName(int subRegion)` | before 20108 |
+| 13 | `int SubRegionDepth(int subRegion)` | before 20108 |
+| 14 | `const char* WeaponClassName(int weaponClass)` | before 20108 |
+| 15 | `int WeaponEdgeOf(int weaponClass)` | before 20108 |
+| 16 | `const char* CapsuleNameOf(unsigned int actorFormId, int slot, bool leftTwin, int child)` | 20108 |
+| 17 | `int SubRegionOfActor(unsigned int actorFormId, int slot, bool leftTwin, int child)` | 20108 |
+| 18 | `int AreaOf(unsigned int actorFormId, int slot, bool leftTwin, int child)` | 20108 |
+| 19 | `const char* AreaName(int area)` | 20108 |
+| 20 | `const char* CapsuleRole(unsigned int actorFormId, int slot, bool leftTwin, int child)` | 20108 |
+| 21 | `int ChildOfRole(unsigned int actorFormId, int slot, const char* roleName, bool* leftTwinOut)` | 20108 |
+| 22 | `bool IsChildActor(unsigned int actorFormId)` | 20110 |
+| 23 | `bool IsAdultActor(unsigned int actorFormId)` | 20110 |
+| 24 | `unsigned int LiveParts(unsigned int actorFormId)` | 20110 |
+| 25 | `bool GetShaft(unsigned int actorFormId, PpbShaftInfo* out)` | 20110 |
+| 26 | `bool GetOpening(unsigned int actorFormId, int kind, PpbOpeningInfo* out)` | 20110 |
+| 27 | `int PartOf(unsigned int actorFormId, int slot, bool leftTwin, int child, int* whereOut)` | 20110 |
+| 28 | `const char* CapsuleFullName(unsigned int actorFormId, int slot, bool leftTwin, int child)` | 20110 |
+| 29 | `const char* PartName(int part)` | 20110 |
+| 30 | `const char* WhereName(int where)` | 20110 |
+| 31 | `const char* SourcePartName(int sourcePart)` | 20110 |
+| 32 | `const char* ShaftStateName(int state)` | 20110 |
+| 33 | `const char* ChildPartName(int childPart)` | 20110 |
 
-## 10. Files and knobs
+- **Main thread only.** All answers are cheap snapshot reads.
+- The callback runs on the main thread. The contact pointer dies with the call. Do not block.
+- Name functions return static strings: never free them.
+- `CapsuleName`, `RegionOf`, `SubRegionOf` (05, 09, 11) answer for a human woman, because they don't know the actor. Prefer the contact, or slots 16-19.
+- `PpbShaftInfo` / `PpbOpeningInfo` (25, 26): set `size = sizeof(...)` before the call.
 
-| file | role |
-|---|---|
-| `src/PpbTouchAPI.h` | **the consumer contract** — copy into your project |
-| `src/PpbApi.cpp` | the engine (~1035 lines): probes, scan, raw + digest layers, natives, interface |
-| `src/PpbApi.h` | internal hooks: `NoteDriven`, `OnFrame`, `OnPluginMessage`, `RegisterNatives`, `ClearOnLoad` |
-| `src/VrikInterface.h` | vendored VRIK interface (truncated at slot 13) |
-| `scripts/PPB_Touch.psc` | Papyrus declarations (compile with Caprica + `tools/Caprica/TESV_Papyrus_Flags.flg`) |
+## 6. The touch stream
 
-Wiring: roster from `NpcFinger::OnPreDrive` (same-frame pointers only), tick on the HIGGS
-PostVrikPostHiggs callback, natives registered from `Natives.cpp`, interface answered from
-`main.cpp`'s messaging listener, teardown at `kPreLoadGame`.
+| | grouped (use this) | raw |
+|---|---|---|
+| C++ | `AddTouchCallback`, `GetContacts` | `GetRawContacts` |
+| events | `PPB_TouchStart`, `PPB_Touch`, `PPB_TouchEnd` | `PPB_TouchRawStart`, `PPB_TouchRaw`, `PPB_TouchRawEnd` (off by default) |
+| one contact per | NPC + hand + sub-region. All of one vagina or one anus is one visit; shaft and head are visits of their own | NPC + hand + kind of source |
+| spot named | the one touched longest | the one touched now |
 
-Knobs (all live, `PK_NOSNAP`): `apiTouch 1 · apiHz 4 · apiTouchU 1.0 · apiExitPadU 0.75 ·
-apiMaxActors 3 · apiRangeU 300 · apiFistTipPalmU 2 · apiEvents 1 · apiRawEvents 0 ·
-apiSuppressHeldHand 1 · apiHairTarget 0 · apiDwell{S, HeadS, ComS, SensorS, TailS} all 0.25 ·
-apiWeaponRMaxU 6 · apiWeaponDrawnOnly 1 · weaponSheathedColOff 1 · apiLog 0`.
-(The `apiDwell*` values above are the SHIPPED ones — the 1.0/1.5/2.0/0.5 set in §7's history
-column was superseded 2026-07-31.)
+- PPB looks 4 times a second (player setting, 2 to 30). Do not assume a rate.
+- As shipped a touch is told at the first look that sees it, with `durationS` 0.00. The player can make PPB wait (0 to 1 s; up to 0.25 changes nothing at 4 looks a
+  second). `durationS` always counts from the first moment.
+- A vaginal or anal visit names the ring held longest, not the deepest one. How deep the visit went: `ContactStage`.
+- "Touch" starts at 1.0 unit of distance (about 1.4 cm) and ends beyond 1.75; breasts without live physics reach a little farther. For real pressure ask `distU < 0`.
+- A grouped touch ends when 2 looks in a row did not see it, so the seconds on End are up to 0.5 too long. No End is sent across a save load: clear your state there.
+- Changing the pose of the hand (finger to fist) does not restart a grouped touch. Sliding from the cheek into the mouth does.
+- At most 3 NPCs are watched at once (player setting, 1 to 8), nearest first, within 300 units.
+- Size your buffer for 32 contacts (`GetContacts`: at most 16 touches, the rest is fluid). With both hands, the head and a held object several live side by side.
+- The spot of a running touch can change: read it on every event.
+- Event text: `"<L|R>|<source>|<Region(part)>|<skeleton>"`. Source: `FINGER`, `PALM`, `FIST`, `HAND`, `GRAB`, `WEAPON:<name>`, `OBJECT:<name>`,
+  `GENITAL:<part>`, `HEAD:<part>`. The number: distance on Start and Touch, **seconds on End**.
+- **The fluid is never in an event and never in a Papyrus function.** There, use `PPB_CumHit` and `PPB_CumDone`.
+- A sheathed weapon touches nothing. A hand that holds a weapon or a thing reports only that, not its fingers or palm.
 
-### Versioning contract (do not violate)
+**Fluid (source 9, `wand` 2, build 20111):** every spurt that lands on or in a woman is a contact of its own with its own Start and End, 1.5 s apart. Four spurts
+inside = four contacts that read alike. Count the Starts and never merge them.
 
-The vtable is **append-only** — 11 slots today, never reordered, never re-signatured. There is
-**no virtual destructor**: slot 0 is `GetBuildNumber`, forever. `PpbTouchContact` is a frozen
-160-byte POD with a reserved tail. This is not stylistic: the HDT-SMP v1/v2 split (doc 07) showed
-exactly what a destructor-at-slot-0 mismatch does — the engine calls your destructor once per
-event. Regions, raw contacts and the tail pseudo-slot were all added *by appending*, which is why
-the interface is still revision 1.
+## 7. Special events
 
----
+SKSE mod events, main thread. Sender = the actor it happened to, except where it says "the player". PPB writes a `|` in a name as `/`, except in
+`PPB_GestureDeviceEquipped` and `PPB_GesturePlug` "in" (no known item has one).
+Fields are appended, never renumbered. No event is sent for a child, except `PPB_PushReaction` and `PPB_PushPress`.
 
-## 11. Rev 2 — what is deliberately not built
+### The API's own
 
-* **NPC touchers.** The whole design is player-as-toucher. NPC-vs-NPC means probing other actors'
-  hand nodes; same maths, but cost scales with the crowd and it needs the rig-budget treatment.
-  AIHands is the natural first source (it already computes NPC finger positions).
-* **Hair as a target** — one knob away, awaiting the user's decision.
-* **Per-consumer dwell thresholds** — see §7.
-* **A blade-radius cap** for broad weapons — see §6.
+| event | text | number |
+|---|---|---|
+| `PPB_PushReaction` | `<push\|shove\|dropped\|sweeped>\|<name>\|<hand>\|<slot>\|<child>\|<leftTwin>\|<afterShove>` | 0 |
+| `PPB_MouthLips` | `R\|LIPS\|HEAD` = a kiss. Without `HEAD` = a finger at the lips | 1 begins, 0 ends |
+| `PPB_ChokeStart` | `<R\|L>\|choke` | hand |
+| `PPB_ChokeEnd` | `<R\|L>\|choke\|<letgo\|lost\|gone\|off>` | seconds |
+| `PPB_EyeTouch` | `<start\|end>\|<R\|L>\|<finger\|drop>\|<hand>` (R / L = her eye) | end: seconds |
+| `PPB_GestureGearEquipped` | `<name>\|<slotMask>\|<force 0-2>\|<ordinary>\|<locked>` | 0 |
+| `PPB_GestureDeviceEquipped` | `<name>\|<class>\|<locked>\|<quest>\|<siteMask>\|<slotMask>\|<force 0-2>` | 0 |
+| `PPB_GestureEquipRefused` | `<name>\|<slotMask>\|<slot\|clothing\|place\|refused>\|<blocker>\|<isDD>\|<class>\|<zone>` | hand |
+| `PPB_GestureUndressEnd` | `<name>\|<slotMask>\|<done>\|<isDD>\|<capsule>\|<class>\|<reason>\|<sentence>` | 0 |
+| `PPB_GesturePlug` | `<in\|out>\|<name>\|<class>\|<siteMask>\|<leftHand>` | 0 |
+| `PPB_ShaftState` | `<state>\|<was>\|<level>\|<why>\|<FormID>`; none, soft, rising, hard. Sender None when he is gone: use the FormID | new state 0-3 |
+| `PPB_CumFire` (the player) | `spurts\|<hand>\|<none\|mouth\|vagina\|anus>\|<her FormID>\|<fire>` | spurts planned |
+| `PPB_CumHit` | `<where>\|<R\|L\|C>\|<area>\|<part>\|<spurt>\|<fire>\|<inside>` | the spurt |
+| `PPB_CumDone` (the player) | `<fire>\|<done\|scene\|covered\|gone\|held>\|<planned>\|<list>`; list = `<spurt>:<FormID>:<where>:<side>:<inside>` joined with `;` | how many landed on a woman |
+| `PPB_Squirt` | `deep\|shaft\|-\|<count>` or `clitoris\|fingers\|<hand>\|<count>` | 1 |
+| `PPB_Strokes` | `<clitoris strokes>\|<deep hits>\|<hand>`; `-` = no hand | 5 (seconds of the slice) |
+
+Notes that prevent the usual mistakes:
+
+- **One fall can be two events:** `shove`, then `dropped` with `afterShove` 1 within 1.5 s. Hold a `shove` briefly, let the fall replace it.
+- **In the player's words** shove = she stumbles, trip = she falls. The event says `shove` and `dropped`.
+- **`UndressEnd` also comes when the player gives up** (`done` 0). A second End with `ripfailed` can follow `done` 1: the piece did not come off, take back what
+  you told. Reasons: `done`, `letgo`, `actor`, `gone`, `gate`, `paused`, `disabled`, `ripfailed`.
+- **A kiss has hysteresis:** one 1 and one 0 per kiss. Do not build your own from `HEAD` contacts.
+- **`PPB_MouthEnter` / `PPB_MouthThroat` move her mouth. They do not say "in".** For that read WHERE 1 (5 or 7).
+- **Two NPCs at once are normal** (up to 3 m away each has her own mouth and eyes). Keep state per sender.
+- **`held` in `PPB_CumDone`:** nothing was let out, because somebody not read as an adult stood close. Name no place.
+- **`PPB_Strokes`:** one slice of 5 s per woman, only when something was counted. PPB keeps no total: add them up yourself. If you then trigger an
+  effect of your own (for example Squirt FX), ask `IsAdultActor` for everyone near first.
+- **`PPB_Squirt`** means PPB asked Squirt FX. It is not proof that the effect played.
+- **Slot 57 and 48 on ordinary armour** are a shoulder piece and body / waist. Only a name that says plug or piercing makes them one.
+- FormIDs in the texts above are 8 hex digits, `00000000` = nobody. Papyrus: `PPB_Touch.GetActorFromId(text)`. (`PPB_GestureClaim`, a helper, writes a decimal number.)
+
+### Helpers, kept for old readers
+
+`PPB_PushPress` (a press that may become a push; same fields as `PPB_PushReaction`), `PPB_GestureUndressGrip` / `GripEnd` / `UndressArm` (hold back "grabs her"
+while an undress begins), `PPB_GestureClaim` (the equip event you are about to see is PPB's), `PPB_MouthEnter`, `PPB_MouthThroat`,
+`PPB_PlayerMasturbation`. Their texts stand in the header.
+
+### Restraint mods
+
+`PPB_RestraintIntercept` and `PPB_RestraintRelease`: [`src/PpbRestraintAPI.h`](../src/PpbRestraintAPI.h).
+
+### One event PPB listens to
+
+`PPB_GestureSetPaused`, number 1 / 0, or `PPB_Native.SetGesturePaused(Bool)`: PPB's hand gestures rest while your scene moves an NPC's hands.
+
+## 8. Papyrus functions
+
+Script `PPB_Touch`, all `Global Native`; the comments in [`scripts/PPB_Touch.psc`](../scripts/PPB_Touch.psc) are the reference.
+
+```papyrus
+Int Function GetContactCount()
+Actor Function GetContactActor(Int i)
+String Function GetContactBodyPart(Int i)
+String Function GetContactSource(Int i)
+String Function GetContactWand(Int i)
+String Function GetContactSkeleton(Int i)
+Float Function GetContactDuration(Int i)
+Float Function GetContactDistance(Int i)
+String Function GetContactPacked(Int i)
+String Function GetContactRegion(Int i)
+String Function GetContactSubRegion(Int i)
+Int Function GetContactDepth(Int i)
+Int Function FindContact(Actor akWho, String asWand)
+String Function GetContactWeaponClass(Int i)
+String Function GetContactWeaponEdge(Int i)
+Bool Function GetContactIsEngine(Int i)
+String Function GetContactArea(Int i)
+String Function GetContactSide(Int i)
+Bool Function GetContactIsChild(Int i)
+Int Function GetBuildNumber()
+String Function GetContactPart(Int i)
+String Function GetContactWhere(Int i)
+Int Function GetContactStage(Int i)
+Int Function GetContactDepthPercent(Int i)
+String Function GetContactShaftState(Int i)
+String Function GetContactSourcePart(Int i)
+String Function GetContactChildWord(Int i)
+Bool Function IsChild(Actor akWho)
+Bool Function IsAdult(Actor akWho)
+Int Function GetShaftState(Actor akWho)
+Int Function GetLiveParts(Actor akWho)
+Actor Function GetActorFromId(String asHexId)
+```
+
+- The index is only valid until the next look (0.25 s). Read all you need in one pass.
+- A stale index answers `None`, `""`, -1 (duration, depth), 1e9 (distance) or 0 (stage, depth percent).
+- Functions after `GetContactIsChild` need build 20110. On an older PPB they do not exist and answer 0 / "": ask `GetBuildNumber()` first.
+- Caprica refuses a new event in a script that is not native. Declare your handler (empty) in an ancestor stub. Bethesda's compiler does not need that.
+
+## 9. Who is covered
+
+- NPCs with an XP32 skeleton and a race in `PPB_Skeletons_Added_Race.ini`: both sexes, human and elf races, Argonian, Khajiit, Draenei women, Erin, werewolves.
+  `IsDriven(formId)` answers. False = use your own fallback.
+- Never: other creatures, mannequins, people on another skeleton. No contact is not "not touched".
+- Werewolves: touch only, plain sub-regions, no push, no gestures.
+- **Children** on a PPB skeleton: touch and push only. Their contacts carry one of ten plain words (`Head`, `Face`, `Neck`, `Shoulder`, `Back`, `Arm`, `Hand`, `Knee`, `Lower Leg`, `Foot`), come only from hand, weapon or held object,
+  have no `sourceName`, and read 0 in region, sub-region, depth and every byte but area, side, child and the child word. A touch that ends with the child flag and an empty
+  `bodyPart`: close it and say nothing. PPB's rule is wider than `Actor.IsChild()`: use `PPB_Touch.IsChild` / `IsAdult`.
+- In the player's **own** OStim or SexLab scene the finger boxes, the head and the shaft are off as shipped, so their touches stop; other touches go on. PPB does not mark
+  a contact as "in a scene": ask your own scene check if you must stay quiet.
+
+## 10. Player settings a consumer meets
+
+`SKSE/Plugins/PPB_Settings.ini`, `[API]`: `bTouchEvents` (0 = no touch events and no kiss events; the C++ callback still runs), `iTouchNPCs`, `fTouchDelaySeconds`,
+`iTouchChecksPerSecond`, `bChokeSignal`, `bTouchWord`. The push and the gestures have their own switches: a switched-off feature sends nothing.
+
+## 11. Debugging
+
+`contactLog = 1` in `PPB_Skeletons_Added_Race.ini` (restart) writes every grouped touch to `PPB.log`:
+
+```
+API START 000A2C94 L|PALM|Arm(Left Forearm)|human d=0.77u dur=0.00s src=GEO ... area='Forearm' side=L child=0 ...
+API END   000A2C94 L|PALM|Arm(Left Forearm)|human d=0.31u dur=1.25s src=GEO ... area='Forearm' side=L child=0 ... tw=gentle
+```
+
+`src=ENG` = the game's own physics saw it (weapons), `src=GEO` = PPB measured it. A line without a reaction in your mod = the fault is on your side.
+Console: `ppbcheck` (click a person first) writes `PPB_check.txt`. `PPB.log` prints the md5 of the header it was built with, `PpbTouchAPI.h md5 ...`:
+compare it with your copy.
+
+## 12. What changed, by build
+
+| build | PPB | new |
+|---|---|---|
+| 20000 | 2.0.0 | men are covered, source 7 (shaft), erection byte |
+| 20102 to 20106 | 2.2.0 | source 8 (head), `kSourceCount`, the kiss, `PPB_PushReaction`, equip refusals and undress reasons, `PPB_PushPress`, children and mannequins excluded |
+| 20107 | 2.9 | skeleton word `werewolf` |
+| 20108 | 3.0.0 | rebuilt skeletons: new names (side word first), bytes 145-147, slots 16-21, sub-regions 34 and 35, children in touch and push |
+| 20109 | 3.0.0 | the choke events, byte 148 |
+| 20110 | 3.0.0 | the live Havok parts as touch surface, bytes 149-155, slots 22-33, shaft / eye / climax events, the children's ten words |
+| 20111 | 3.0.0 | the fluid (source 9, `wand` 2), `PPB_Squirt`, byte 157 |
+| 20112 | 3.0.0 | `PPB_Strokes`, the touch's word is filled, several mouths and eyes at once |
+
+**Coming from 2.2.0 (20106)?** Your compiled plugin keeps working. Check four things: (1) capsule names changed on every rebuilt skeleton, `cheek L` is now a name with the side
+first, so route by area and side, not by name; (2) children can appear now, so honour byte 146; (3) `wand` can be 2; (4) your source arrays need 10 places.
+
+## 13. Before you ship: a checklist
+
+- [ ] Header copied unchanged; build gated with `>=`; works without PPB.
+- [ ] Callback registered once; contact copied, not kept by pointer.
+- [ ] `wand` 2, an unknown `sourceKind`, an empty `bodyPart` and area 0 don't break anything.
+- [ ] Child contacts lead to nothing adult; `IsAdultActor` asked for everyone involved.
+- [ ] Event texts cut by position, empty fields kept, extra fields ignored.
+- [ ] State kept per NPC and per hand, and cleared on a save load.
+- [ ] Short accidental touches are filtered on your side.

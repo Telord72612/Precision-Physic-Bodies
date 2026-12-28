@@ -1,802 +1,434 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-        xsi:noNamespaceSchemaLocation="http://qconsulting.ca/fo3/ModConfig5.0.xsd">
-
-  <!-- ⚠ ELEMENT ORDER IS FIXED BY THE SCHEMA and Vortex enforces it strictly (MO2 does not):
-       moduleName -> moduleImage -> moduleDependencies -> requiredInstallFiles -> installSteps
-                  -> conditionalFileInstalls
-       Putting requiredInstallFiles after installSteps parses fine as XML but fails Vortex with
-       "Sch_InvalidElementContentExpecting". -->
-
+<!-- PPB V3.0 installer, WRITTEN by tools/ppb-scratch/b123/FOMOD/package_v3_fomod.py: every page title, option name, description and note
+     is his, from his sheet; what an answer does = fomod_table.py. Do not edit by hand: change the sheet or the table and build again. -->
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://qconsulting.ca/fo3/ModConfig5.0.xsd">
   <moduleName>Precision Physic Bodies</moduleName>
-
-  <!-- Banner shown at the top of every installer page.
-       Path is relative to the ARCHIVE ROOT, backslashes, and the file must actually
-       exist or Vortex/MO2 will error on install. -->
-  <moduleImage path="fomod\images\header.jpg" showImage="true" showFade="true" height="-1"/>
-
-  <!-- Core payload: always installed, nothing to choose.
-       All four race skeletons ship together on purpose — the race map points a race at a
-       skeleton file, and a map entry pointing at a file that was not installed would leave
-       those NPCs without a skeleton. They are ~100 KB each; which races are actually driven
-       is decided by PPB_Skeletons_Added_Race.ini, which the user can edit at any time. -->
   <requiredInstallFiles>
     <folder source="00 Core" destination="" priority="0"/>
   </requiredInstallFiles>
-
   <installSteps order="Explicit">
-
-    <!-- ══════════════════════════════════════════════════════════════════════
-         Performance: SMP hair & tail rigs on/off.
-         The rigs are gated by ONE knob (npcFollower) in PPB_tuning.txt, so the
-         "off" option installs a tuning file that differs from the core one by
-         exactly that line. The variant is GENERATED from the canonical file at
-         package time (package_release.py) — never hand-edited — so the two can
-         not drift apart.
-         ══════════════════════════════════════════════════════════════════════ -->
-    <installStep name="Performance">
+    <installStep name="INTRO">
       <optionalFileGroups order="Explicit">
-
-        <group name="SMP hair and tail collision" type="SelectExactlyOne">
+        <group name="" type="SelectAll">
           <plugins order="Explicit">
+            <plugin name="Notes">
+              <description>Notes: Precision Physic Bodies V3.0
 
-            <plugin name="On - full experience (recommended)">
-              <description>
-Hair and tails get collision capsules and react to your hands and weapons — on both
-Faster HDT-SMP and HDT-SMP Flex.
+Notes: Mods you need for PPB to work: SKSE VR, HIGGS (1.10.4 or higher), PLANCK (0.8 or higher), VRIK, XPMSSE (XP32), RaceMenu VR and VR Address Library. Engine Fix VR with "bOverrideHavokMemorySystem = true" for the Private Collider World, and Bone Limit Extender for the female Havok body parts.
 
-Cost is bounded: only the 2 NPCs nearest you (within ~10 m) carry live rigs, and a
-closer NPC takes the slot from a farther one. A dense wig is 85-200 physics bodies,
-which is exactly why that budget exists.
-
-You can tune it later in PPB_tuning.txt: npcRigMaxActors (how many NPCs), npcRigRangeU
-(the range), npcFollower 0 (kill switch, takes effect within a second, no restart).
-              </description>
-              <files/>
-              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+Notes: "Everything" install the PCW Full. If your CPU have 6 cores or less, select "Chose each feature" and take the PCW Lite.</description>
+              <image path="fomod\images\Pic0.0.png"/>
+              <conditionFlags><flag name="ppbNotes">Read</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
             </plugin>
-
-            <plugin name="Off - performance">
-              <description>
-No hair or tail rigs at all: NPC hair and tails will NOT react to your touch, and your
-hand passes through them. Everything else in PPB is unaffected (body capsules, joints,
-touch detection on the body, heel fix).
-
-Pick this on a machine that struggles in crowds. It installs the same PPB_tuning.txt
-with one line changed: npcFollower 0.
-
-You can change your mind any time by editing that line back to 1 — no reinstall needed,
-it takes effect within a second, even mid-game.
-              </description>
-              <files>
-                <folder source="20 Performance - no SMP garment rigs" destination="" priority="1"/>
-              </files>
-              <typeDescriptor><type name="Optional"/></typeDescriptor>
-            </plugin>
-
           </plugins>
         </group>
-
+        <group name="" type="SelectExactlyOne">
+          <plugins order="Explicit">
+            <plugin name="Everything">
+              <description></description>
+              <conditionFlags><flag name="ppbMode">All</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Chose each feature">
+              <description></description>
+              <conditionFlags><flag name="ppbMode">Choose</flag></conditionFlags>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
       </optionalFileGroups>
     </installStep>
-
-    <!-- ══════════════════════════════════════════════════════════════════════
-         Optional features (2026-09-11; FLAGS 2026-09-12; six switches in 2.2.0).
-         The switches live in PPB.ini [Features]; each is ANDed with its tuning
-         master, so a user can still flip them by hand later without reinstalling.
-
-         WHY FLAGS: all six share ONE file. Plain options that each install a
-         PPB.ini would clobber each other (the last one written wins). So every
-         choice here only sets a FLAG and installs nothing; the single matching
-         PPB.ini variant is picked in the conditional-install block at the bottom.
-         The variants AND that block are GENERATED by package_release.py from one
-         table, each variant verified to differ from the core file by exactly the
-         intended keys.
-
-         The four push outcomes are SUB-features of push/shove, so their page is
-         only shown when push is On; with push Off they are moot and no pattern
-         reads their flags.
-         ══════════════════════════════════════════════════════════════════════ -->
-    <installStep name="Optional Features">
+    <installStep name="SKELETON">
+      <visible><flagDependency flag="ppbMode" value="Choose"/></visible>
       <optionalFileGroups order="Explicit">
-
-        <group name="Push and shove" type="SelectExactlyOne">
+        <group name="" type="SelectAll">
           <plugins order="Explicit">
-            <plugin name="On (recommended)">
-              <description>
-NPCs react physically when you push them with your hands or a weapon.
-
-Choosing On opens a page where you pick which reactions you want, one by one:
-  - Push walk: a steady press makes the NPC step back.
-  - Push stumble: a firm push makes the NPC stagger.
-  - Shove knockdown: a hard shove knocks the NPC to the ground.
-  - Leg sweep knockdown: sweeping the NPC's feet knocks them down.
-
-Busy NPCs are always left alone: anyone sitting, sleeping, working at a crafting
-station or doing a chore, fighting, or in a kill move. NPCs leaning on a wall, rail
-or counter can't be pushed (they are braced), but their legs can still be swept.
-              </description>
-              <conditionFlags>
-                <flag name="ppbPush">On</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Recommended"/></typeDescriptor>
-            </plugin>
-            <plugin name="Off">
-              <description>
-Your hands and weapons never push, stagger or knock down an NPC, and sweeping
-their legs does nothing. All four push reactions are off, whatever the next page
-would have said.
-
-The rest of PPB works as usual: body collision, touch sensing, the heel fix, and
-equip gestures if you keep them. You can change this later with bPushShove in
-SKSE/Plugins/PPB.ini. The change applies within a second, even mid-game.
-              </description>
-              <conditionFlags>
-                <flag name="ppbPush">Off</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            <plugin name="Notes">
+              <description>Notes: Choose which skeleton you wish Precision Physic Bodies to replace Havok collision capsule for more precise one. PPB's skeleton is required for all feature in this mod.</description>
+              <image path="fomod\images\Pic1.0.png"/>
+              <conditionFlags><flag name="ppbNotes">Read</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
             </plugin>
           </plugins>
         </group>
-
-        <group name="Equip gestures" type="SelectExactlyOne">
+        <group name="" type="SelectAtLeastOne">
           <plugins order="Explicit">
-            <plugin name="On (recommended)">
-              <description>
-Dress and undress NPCs with your hands:
-  - Equip: hold a piece of clothing or armour against the matching part of the
-    NPC's body for about a second, then let go. It goes on them, and it stays on
-    (their outfit won't swap it back).
-  - Undress: grab something the NPC is wearing with both hands and pull it off.
-
-If that slot is already taken, the item falls instead of silently replacing what
-they wear. No messages pop up on screen.
-              </description>
-              <conditionFlags>
-                <flag name="ppbEquip">On</flag>
-              </conditionFlags>
+            <plugin name="Male (HIMBO)">
+              <description>Base male body</description>
+              <image path="fomod\images\Pic1.1.png"/>
+              <conditionFlags><flag name="skMale">On</flag></conditionFlags>
               <typeDescriptor><type name="Recommended"/></typeDescriptor>
             </plugin>
-            <plugin name="Off">
-              <description>
-Holding clothing or armour against an NPC won't equip it, and pulling with both
-hands won't undress them. Pick this if another mod handles equipping by hand for
-you (for example Gift by Hand).
-
-You can change this later with bEquipGestures in SKSE/Plugins/PPB.ini. This one
-is read when the game loads, so it needs a restart.
-              </description>
-              <conditionFlags>
-                <flag name="ppbEquip">Off</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            <plugin name="Male Argonian (HIMBO)">
+              <description>Base male body with an Argonian specific head and tails</description>
+              <image path="fomod\images\Pic1.2.png"/>
+              <conditionFlags><flag name="skMaleArgonian">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Male Khajiit (HIMBO)">
+              <description>Base male body with a Khajiit specific head and tails</description>
+              <image path="fomod\images\Pic1.3.png"/>
+              <conditionFlags><flag name="skMaleKhajiit">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Female (CBBE/3BA/GT/Erin)">
+              <description>Base female body</description>
+              <image path="fomod\images\Pic1.4.png"/>
+              <conditionFlags><flag name="skFemale">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Female Argonian(CBBE/3BA/GT)">
+              <description>Base female body with an Argonian specific head and tails</description>
+              <image path="fomod\images\Pic1.5.png"/>
+              <conditionFlags><flag name="skFemaleArgonian">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Female Khajiit (CBBE/3BA/GT)">
+              <description>Base female body with a Khajiit specific head and tails</description>
+              <image path="fomod\images\Pic1.6.png"/>
+              <conditionFlags><flag name="skFemaleKhajiit">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Children (RS/Vanilla)">
+              <description>Base children, Vanilla or RS</description>
+              <image path="fomod\images\Pic1.7.png"/>
+              <conditionFlags><flag name="skChildren">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Creatures">
+              <description>Only werewolf for now. Will expand</description>
+              <conditionFlags><flag name="skCreatures">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
             </plugin>
           </plugins>
         </group>
-
       </optionalFileGroups>
     </installStep>
-
-    <!-- 2.2.0: the four push outcomes as separate choices (user, 2026-09-12). Each maps to one PPB.ini key and is hot. -->
-    <installStep name="Push and Shove Options">
-      <visible>
-        <flagDependency flag="ppbPush" value="On"/>
-      </visible>
+    <installStep name="PRIVATE COLLIDER WORLD">
+      <visible><flagDependency flag="ppbMode" value="Choose"/></visible>
       <optionalFileGroups order="Explicit">
-
-        <group name="Push walk" type="SelectExactlyOne">
+        <group name="" type="SelectAll">
           <plugins order="Explicit">
-            <plugin name="On (recommended)">
-              <description>
-Press your hand or weapon steadily against an NPC and they step back, away from
-your hand, for as long as you keep pressing. They stop when you stop.
-This is the gentle end of pushing: moving someone out of your way.
+            <plugin name="Notes">
+              <description>Notes: the Private Collider World is a 5m bubble that is surrounding each NPC that have some Havok Body part's or Havok Rigs and track all havok physic step by step from Skyrim VR and run that simulation on a worker thread. It's than simulate that NPC's World Collider, Havok body parts and  Havok rig, than calculate all collision between all of them in that simulation and push the result to the game mesh live in game, taking the cost of those calculation off the game's main thread.
 
-PPB.ini key: bPushWalk. Applies within a second, even mid-game.
-              </description>
-              <conditionFlags>
-                <flag name="ppbWalk">On</flag>
-              </conditionFlags>
+Notes: Require Engine Fix VR with "bOverrideHavokMemorySystem = true" (https://www.nexusmods.com/skyrimspecialedition/mods/62089)
+
+Notes: not compatible with Multithread Physic NG lower than 1.2.0</description>
+              <image path="fomod\images\Pic2.0.png"/>
+              <conditionFlags><flag name="ppbNotes">Read</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="" type="SelectExactlyOne">
+          <plugins order="Explicit">
+            <plugin name="PCW Full (0.1ms per NPC)">
+              <description>Include all the NPC's World collider with all Havok Body parts and Rig, all the player's wand and body, furniture, wall and floors, clutter, moving object, creature and other NPC's world collider, and the wind of spells, shouts and dragon breath. Havok Converter adds wind and water to its own hair and clothes.</description>
+              <conditionFlags><flag name="ppbPcw">Full</flag></conditionFlags>
               <typeDescriptor><type name="Recommended"/></typeDescriptor>
             </plugin>
-            <plugin name="Off">
-              <description>
-A steady press doesn't move the NPC. Your hand still collides with them and
-touch is still sensed, and the stumble, shove knockdown and leg sweep work as
-you choose below.
-
-PPB.ini key: bPushWalk.
-              </description>
-              <conditionFlags>
-                <flag name="ppbWalk">Off</flag>
-              </conditionFlags>
+            <plugin name="PCW Lite (0.02ms per NPC)">
+              <description>Include only the NPC's World collider with all Havok Body parts and Rigs.</description>
+              <conditionFlags><flag name="ppbPcw">Lite</flag></conditionFlags>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+            <plugin name="No PCW (performance cost is related to amount of collision capsule in the Havok engine)">
+              <description>All cost of Havok Rigs are on the main thread. Full collision with everything, but the Havok Lips and the Havok Vaginal and Anal Orifice need a PCW: without one they go back to the older, simpler way. Not recommended without Multithread Physic NG</description>
+              <conditionFlags><flag name="ppbPcw">None</flag></conditionFlags>
               <typeDescriptor><type name="Optional"/></typeDescriptor>
             </plugin>
           </plugins>
         </group>
-
-        <group name="Push stumble" type="SelectExactlyOne">
-          <plugins order="Explicit">
-            <plugin name="On (recommended)">
-              <description>
-Push an NPC firmly enough to bend them backwards and they stumble: the game's
-own stagger animation, turned to match the direction you pushed from.
-
-If you turn Shove knockdown off but keep this on, a hard shove also makes them
-stumble instead of falling.
-
-PPB.ini key: bPushStumble. Applies within a second, even mid-game.
-              </description>
-              <conditionFlags>
-                <flag name="ppbStumble">On</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Recommended"/></typeDescriptor>
-            </plugin>
-            <plugin name="Off">
-              <description>
-A firm push never makes an NPC stagger. The walk, shove knockdown and leg sweep
-are not affected.
-
-PPB.ini key: bPushStumble.
-              </description>
-              <conditionFlags>
-                <flag name="ppbStumble">Off</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Optional"/></typeDescriptor>
-            </plugin>
-          </plugins>
-        </group>
-
-        <group name="Shove knockdown (ragdoll)" type="SelectExactlyOne">
-          <plugins order="Explicit">
-            <plugin name="On (recommended)">
-              <description>
-Shove an NPC hard and they're knocked off their feet: they go limp (ragdoll),
-fall, and get back up on their own.
-
-PPB.ini key: bShoveRagdoll. Applies within a second, even mid-game.
-              </description>
-              <conditionFlags>
-                <flag name="ppbRagdoll">On</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Recommended"/></typeDescriptor>
-            </plugin>
-            <plugin name="Off">
-              <description>
-A shove never knocks an NPC down. With Push stumble on, a hard shove makes them
-stumble instead. With both off, a hard shove does nothing.
-
-This does NOT turn off the leg sweep. That is its own choice, below.
-
-PPB.ini key: bShoveRagdoll.
-              </description>
-              <conditionFlags>
-                <flag name="ppbRagdoll">Off</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Optional"/></typeDescriptor>
-            </plugin>
-          </plugins>
-        </group>
-
-        <group name="Leg sweep knockdown (ragdoll)" type="SelectExactlyOne">
-          <plugins order="Explicit">
-            <plugin name="On (recommended)">
-              <description>
-Sweep or lift an NPC's feet off the floor with your hand or a weapon and they fall
-(ragdoll), like a real person would. Both feet have to leave the floor: lifting one
-leg while the other stays planted doesn't trip them.
-
-This works on NPCs leaning on walls, rails or counters too: leaning braces them
-against a push, not against a sweep. It is also the part of push/shove most likely
-to clash with other physics or animation mods. If NPCs fall when they shouldn't,
-turn it off.
-
-PPB.ini key: bFeetLift. Applies within a second, even mid-game.
-              </description>
-              <conditionFlags>
-                <flag name="ppbFeet">On</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Recommended"/></typeDescriptor>
-            </plugin>
-            <plugin name="Off">
-              <description>
-Lifting or sweeping an NPC's feet never knocks them down. The walk, stumble and
-shove knockdown are not affected.
-
-PPB.ini key: bFeetLift.
-              </description>
-              <conditionFlags>
-                <flag name="ppbFeet">Off</flag>
-              </conditionFlags>
-              <typeDescriptor><type name="Optional"/></typeDescriptor>
-            </plugin>
-          </plugins>
-        </group>
-
       </optionalFileGroups>
     </installStep>
-
-    <!-- ══════════════════════════════════════════════════════════════════════
-         Sibling-mod compatibility — ONE option, and it writes a file that
-         belongs to another mod, so it is opt-in and says plainly what it
-         overwrites.
-         PPB deliberately ships NO copy of higgs_vr.ini, activeragdoll.ini or
-         NextGenDecapitations.ini. Replacing a user's whole config to change one
-         line is not a trade worth making, and the NGD file only ever differed
-         by a debug log level.
-         ══════════════════════════════════════════════════════════════════════ -->
-    <installStep name="Compatibility Patch">
+    <installStep name="HAVOK BODY PARTS">
+      <visible><flagDependency flag="ppbMode" value="Choose"/></visible>
       <optionalFileGroups order="Explicit">
-
-        <group name="Dismembering Framework" type="SelectAny">
+        <group name="" type="SelectAll">
           <plugins order="Explicit">
+            <plugin name="Notes">
+              <description>Notes: Havok body parts are normal FSMP/CBPC body parts that had their physic replaced by Havok collision capsule, making them 100% compatible with VRIK, HIGGS and PLANCK and make them collide with all other physical object in the world for the Full PCW or No PCW, and with the player's wand and the NPC's own body if using the PCW Lite. Havok Lips and Orifices need the Havok Breast and a PCW (Full or Lite).
 
-            <plugin name="Dismembering Framework - VR freeze fix">
-              <description>
-INSTALL THIS IF YOU USE DISMEMBERING FRAMEWORK. Skip it otherwise.
+NOTES: Require Bone Limit Extender (https://www.nexusmods.com/skyrimspecialedition/mods/177636?tab=files)
 
-Fixes the hard freeze when one NPC dismembers another. That freeze is a thread deadlock:
-DF cuts on a worker thread that needs the SKSE task queue, while the main thread holds the
-same lock inside the death-frame gear-attach and skinning pass. It predates PPB.
-
-This installs an override for DismemberingFramework.ini that turns DF's threaded hit
-processing OFF, which makes the deadlock structurally impossible. PPB then supplies the
-death confirmation DF loses that way, by calling DF's own public API on the main thread.
-DF keeps all of its own conditions, chances, sounds and limb physics.
-
-The file is stock DF settings with exactly ONE value changed:
-    bDeferredHitProcess = 0     (DF default: 1)
-
-OVERWRITES: SKSE/Plugins/DismemberingFramework.ini — if you have tuned DF yourself, copy
-that one line into your own file instead of installing this.
-
-If you use DF and do NOT apply this, open PPB_tuning.txt and set dgDeathCut 0, or you may
-get doubled cuts.
-              </description>
-              <files>
-                <folder source="10 Dismembering Framework fix" destination="" priority="0"/>
-              </files>
-              <typeDescriptor><type name="Optional"/></typeDescriptor>
+Notes: Havok Body parts are not available for childrens Skeleton</description>
+              <image path="fomod\images\Pic3.0.png"/>
+              <conditionFlags><flag name="ppbNotes">Read</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
             </plugin>
-
           </plugins>
         </group>
-
+        <group name="Havok Breast Soft or Firm" type="SelectExactlyOne">
+          <plugins order="Explicit">
+            <plugin name="Soft">
+              <description>Female Breast that is rebuild with 52 Havok capsule and 83 constraint, per breast. Compatible with CBBE family. Tested on CBBE/3BA and GT Softbody</description>
+              <image path="fomod\images\Pic3.1.png"/>
+              <conditionFlags><flag name="ppbBreast">Soft</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Firm">
+              <description>Female Breast that is rebuild with 52 Havok capsule and 83 constraint, per breast. Compatible with CBBE family. Tested on CBBE/3BA and GT Softbody</description>
+              <image path="fomod\images\Pic3.1.png"/>
+              <conditionFlags><flag name="ppbBreast">Firm</flag></conditionFlags>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+            <plugin name="None">
+              <description>Female Breast that is rebuild with 52 Havok capsule and 83 constraint, per breast. Compatible with CBBE family. Tested on CBBE/3BA and GT Softbody</description>
+              <image path="fomod\images\Pic3.1.png"/>
+              <conditionFlags><flag name="ppbBreast">None</flag></conditionFlags>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="" type="SelectAny">
+          <plugins order="Explicit">
+            <plugin name="Havok Butt">
+              <description>Female Butt cheek that is rebuild with 19 collision capsule and 58 constraint, per cheek. Tested on CBBE bodies, including CBBE, 3BA and GT Softbody</description>
+              <image path="fomod\images\Pic3.2.png"/>
+              <conditionFlags><flag name="bpButt">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Havok Shlong for NPC (TNG/SoS/TRX)">
+              <description>Male and Futa Shlong and balls that is rebuild with 9 collision capsule and 7 constraint. Tested with TNG.</description>
+              <image path="fomod\images\Pic3.3.png"/>
+              <conditionFlags><flag name="bpNpcShlong">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Havok Tails">
+              <description>Vanilla Argonian and Khajiit tails that are giving Havok collision capsule and gravity. Will also make any tails that use the vanilla tails bone node to become Havok enabled. SMP and HDT tails keep their own physics.</description>
+              <image path="fomod\images\Pic3.4.png"/>
+              <conditionFlags><flag name="bpTails">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
       </optionalFileGroups>
     </installStep>
+    <installStep name="HAVOK BODY PARTS">
+      <visible><flagDependency flag="ppbMode" value="Choose"/></visible>
+      <optionalFileGroups order="Explicit">
+        <group name="" type="SelectAll">
+          <plugins order="Explicit">
+            <plugin name="Notes">
+              <description>Notes: Havok body parts are normal FSMP/CBPC body parts that had their physic replaced by Havok collision capsule, making them 100% compatible with VRIK, HIGGS and PLANCK and make them collide with all other physical object in the world for the Full PCW or No PCW, and with the player's wand and the NPC's own body if using the PCW Lite. Havok Lips and Orifices need the Havok Breast and a PCW (Full or Lite).
 
+NOTES: Require Bone Limit Extender (https://www.nexusmods.com/skyrimspecialedition/mods/177636?tab=files)
+
+Notes: Havok Body parts are not available for childrens Skeleton</description>
+              <image path="fomod\images\Pic3.0.png"/>
+              <conditionFlags><flag name="ppbNotes">Read</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="" type="SelectAny">
+          <plugins order="Explicit">
+            <plugin name="Havok Face">
+              <description>Eye will close when touched with the hand. The lips of the mouth will move on contact with the player's finger, food, weapon and smaller object. It will also open on contact with the Player's head and Player's Shlong. The lips are for women only; the eyes close on men too.</description>
+              <image path="fomod\images\Pic3.5.png"/>
+              <conditionFlags><flag name="bpFace">On</flag></conditionFlags>
+              <typeDescriptor><dependencyType><defaultType name="Recommended"/><patterns><pattern><dependencies operator="And"><flagDependency flag="ppbBreast" value="None"/></dependencies><type name="NotUsable"/></pattern><pattern><dependencies operator="And"><flagDependency flag="ppbPcw" value="None"/></dependencies><type name="NotUsable"/></pattern></patterns></dependencyType></typeDescriptor>
+            </plugin>
+            <plugin name="Havok Vaginal &amp; Anal Orifice (Female)">
+              <description>Vaginal and anal orifice of 3BA and GT Softbody Female NPC will respond to collision and open for object that are not too big.</description>
+              <image path="fomod\images\Pic3.6.png"/>
+              <conditionFlags><flag name="bpFemale">On</flag></conditionFlags>
+              <typeDescriptor><dependencyType><defaultType name="Recommended"/><patterns><pattern><dependencies operator="And"><flagDependency flag="ppbBreast" value="None"/></dependencies><type name="NotUsable"/></pattern><pattern><dependencies operator="And"><flagDependency flag="ppbPcw" value="None"/></dependencies><type name="NotUsable"/></pattern></patterns></dependencyType></typeDescriptor>
+            </plugin>
+            <plugin name="Havok Anal Orifice (Male)">
+              <description>Anal Orifice for HIMBO with Anatomica (https://www.nexusmods.com/skyrimspecialedition/mods/197555). For adult NPC men only (human, Argonian or Khajiit), and needs their Havok Shlong.</description>
+              <image path="fomod\images\Pic3.7.png"/>
+              <conditionFlags><flag name="bpMale">On</flag></conditionFlags>
+              <typeDescriptor><dependencyType><defaultType name="Recommended"/><patterns><pattern><dependencies operator="And"><flagDependency flag="ppbPcw" value="None"/></dependencies><type name="NotUsable"/></pattern></patterns></dependencyType></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+    <installStep name="PLAYER'S BODY">
+      <visible><flagDependency flag="ppbMode" value="Choose"/></visible>
+      <optionalFileGroups order="Explicit">
+        <group name="" type="SelectAll">
+          <plugins order="Explicit">
+            <plugin name="Notes">
+              <description>Notes: Player's feature, adding different contact shape to hand, head and shaft.</description>
+              <conditionFlags><flag name="ppbNotes">Read</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="" type="SelectAny">
+          <plugins order="Explicit">
+            <plugin name="HIGGS Finger">
+              <description>Added finger box to the HIGGS hand, making the HIGGS box smaller on the palm and adding two box on the finger for better precision.</description>
+              <conditionFlags><flag name="pbFinger">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Player's head">
+              <description>Added a collision box for the player's head, which will contact with the NPC's body and push it away compared to pass thru the mesh. Also allow kissing/mouth touch in VR Touch Event</description>
+              <conditionFlags><flag name="pbHead">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Player's Shlong">
+              <description>The player's shlong that allow transition from soft to hard, grab and hold feature. 
+Tested with TNG (https://www.nexusmods.com/skyrimspecialedition/mods/104215?tab=files), should work with SoS</description>
+              <conditionFlags><flag name="pbShlong">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="OCum Integration">
+              <description>Require Player's Shlong. Will allow the player to use Ocum projectile with their Shlong. 
+Require OCum Ascended (https://www.nexusmods.com/skyrimspecialedition/mods/77506), which needs OStim Standalone
+Use responsibly</description>
+              <conditionFlags><flag name="pbOCum">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+    <installStep name="FEATURE">
+      <visible><flagDependency flag="ppbMode" value="Choose"/></visible>
+      <optionalFileGroups order="Explicit">
+        <group name="" type="SelectAll">
+          <plugins order="Explicit">
+            <plugin name="Notes">
+              <description>Notes: Feature that affect direct gameplay and interaction between the player and how the NPC can be interacted with, and what NPC look like.</description>
+              <conditionFlags><flag name="ppbNotes">Read</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="" type="SelectAny">
+          <plugins order="Explicit">
+            <plugin name="Heel Fix Addon and Helicopter Bug fix">
+              <description>Allow PPB's skeleton to move up and down with NPC's mesh when they wear heel, or when they sit and are different scales. Also recognize the helicopter bug and replace the NPC in it's location (https://www.nexusmods.com/skyrimspecialedition/mods/64442)</description>
+              <conditionFlags><flag name="ftHeel">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Equip Gesture">
+              <description>PPB's internal equip gesture that allow to add gears on NPC by holding them against the right part of their body and letting go, and to remove them by pulling them with both hands. Include a 32 list gears hold for naked NPC so their vanilla armor don't get re-equipped when they get naked.</description>
+              <conditionFlags><flag name="ftEquip">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Push/Shove/Trip/LegSweep">
+              <description>PPB's mechanism to fix the ugly floating NPC problem when NPC get pushed around, as their pelvis is fixed in place and they are not supposed to move from it. Hands or a weapon, only NPCs in front of you, not in combat. Using PLANCK locomotion system.</description>
+              <conditionFlags><flag name="ftPush">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Ostrand Addon">
+              <description>Allow Ostrand to make it's strand when the player's hand or shlong enter Havok mouth or Havok Vaginal female orifice. Require Ostrand (https://www.nexusmods.com/skyrimspecialedition/mods/195115) and the VR Patch for Ostrand (https://www.nexusmods.com/skyrimspecialedition/mods/195905)</description>
+              <conditionFlags><flag name="ftOstrand">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Squirt FX">
+              <description>Allow Squirt FX to activate on female with Havok Vaginal body parts once she reaches her climax: 10 strokes of the player's finger over her clitoris, or 5 deep hits of the player's Shlong, within 10 seconds (all can be changed in PPB_Settings.ini, 0 strokes or hits = never). Require Squirt FX (https://www.nexusmods.com/skyrimspecialedition/mods/200979)</description>
+              <conditionFlags><flag name="ftSquirt">On</flag></conditionFlags>
+              <typeDescriptor><dependencyType><defaultType name="Recommended"/><patterns><pattern><dependencies operator="And"><flagDependency flag="ppbBreast" value="None"/></dependencies><type name="NotUsable"/></pattern><pattern><dependencies operator="And"><flagDependency flag="ppbPcw" value="None"/></dependencies><type name="NotUsable"/></pattern></patterns></dependencyType></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+    <installStep name="GUARDS AND FIX">
+      <visible><flagDependency flag="ppbMode" value="Choose"/></visible>
+      <optionalFileGroups order="Explicit">
+        <group name="" type="SelectAll">
+          <plugins order="Explicit">
+            <plugin name="Notes">
+              <description>Notes: Fixes and Guard to prevent bug and issue i found during my gameplay that is related to HIGGS or PLANCK and i fixed. 
+Use only if it affect your game. Don't fix what is ain't broken.</description>
+              <conditionFlags><flag name="ppbNotes">Read</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="" type="SelectAny">
+          <plugins order="Explicit">
+            <plugin name="ChildGuard">
+              <description>Not Optional. Due to the nature of PPB's, any NPC using PPB's skeleton that are found to be a child will have no Havok Body part's on them or to work on them. Will also stop climax event in a 5m radius from one. Integral part of the .dll</description>
+              <conditionFlags><flag name="gdChildGuard">Always</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
+            </plugin>
+            <plugin name="Collision Sound Fix">
+              <description>Not Optional. Every Havok Collision Capsule that PPB make or touches have the collision material changed to something that do not sound like a bunch of logs got dropped from a flight of ten stairs. Integral part of the .dll</description>
+              <conditionFlags><flag name="gdSound">On</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
+            </plugin>
+            <plugin name="setDontMove Guard">
+              <description>Not recommended if you don't have the moonwalk bug. Some mods freeze a captive so she can't walk; after a fall she walks on the spot. PPB refuses that freeze.</description>
+              <conditionFlags><flag name="gdSetDontMove">On</flag></conditionFlags>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+            <plugin name="Next-Gen Decapitation Guard">
+              <description>Not Optional. A fix for a Freeze that can happen when a NPC behead another NPC: Next-Gen Decapitation makes the severed head a full invisible copy of the NPC, and PLANCK kept driving that copy like a living NPC, freezing the game. PPB keeps that copy away from PLANCK. It does nothing if Next-Gen Decapitation is not installed. Integral part of the .dll</description>
+              <conditionFlags><flag name="gdDecap">On</flag></conditionFlags>
+              <typeDescriptor><type name="Required"/></typeDescriptor>
+            </plugin>
+            <plugin name="Dismembering Framework Fix">
+              <description>DF cuts limbs on a worker thread, which can lock up against FSMP, PPB makes DF cut on the main thread, and PPB confirms the death for DF</description>
+              <conditionFlags><flag name="gdDF">On</flag></conditionFlags>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+            <plugin name="HIGGS drop tag">
+              <description>HIGGS tags an NPC's body after you grab and release her, until the body goes still. A living NPC never goes still, so later touches from Havok hair, cloth or tails hurt her</description>
+              <conditionFlags><flag name="gdHiggsTag">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="SKSE VR and Racemenu freeze fix">
+              <description>Try to fix an issue in SKSE VR and Racemenu that froze and made my game freeze when NPC get gears removed at runtime instead of during a menu, as PPB's gears equip gesture and reShape/reFit feature can be creating stutter on weaker PC during gears  equip/unequip</description>
+              <conditionFlags><flag name="gdFreeze">On</flag></conditionFlags>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
   </installSteps>
-
-  <!-- ⚠ The block below is REWRITTEN by package_release.py on every pack (2.2.0): one PPB.ini variant per
-       non-default combination of the six feature flags, generated from the same table that writes the
-       "30 Features\<code>" folders. Hand edits here are overwritten. -->
   <conditionalFileInstalls>
-    <!-- GENERATED by package_release.py (2.2.0) from its feature table - do not hand-edit. One PPB.ini
-         variant per non-default choice; mutually exclusive by construction (push=On rows fix all four
-         outcome flags, push=Off rows never read them). Everything ON matches no row = the core PPB.ini. -->
     <patterns>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push0_walk1_stumble1_ragdoll1_sweep1_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble1_ragdoll1_sweep0_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble1_ragdoll0_sweep1_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble1_ragdoll0_sweep0_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble0_ragdoll1_sweep1_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble0_ragdoll1_sweep0_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble0_ragdoll0_sweep1_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble0_ragdoll0_sweep0_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble1_ragdoll1_sweep1_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble1_ragdoll1_sweep0_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble1_ragdoll0_sweep1_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble1_ragdoll0_sweep0_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble0_ragdoll1_sweep1_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble0_ragdoll1_sweep0_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble0_ragdoll0_sweep1_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="On"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble0_ragdoll0_sweep0_equip1" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push0_walk1_stumble1_ragdoll1_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble1_ragdoll1_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble1_ragdoll1_sweep0_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble1_ragdoll0_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble1_ragdoll0_sweep0_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble0_ragdoll1_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble0_ragdoll1_sweep0_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble0_ragdoll0_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="On"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk1_stumble0_ragdoll0_sweep0_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble1_ragdoll1_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble1_ragdoll1_sweep0_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble1_ragdoll0_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="On"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble1_ragdoll0_sweep0_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble0_ragdoll1_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="On"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble0_ragdoll1_sweep0_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="On"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble0_ragdoll0_sweep1_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
-      <pattern>
-        <dependencies operator="And">
-          <flagDependency flag="ppbPush" value="On"/>
-          <flagDependency flag="ppbWalk" value="Off"/>
-          <flagDependency flag="ppbStumble" value="Off"/>
-          <flagDependency flag="ppbRagdoll" value="Off"/>
-          <flagDependency flag="ppbFeet" value="Off"/>
-          <flagDependency flag="ppbEquip" value="Off"/>
-        </dependencies>
-        <files>
-          <folder source="30 Features\push1_walk0_stumble0_ragdoll0_sweep0_equip0" destination="" priority="1"/>
-        </files>
-      </pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="skMale" value="On"/></dependencies><files><folder source="10 Skeleton\Male" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="skMaleArgonian" value="On"/></dependencies><files><folder source="10 Skeleton\Male Argonian" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="skMaleKhajiit" value="On"/></dependencies><files><folder source="10 Skeleton\Male Khajiit" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="skFemale" value="On"/></dependencies><files><folder source="10 Skeleton\Female" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="skFemaleArgonian" value="On"/></dependencies><files><folder source="10 Skeleton\Female Argonian" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="skFemaleKhajiit" value="On"/></dependencies><files><folder source="10 Skeleton\Female Khajiit" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="skChildren" value="On"/></dependencies><files><folder source="10 Skeleton\Children" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="skCreatures" value="On"/></dependencies><files><folder source="10 Skeleton\Creatures" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ppbPcw" value="Lite"/></dependencies><files><folder source="20 Choices\PCW_Lite" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ppbPcw" value="None"/></dependencies><files><folder source="20 Choices\PCW_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ppbBreast" value="Firm"/></dependencies><files><folder source="20 Choices\BodyParts_Breast_Firm" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ppbBreast" value="None"/></dependencies><files><folder source="20 Choices\BodyParts_Breast_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpButt" value=""/></dependencies><files><folder source="20 Choices\BodyParts_Butt_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpNpcShlong" value=""/></dependencies><files><folder source="20 Choices\BodyParts_NPCShlong_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpTails" value=""/></dependencies><files><folder source="20 Choices\BodyParts_Tails_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFace" value=""/><flagDependency flag="ppbBreast" value="Soft"/><flagDependency flag="ppbPcw" value="Full"/></dependencies><files><folder source="20 Choices\BodyParts_Face_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFace" value=""/><flagDependency flag="ppbBreast" value="Soft"/><flagDependency flag="ppbPcw" value="Lite"/></dependencies><files><folder source="20 Choices\BodyParts_Face_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFace" value=""/><flagDependency flag="ppbBreast" value="Firm"/><flagDependency flag="ppbPcw" value="Full"/></dependencies><files><folder source="20 Choices\BodyParts_Face_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFace" value=""/><flagDependency flag="ppbBreast" value="Firm"/><flagDependency flag="ppbPcw" value="Lite"/></dependencies><files><folder source="20 Choices\BodyParts_Face_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFace" value=""/><flagDependency flag="ppbBreast" value="None"/></dependencies><files><folder source="20 Choices\BodyParts_Lips_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFace" value=""/><flagDependency flag="ppbBreast" value="Soft"/><flagDependency flag="ppbPcw" value="None"/></dependencies><files><folder source="20 Choices\BodyParts_Lips_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFace" value=""/><flagDependency flag="ppbBreast" value="Firm"/><flagDependency flag="ppbPcw" value="None"/></dependencies><files><folder source="20 Choices\BodyParts_Lips_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFemale" value=""/><flagDependency flag="ppbBreast" value="Soft"/><flagDependency flag="ppbPcw" value="Full"/></dependencies><files><folder source="20 Choices\BodyParts_FemaleOrifices_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFemale" value=""/><flagDependency flag="ppbBreast" value="Soft"/><flagDependency flag="ppbPcw" value="Lite"/></dependencies><files><folder source="20 Choices\BodyParts_FemaleOrifices_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFemale" value=""/><flagDependency flag="ppbBreast" value="Firm"/><flagDependency flag="ppbPcw" value="Full"/></dependencies><files><folder source="20 Choices\BodyParts_FemaleOrifices_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpFemale" value=""/><flagDependency flag="ppbBreast" value="Firm"/><flagDependency flag="ppbPcw" value="Lite"/></dependencies><files><folder source="20 Choices\BodyParts_FemaleOrifices_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="bpMale" value=""/></dependencies><files><folder source="20 Choices\BodyParts_MaleOrifice_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="pbFinger" value=""/></dependencies><files><folder source="20 Choices\PlayerBody_HiggsFinger_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="pbHead" value=""/></dependencies><files><folder source="20 Choices\PlayerBody_Head_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="pbShlong" value=""/></dependencies><files><folder source="20 Choices\PlayerBody_Shlong_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="pbOCum" value=""/></dependencies><files><folder source="20 Choices\PlayerBody_OCum_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ftHeel" value=""/></dependencies><files><folder source="20 Choices\Feature_HeelFix_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ftEquip" value=""/></dependencies><files><folder source="20 Choices\Feature_EquipGesture_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ftPush" value=""/></dependencies><files><folder source="20 Choices\Feature_Push_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="ftOstrand" value="On"/></dependencies><files><folder source="30 Fixes\OStrands for PPB" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ftOstrand" value=""/></dependencies><files><folder source="20 Choices\Feature_Ostrand_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="ftSquirt" value=""/></dependencies><files><folder source="20 Choices\Feature_SquirtFX_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="gdSetDontMove" value=""/></dependencies><files><folder source="20 Choices\Guards_SetDontMove_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="gdDF" value="On"/></dependencies><files><folder source="30 Fixes\Dismembering Framework" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="And"><flagDependency flag="ppbMode" value="Choose"/><flagDependency flag="gdHiggsTag" value=""/></dependencies><files><folder source="20 Choices\Guards_HiggsDropTag_Off" destination="" priority="0"/></files></pattern>
+      <pattern><dependencies operator="Or"><flagDependency flag="ppbMode" value="All"/><flagDependency flag="gdFreeze" value="On"/></dependencies><files><folder source="30 Fixes\SKSE VR and RaceMenu freeze" destination="" priority="0"/></files></pattern>
     </patterns>
   </conditionalFileInstalls>
-
 </config>

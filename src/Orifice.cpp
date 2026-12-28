@@ -48,10 +48,15 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "Orifice.h"
+#include "SceneGate.h"
 #include "CapFix.h"     // GrabDiag::ReadCapsuleWorldU — live sensor capsule geometry
 #include "HandBox.h"    // HandBox::IsSceneSuspended — the OStim/SexLab scene flag
+#include "pelvis/HavokPelvis.h"
 #include "PpbApi.h"     // PpbApi::CopyProbes — the ALREADY-ASSEMBLED probe set
 #include "Tuning.h"     // ObjectHold::Orifice* knobs
+#include "CapsuleDescriptor.h"
+#include "BodyPartSurface.h"
+#include "DressGate.h"
 
 #include <Windows.h>    // GetModuleHandleW — PPA presence, for ONE log line (never called into)
 #include <chrono>
@@ -155,6 +160,64 @@ namespace {
             out[1] = nd->world.translate.y;
             out[2] = nd->world.translate.z;
             return true;
+        }
+        return false;
+    }
+
+    bool PelvisBodyWorldU(RE::Actor* a, float out[3])
+    {
+        float R[9];
+        if (GrabDiag::SlotBodyPoseU(a, kSlotCom, out, R)) return true;
+        if (auto* nd = FindNode(a, "NPC COM [COM ]")) {
+            out[0] = nd->world.translate.x;
+            out[1] = nd->world.translate.y;
+            out[2] = nd->world.translate.z;
+            return true;
+        }
+        return false;
+    }
+
+    int NewLadder(const CapsuleDescriptor::FamilyDesc* fam, int kind, int (*out)[2], int maxLv)
+    {
+        constexpr int kMaxLv = 8;
+        int pr[kMaxLv], pl[kMaxLv];
+        for (int i = 0; i < kMaxLv; ++i) pr[i] = pl[i] = -1;
+        const CapsuleDescriptor::SlotDesc& sd = fam->slots[kSlotCom];
+        for (int c = 0; sd.children && c < sd.count; ++c) {
+            const std::uint8_t o = sd.children[c].orifice;
+            if (CapsuleDescriptor::OrificeKindOf(o) != kind) continue;
+            const int lv = CapsuleDescriptor::OrificeLevelOf(o), pos = CapsuleDescriptor::OrificePosOf(o);
+            if (lv < 0 || lv >= kMaxLv) continue;
+            if (pos == 1 && pr[lv] < 0)      pr[lv] = c;
+            else if (pos == 2 && pl[lv] < 0) pl[lv] = c;
+        }
+
+        for (int c = sd.count, e = CapsuleDescriptor::PartAddressEnd(fam, kSlotCom); c < e; ++c) {
+            const CapsuleDescriptor::ChildDesc* rw = CapsuleDescriptor::RowIn(fam, kSlotCom, false, c);
+            if (!rw || !(rw->flags & CapsuleDescriptor::kPassThrough)) continue;
+            const std::uint8_t o = rw->orifice;
+            if (CapsuleDescriptor::OrificeKindOf(o) != kind) continue;
+            const int lv = CapsuleDescriptor::OrificeLevelOf(o), pos = CapsuleDescriptor::OrificePosOf(o);
+            if (lv < 0 || lv >= kMaxLv) continue;
+            if (pos == 1 && pr[lv] < 0)      pr[lv] = c;
+            else if (pos == 2 && pl[lv] < 0) pl[lv] = c;
+        }
+        int n = 0;
+        for (int lv = 0; lv < kMaxLv && n < maxLv; ++lv) {
+            if (pr[lv] < 0 || pl[lv] < 0) continue;
+            out[n][0] = pr[lv];
+            out[n][1] = pl[lv];
+            ++n;
+        }
+        return n;
+    }
+
+    bool LegacyHasLadder(const CapsuleDescriptor::FamilyDesc* fam)
+    {
+        const CapsuleDescriptor::SlotDesc& sd = fam->slots[kSlotCom];
+        for (int c = 0; sd.children && c < sd.count; ++c) {
+            const int k = CapsuleDescriptor::OrificeKindOf(sd.children[c].orifice);
+            if (k == 1 || k == 2) return true;
         }
         return false;
     }
@@ -268,19 +331,27 @@ namespace {
         g_state.clear();
     }
 
-    // ── THE PENETRATION GATE ────────────────────────────────────────────────
-    // Deepest ladder level any probe is unambiguously INSIDE, plus that probe's radius.
-    // Returns -1 = nothing inside.
+    bool LadderCap(RE::Actor* a, const BodyPartSurface::Cap* pc, int npc, int child, float* oa, float* ob, float* orr)
+    {
+        for (int k = 0; k < npc; ++k) {
+            if (pc[k].child != child) continue;
+            for (int i = 0; i < 3; ++i) { oa[i] = pc[k].a[i]; ob[i] = pc[k].b[i]; }
+            *orr = pc[k].r;
+            return true;
+        }
+        return GrabDiag::ReadCapsuleWorldU(a, kSlotCom, child, oa, ob, orr);
+    }
+
     int SenseLadder(RE::Actor* a, const int (*ladder)[2], int nLevels,
                     const PpbApi::ProbeView* pv, int nP, float tol, float fingerRadU,
-                    float* radOut)
+                    float* radOut, const BodyPartSurface::Cap* pc = nullptr, int npc = 0)
     {
         int   best = -1;
         float bestRad = 0.f;
         for (int lvl = 0; lvl < nLevels; ++lvl) {
             float aL[3], bL[3], rL, aR[3], bR[3], rR;
-            if (!GrabDiag::ReadCapsuleWorldU(a, kSlotCom, ladder[lvl][0], aL, bL, &rL)) continue;
-            if (!GrabDiag::ReadCapsuleWorldU(a, kSlotCom, ladder[lvl][1], aR, bR, &rR)) continue;
+            if (!LadderCap(a, pc, npc, ladder[lvl][0], aL, bL, &rL)) continue;
+            if (!LadderCap(a, pc, npc, ladder[lvl][1], aR, bR, &rR)) continue;
             const float midL[3] = { (aL[0]+bL[0])*0.5f, (aL[1]+bL[1])*0.5f, (aL[2]+bL[2])*0.5f };
             const float midR[3] = { (aR[0]+bR[0])*0.5f, (aR[1]+bR[1])*0.5f, (aR[2]+bR[2])*0.5f };
             const float sx = midL[0]-midR[0], sy = midL[1]-midR[1], sz = midL[2]-midR[2];
@@ -464,6 +535,11 @@ namespace Orifice {
             return;
         }
 
+        if (PpbApi::IsExcludedActor(actor)) {
+            ReleaseActor(actor);
+            return;
+        }
+
         // One-shot environment line: is PPA even installed? PRESENCE ONLY — we never call
         // into AccuratePenetration_GetAPI_V1 (see the file header: the arbitration is by
         // measurement, so no unpublished ABI is on our crash path).
@@ -485,7 +561,7 @@ namespace Orifice {
         // ── SCENE HANDOFF. While an OStim/SexLab scene runs, PPA owns these bones. Restore
         //    and stand down COMPLETELY — including dropping the entry, so the next contact
         //    after the scene re-captures rest from whatever PPA left behind.
-        if (HandBox::IsSceneSuspended()) {
+        if (SceneGate::ActorStandsDown(actor)) {
             auto it = g_state.find(id);
             if (it != g_state.end()) {
                 RestoreActor(actor, it->second);
@@ -539,7 +615,13 @@ namespace Orifice {
         //         below the sensors this cull is guarding.
         bool inRange = false;
         float pelvis[3];
-        const bool havePelvis = PelvisWorldU(actor, pelvis);
+
+        bool unkO = false;
+        const CapsuleDescriptor::FamilyDesc* nfO = nP > 0 ? CapsuleDescriptor::NewFamilyOf(actor, &unkO) : nullptr;
+
+        const CapsuleDescriptor::FamilyDesc* lfO = (nP > 0 && !nfO && !unkO) ? CapsuleDescriptor::PeekLegacyFamilyOf(actor) : nullptr;
+        const bool ladO = lfO && LegacyHasLadder(lfO);
+        const bool havePelvis = nfO ? PelvisBodyWorldU(actor, pelvis) : PelvisWorldU(actor, pelvis);
         if (nP > 0 && havePelvis) {
             const float rng = ObjectHold::OrificeRangeU();
             const float r2 = rng * rng;
@@ -584,11 +666,25 @@ namespace Orifice {
         int   lvl[2] = { -1, -1 };
         float rad[2] = { 0.f, 0.f };
         const bool want[2] = { ObjectHold::OrificeVaginal(), ObjectHold::OrificeAnal() };
+
+        BodyPartSurface::Cap comParts[48];
+        const int nComParts = (nfO && inRange && nP > 0) ? BodyPartSurface::Collect(actor, nfO, kSlotCom, comParts, 48) : 0;
         for (int k = 0; k < 2; ++k) {
-            if (!inRange || !want[k] || nP <= 0) continue;   // knob off -> target 0 -> eases shut
-            const int nLv = (k == kVaginal) ? kVagLevels : kAnalLevels;
-            lvl[k] = SenseLadder(actor, (k == kVaginal) ? kVagLadder : kAnalLadder, nLv,
-                                 pv, nP, tol, fRad, &rad[k]);
+            if (!inRange || !want[k] || nP <= 0) continue;
+
+            if (PpbPelvis::OpeningStands(id, k)) continue;
+            if (unkO) continue;
+
+            if (DressGate::TouchDark(actor, (k == kVaginal) ? DressGate::kVaginal : DressGate::kAnal)) continue;
+            int newLad[8][2];
+            const int nLv = nfO ? NewLadder(nfO, (k == kVaginal) ? 1 : 2, newLad, 8)
+                          : ladO ? NewLadder(lfO, (k == kVaginal) ? 1 : 2, newLad, 8)
+                          : (k == kVaginal) ? kVagLevels : kAnalLevels;
+            if (nLv <= 0) continue;
+            const int (*lad)[2] = (nfO || ladO) ? static_cast<const int (*)[2]>(newLad)
+                                : (k == kVaginal) ? kVagLadder : kAnalLadder;
+            lvl[k] = SenseLadder(actor, lad, nLv,
+                                 pv, nP, tol, fRad, &rad[k], comParts, nComParts);
             if (lvl[k] < 0) continue;
             const float minU = ObjectHold::OrificeOpenMinU(k);
             const float maxU = ObjectHold::OrificeOpenMaxU(k);
@@ -682,6 +778,8 @@ namespace Orifice {
 
     float Openness(std::uint32_t actorId, int kind)
     {
+
+        if ((kind == kVaginal || kind == kAnal) && PpbPelvis::OpeningStands(actorId, kind)) return PpbPelvis::Openness(actorId, kind);
         auto it = g_state.find(actorId);
         if (it == g_state.end()) return 0.f;
         const ActorState& st = it->second;

@@ -1,5 +1,8 @@
+// HandBox.h - the player's finger boxes, palm, head box and simple shaft (declarations)
 #pragma once
 #include <cstdint>
+
+namespace RE { class Actor; }
 
 // ============================================================================
 //  HandBox — PLAYER HAND 4-BOX COLLIDER v2 ("the 4 rectangles", 2026-07-09).
@@ -39,7 +42,6 @@ namespace HandBox {
     void MarkSessionReloaded();   // AUTO userData-null: flips on after the first save/game load
     bool IsSceneSuspended();
 
-
     // Register the HIGGS PrePhysicsStep callback (vfunc 21). Idempotent; called
     // from PerfSys::RegisterHiggs (the kPostPostLoad + kDataLoaded handshake
     // site). ALL body create/destroy/keyframe work runs inside that callback —
@@ -75,6 +77,13 @@ namespace HandBox {
     // World CENTER of any box — the per-box identity that makes FINGER/PALM/FIST source
     // classification possible (each box is our own object; we always know which is which).
     bool BoxCenterWorldU(int hand, int box, float outU[3]);
+
+    bool BoxFrameU(int hand, int box, float cU[3], float R[9], float halfU[3]);
+
+    struct FingerChains { float p[4][3][3]{}; float R[4][9]{}; float scale{ 1.f }; bool female{ false }; };
+    bool FingerChainsU(int hand, FingerChains& o);
+
+    bool ThumbSegmentWorldU(int hand, float aOutU[3], float tipOutU[3]);
     // 2026-09-07 (report 33 §8.3): which hand owns this hkpRigidBody — 0 R, 1 L, -1 not one of the
     // 8 finger boxes (the head box, the wand, anything else on our sub-layer). The engine-contact
     // stamp carries the player body's pointer; a part-4 body that is not a hand box gets NO hand and
@@ -84,16 +93,29 @@ namespace HandBox {
     // the collision thread. Diag's contact stamp compares against this instead of a literal 4.
     std::uint32_t BoxPartLive();
 
-    // ── PLAYER GENITAL WAND geometry (2026-08-23) ───────────────────────────────────────
-    // The wand is 2 keyframed Havok segments riding GenBase→Gen03→Gen06, half-extents
-    // re-measured every frame (erection / TNG size / actor scale). It has ALWAYS been a real
-    // body — it pushes loose objects through the ordinary simulation narrowphase — but it was
-    // file-local, so the ORIFICE drive could not see it: that drive reads the assembled PROBE
-    // SET (PpbApi::CopyProbes), not Havok contacts, and the wand was in no probe list. This
-    // publishes the SAME geometry the bodies occupy, tip pad included, so the two views agree.
-    // Writes up to 2 segments (a[i]→b[i], world game units) + the shared radius; returns the
-    // count written, 0 when no wand exists right now. Gated on the BODY being live, not merely
-    // on the snapshot resolving — a probe must never claim reach the collider does not have.
+    std::uint32_t PlayerGroupLive();
+
+    std::uint32_t WandWordLive();
+
+    int PlayerBoxBodies(void** a_out, int a_max, RE::Actor* a_for = nullptr);
+
+    bool HandAway(int hand);
+    bool HiggsAway(int hand);
+    bool WandWorldU(int hand, float o[3]);
+
+    struct HandRealRead { bool wandOk = false; float handWandU = -1.f; };
+    bool HandReal(int hand, HandRealRead* o = nullptr);
+    bool HandRealGateOn();
+    bool HandLost(int hand);
+    bool HandUntrusted(int hand);
+
+    std::uint32_t AwayMaskLive();
+    constexpr std::uint32_t kAwayBoxR = 1u, kAwayBoxL = 2u, kAwayHiggsR = 4u, kAwayHiggsL = 8u;
+
+    void NoteAwayDrop(int hand, int kind);
+
+    bool AwayNumbers(int hand, float* awayU, float* higgsWandU);
+
     int  WandProbeSegments(float aOutU[2][3], float bOutU[2][3], float* rOutU);
 
     // ── PLAYER HEAD BOX geometry (2026-09-03) ───────────────────────────────────────────
@@ -112,4 +134,6 @@ namespace HandBox {
     // ★ KISS DIAGNOSTIC (2026-09-12): this frame's forward.z of both headset nodes and whether the
     // mouth probe actually posed on the full-rotation one. Main thread; reads the last snapshot.
     bool HeadForwardZ(float* uprightFwdZ, float* fullFwdZ, bool* posedOnFull);
+
+    int PlayerViewFlat(float posU[3], float fwd[2]);
 }

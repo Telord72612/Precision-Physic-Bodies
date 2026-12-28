@@ -1,3 +1,4 @@
+// Orifice.h - the simple openings without Havok parts (declarations)
 #pragma once
 #include <cstdint>
 

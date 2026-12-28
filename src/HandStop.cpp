@@ -1,3 +1,4 @@
+// HandStop.cpp - measures how deep a hand goes into a body (log only)
 #include "HandStop.h"
 #include "PpbTouchAPI.h"
 #include "PpbApi.h"     // CopyContacts — the same snapshot the public API publishes
@@ -63,8 +64,7 @@ void OnFrame()
     const double now = NowS();
 
     for (int h = 0; h < 2; ++h) {
-        // Deepest HAND-CLASS penetration for this hand. Weapons are deliberately out of
-        // stage 1 — the user's spec is the pushing hand; the weapon clamp is a later knob.
+
         float deepest = 0.f;
         const PPBAPI::PpbTouchContact* best = nullptr;
         for (int i = 0; i < n; ++i) {

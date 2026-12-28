@@ -20,3 +20,16 @@ Bool Function ToggleHeelFix() Global Native
 ; The add-on's legacy VRTE_DDZaZ_Native.SetScenePaused still works and forwards here, but new
 ; callers should use this directly.
 Function SetGesturePaused(Bool abPaused) Global Native
+
+; UPRIGHT (2026-09-19): level an actor whose BODY TILT is stuck — the "crooked NPC standing a few
+; units off the floor, animating and talking but never straightening" state. That tilt lives on her
+; character controller (pitch/roll), NOT on her reference rotation, so SetAngle/Disable/Enable and a
+; cell reload can never clear it; the engine's own gradual fix only runs while she MOVES, so a bound,
+; posed, held or dead actor keeps it forever.
+; PPB levels her automatically once the tilt has failed to shrink for `uprightGraceS`. Call this when
+; your script KNOWS the moment instead — a knockout's wake, a capture mod's release, a pose ending:
+;   Float tilt = PPB_Native.UprightActor(akActor)
+; Returns the tilt it found in DEGREES (0.0 = she was already upright), or -1.0 if it refused:
+; she has no character controller, her race is allowed to pitch/roll (quadrupeds, flyers), or she is
+; in a true ragdoll (nothing to level while physics owns her — call it after she is up).
+Float Function UprightActor(Actor akActor) Global Native

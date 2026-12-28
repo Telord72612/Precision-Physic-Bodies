@@ -1,0 +1,2 @@
+# The contracts are copied byte for byte by other mods: git must not touch their line endings.
+src/Ppb*API.h -text

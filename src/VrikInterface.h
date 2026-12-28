@@ -1,25 +1,5 @@
+// VrikInterface.h - the VRIK plugin interface
 #pragma once
-// ─────────────────────────────────────────────────────────────────────────────
-// VrikInterface.h — minimal vendored VRIK plugin interface (touch API, 2026-07-30).
-//
-// VTABLE COPIED VERBATIM from prog's published vrikinterface001.h (the copy HIGGS
-// vendors at tools/_research/higgs/include/vrikinterface001.h) — the house rule:
-// never retype an interface from memory. Types adapted to CommonLib (RE::NiPoint3
-// for NiPoint3, same layout); slot order untouched.
-//
-// ⚠ TRUNCATED after restoreFingers (slot 13). PPB calls ONLY getBuildNumber (0)
-// and getFingerPos (11). Never call past the truncation point — re-vendor the
-// full header first if a later slot is ever needed.
-//
-// WHY: the touch API classifies FINGER / PALM / FIST. Geometry could not — the
-// measured tip-to-palm distance is CONSTANT (~3.7-4.3u) across gestures on this
-// rig, because the third-person finger bones the boxes ride do not articulate
-// with the controller. VRIK is the system that DOES know the controller-driven
-// hand pose, and exposes it directly:
-//     getFingerPos(isLeft, finger)  ->  0 = closed .. 1 = open
-//     fingers: 0 thumb, 1 index, 2 middle, 3 ring, 4 pinky
-// Index open + middle closed = pointing. Both closed = fist. Both open = palm.
-// ─────────────────────────────────────────────────────────────────────────────
 
 namespace Vrik {
 
@@ -52,8 +32,6 @@ namespace Vrik {
         // beyond restoreFingers through this declaration.
     };
 
-    // The acquisition message — constant verbatim from vrikinterface001.cpp
-    // ("Randomly chosen by cat").
     struct VrikMessage {
         enum : unsigned int { kMessage_GetInterface = 0xF2AFAEE6 };
         void* (*getApiFunction)(unsigned int revisionNumber) = nullptr;

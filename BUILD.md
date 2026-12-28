@@ -1,82 +1,58 @@
 # Building PPB
 
-PPB is a single SKSE VR plugin (`PPB.dll`). Nothing else needs compiling.
+PPB is one SKSE VR plugin, `PPB.dll`.
 
-## Requirements
+## You need
 
 | | |
 |---|---|
-| Visual Studio 2022+ | with the C++ desktop workload |
-| CMake 3.21+ | the copy bundled with Visual Studio is fine |
-| **CommonLibSSE-NG (VR-enabled)** | source checkout — not vendored here |
+| Visual Studio with the C++ desktop workload | the preset names "Visual Studio 18 2026"; change `generator` in `CMakePresets.json` for another one |
+| CMake 3.21 or newer, vcpkg | the ones that come with Visual Studio are fine. Set `VCPKG_ROOT` |
+| **CommonLibSSE-NG, VR enabled** | a source folder, not included here |
 | **Havok 2010.2 SDK** | ⚠ proprietary, not included, not redistributable |
+
+The Bullet 3.24 headers for the FSMP link are in `extern/bullet324` (zlib licence).
 
 ### Why the Havok SDK
 
-Most VR plugins re-declare the handful of Havok structs they touch. PPB uses the **real SDK headers**,
-because it manipulates capsule shapes, list shapes, constraints and motion state directly, and getting
-those layouts wrong is a crash rather than a compile error.
-
-The SDK include path is scoped to **only the translation units that need it** (`PivFix.cpp`,
-`FsmpLink.cpp`, `HandBox.cpp`, `NpcFingerTest.cpp`), so the rest of the codebase builds against
-CommonLib alone. If you cannot obtain the SDK you can still read and modify everything else, but the
-project will not link.
-
-## Configure
-
-Both paths are CMake cache variables with no default — set them for your machine:
-
-```bash
-cmake --preset vr ^
-  -DCOMMONLIB_PATH="C:/path/to/CommonLibVR" ^
-  -DPPB_HAVOK_SDK_SOURCE="C:/path/to/Havok/Source"
-```
-
-Optionally have the build drop the DLL straight into your mod folder:
-
-```bash
-  -DMOD_OUTPUT="C:/path/to/MO2/mods/Precision Physic Bodies/SKSE/Plugins"
-```
+Most VR plugins declare the few Havok structs they touch themselves. PPB uses the real headers in the three files that change ragdoll
+joints and lists directly (`PivFix.cpp`, `NpcFingerTest.cpp`, `HandBox.cpp`). Everything else builds against CommonLib alone. Without the
+SDK you can read and change the rest, but the plugin does not link.
 
 ## Build
 
-```bash
+```bat
+cmake --preset vr -DCOMMONLIB_PATH="C:/path/to/CommonLibVR" -DPPB_HAVOK_SDK_SOURCE="C:/path/to/Havok/Source"
 cmake --build --preset vr
 ```
 
-Release builds produce a PDB alongside the DLL. That is deliberate: `/Zi` adds debug info while
-`/OPT:REF /OPT:ICF` are forced back on so the binary layout matches a plain Release — crash-log
-addresses then resolve to real function names instead of hex.
+The result is `build/vr/Release/PPB.dll` with a PDB. Add `-DMOD_OUTPUT="C:/.../SKSE/Plugins"` to copy the DLL into your mod folder after
+every build. Close the game first: Windows locks a loaded DLL.
 
-> **Build with the game closed.** Windows locks a loaded DLL, and the copy step will fail with
-> "Permission denied" while Skyrim is running.
+15 warnings C5033 from the Havok headers are normal.
 
-## Layout
+## Folders
 
 ```
-src/        the plugin
-data/       shipped config files (tuning, skeleton map, race map, PPB.ini)
-scripts/    Papyrus sources for the five shipped scripts
-meshes/     the seven PPB skeletons (four female, three male)
-fomod/      installer definition
-docs/       engineering reference — read docs/01 (pitfalls) before changing physics code
+src/        the plugin. Every file starts with one line that says what it is
+examples/   a Papyrus script and a C++ file that use the touch API
+scripts/    PPB's own Papyrus scripts
+data/       the settings files as they ship
+meshes/     PPB's skeletons
+extern/     Bullet headers
+fomod/      the installer
+docs/       16 = the touch API. The others are engineering notes from the 2.x time
 ```
 
-### Not in this repository
+Not in here, but in the release zip:
 
-- **`Precision Physic Bodies.esp`** ships in the release zip. It carries the A-pose/statue spells and
-  `PPB_HoldPoolQuest`, the alias pool that keeps hand-equipped gear on generic NPCs.
-- **The FOMOD's option folders** (`20 Performance…`, `30 Features\…`) are generated at release time
-  from `data/PPB_tuning.txt` and `data/PPB.ini`, and each is verified to differ from the core file by
-  exactly the switched keys. `fomod/ModuleConfig.xml`'s `<conditionalFileInstalls>` block is
-  generated from the same table.
-- **`scripts/PPB_DeviceEquip.psc`** compiles against Devious Devices and SeverActions headers. The
-  shipped `.pex` has no hard dependency: every foreign call is guarded at runtime.
+- `Precision Physic Bodies.esp` (test spells, and the quest that keeps NPCs the way you dressed them);
+- the skeletons for the Erin Race and RS Children Overhaul, because they are based on other authors' work;
+- the bone maps in `SKSE/Plugins/PPB/`, the installer's pictures and choice files.
 
-## Working on it
+`scripts/PPB_DeviceEquip.psc` compiles against Devious Devices and SeverActions. The shipped `.pex` does not need them.
 
-`PPB_tuning.txt` is polled roughly once a second at runtime, so nearly every value can be dialled
-live without restarting the game. `PPB_skeletons.txt` is parsed once at load and needs a restart.
+## The source and the shipped DLL
 
-The engineering docs in `docs/` are the real map. `docs/01_Pitfall_Ledger.md` in particular is a list
-of expensive lessons — several of them are crash classes that look like innocent code.
+The code is the one of the released DLL. Developer comments and the descriptions of the built-in test scripts were shortened for this
+page, so a DLL you build yourself is not byte for byte the released one.
